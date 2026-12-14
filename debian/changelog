@@ -1,8 +1,8 @@
-mutter (51.0-4) experimental; urgency=medium
+mutter (51.Policorp-4) experimental; urgency=medium
 
   * New upstream release 51
 
- -- Edson Juliano Deosdeck <edson@policorp.com.br>  Mon, 14 Dec 2026 16:15:56 +0000
+ -- Edson Juliano Drosdeck <edson@policorp.com.br>  Mon, 14 Dec 2026 16:15:56 +0000
 
 mutter (51.0-3) unstable; urgency=medium
 
