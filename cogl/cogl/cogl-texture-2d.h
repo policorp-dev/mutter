@@ -66,7 +66,7 @@ typedef struct _CoglTexture2DClass CoglTexture2DClass;
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (CoglTexture2D, g_object_unref)
 
 COGL_EXPORT
-GType               cogl_texture_2d_get_type       (void) G_GNUC_CONST;
+GType               cogl_texture_2d_get_type       (void);
 
 typedef enum _CoglEglImageFlags
 {
@@ -193,12 +193,6 @@ cogl_texture_2d_new_from_data (CoglContext *ctx,
 COGL_EXPORT CoglTexture *
 cogl_texture_2d_new_from_bitmap (CoglBitmap *bitmap);
 
-#ifdef HAVE_EGL
-typedef gboolean (*CoglTexture2DEGLImageExternalAlloc) (CoglTexture2D *tex_2d,
-                                                        gpointer user_data,
-                                                        GError **error);
-#endif
-
 #if defined (HAVE_EGL) && defined (EGL_KHR_image_base)
 /* NB: The reason we require the width, height and format to be passed
  * even though they may seem redundant is because GLES 1/2 don't
@@ -207,26 +201,13 @@ typedef gboolean (*CoglTexture2DEGLImageExternalAlloc) (CoglTexture2D *tex_2d,
  * cogl_texture_2d_new_from_egl_image: (skip)
  */
 COGL_EXPORT CoglTexture *
-cogl_texture_2d_new_from_egl_image (CoglContext *ctx,
-                                    int width,
-                                    int height,
-                                    CoglPixelFormat format,
-                                    EGLImageKHR image,
-                                    CoglEglImageFlags flags,
-                                    GError **error);
-
-/**
- * cogl_texture_2d_new_from_egl_image_external: (skip)
- */
-COGL_EXPORT CoglTexture *
-cogl_texture_2d_new_from_egl_image_external (CoglContext *ctx,
-                                             int width,
-                                             int height,
-                                             CoglTexture2DEGLImageExternalAlloc alloc,
-                                             gpointer user_data,
-                                             GDestroyNotify destroy,
-                                             GError **error);
-
+cogl_texture_2d_new_from_egl_image (CoglContext        *ctx,
+                                    int                 width,
+                                    int                 height,
+                                    CoglPixelFormat     format,
+                                    EGLImageKHR         image,
+                                    CoglEglImageFlags   flags,
+                                    GError            **error);
 #endif
 
 /**

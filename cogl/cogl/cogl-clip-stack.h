@@ -44,7 +44,6 @@
 
 typedef struct _CoglClipStack CoglClipStack;
 typedef struct _CoglClipStackRect CoglClipStackRect;
-typedef struct _CoglClipStackWindowRect CoglClipStackWindowRect;
 typedef struct _CoglClipStackRegion CoglClipStackRegion;
 
 typedef enum
@@ -114,7 +113,7 @@ struct _CoglClipStack
 
 struct _CoglClipStackRect
 {
-  CoglClipStack _parent_data;
+  CoglClipStack parent;
 
   /* The rectangle for this clip */
   float x0;
@@ -138,7 +137,7 @@ struct _CoglClipStackRect
 
 struct _CoglClipStackRegion
 {
-  CoglClipStack _parent_data;
+  CoglClipStack parent;
 
   MtkRegion *region;
 };
@@ -153,16 +152,6 @@ _cogl_clip_stack_push_rectangle (CoglClipStack *stack,
                                  CoglMatrixEntry *projection_entry,
                                  const float *viewport);
 
-COGL_EXPORT CoglClipStack *
-_cogl_clip_stack_push_primitive (CoglClipStack *stack,
-                                 CoglPrimitive *primitive,
-                                 float bounds_x1,
-                                 float bounds_y1,
-                                 float bounds_x2,
-                                 float bounds_y2,
-                                 CoglMatrixEntry *modelview_entry,
-                                 CoglMatrixEntry *projection_entry,
-                                 const float *viewport);
 CoglClipStack *
 cogl_clip_stack_push_region (CoglClipStack *stack,
                              MtkRegion     *region);

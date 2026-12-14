@@ -93,6 +93,8 @@ struct _MetaWaylandSurfaceState
   gboolean input_region_set;
   MtkRegion *opaque_region;
   gboolean opaque_region_set;
+  MtkRegion *background_blur_region;
+  gboolean background_blur_region_set;
 
   /* wl_surface.frame */
   struct wl_list frame_callback_list;
@@ -146,6 +148,14 @@ struct _MetaWaylandSurfaceState
 
   gboolean fifo_barrier;
   gboolean fifo_wait;
+
+  /* color-representation */
+  gboolean has_new_premult;
+  MetaMultiTextureAlphaMode premult;
+  gboolean has_new_coeffs;
+  MetaMultiTextureCoefficients coeffs;
+  gboolean has_new_chroma_loc;
+  MetaMultiTextureChromaLoc chroma_loc;
 };
 
 struct _MetaWaylandDragDestFuncs
@@ -172,10 +182,12 @@ struct _MetaWaylandSurface
 
   /* Generic stuff */
   struct wl_resource *resource;
+  MetaWaylandClient *client;
   MetaWaylandCompositor *compositor;
   MetaWaylandSurfaceRole *role;
   MtkRegion *input_region;
   MtkRegion *opaque_region;
+  MtkRegion *background_blur_region;
   int32_t offset_x, offset_y;
   GHashTable *outputs;
   MtkMonitorTransform buffer_transform;
@@ -209,6 +221,9 @@ struct _MetaWaylandSurface
     MetaMultiTexture *texture;
     int scale;
     gboolean is_valid;
+    MetaMultiTextureAlphaMode premult;
+    MetaMultiTextureCoefficients coeffs;
+    MetaMultiTextureChromaLoc chroma_loc;
   } applied_state, committed_state;
 
   /* Extension resources. */
@@ -291,6 +306,8 @@ struct _MetaWaylandSurface
   ClutterColorState *color_state;
 
   gboolean fifo_barrier;
+
+  gboolean flush_frame_callbacks;
 };
 
 void                meta_wayland_shell_init     (MetaWaylandCompositor *compositor);
@@ -370,8 +387,7 @@ MtkRegion * meta_wayland_surface_calculate_input_region (MetaWaylandSurface *sur
 gboolean            meta_wayland_surface_begin_grab_op (MetaWaylandSurface   *surface,
                                                         MetaWaylandSeat      *seat,
                                                         MetaGrabOp            grab_op,
-                                                        ClutterInputDevice   *device,
-                                                        ClutterEventSequence *sequence,
+                                                        ClutterSprite        *sprite,
                                                         gfloat                x,
                                                         gfloat                y);
 
@@ -445,6 +461,12 @@ meta_wayland_surface_state_new (void)
 gboolean meta_wayland_surface_is_xwayland (MetaWaylandSurface *surface);
 
 gboolean meta_wayland_surface_has_initial_commit (MetaWaylandSurface *surface);
+
+MetaWaylandClient * meta_wayland_surface_get_client (MetaWaylandSurface *surface);
+
+void meta_wayland_surface_queue_flush_frame_callbacks (MetaWaylandSurface *surface);
+
+gboolean meta_wayland_surface_flush_frame_callbacks (MetaWaylandSurface *surface);
 
 static inline GNode *
 meta_get_next_subsurface_sibling (GNode *n)

@@ -28,14 +28,13 @@
 #include "clutter/clutter-backend.h"
 #include "clutter/clutter-seat.h"
 #include "clutter/clutter-stage-window.h"
+#include "clutter/clutter-stage.h"
 
 #define CLUTTER_BACKEND_CLASS(klass)    (G_TYPE_CHECK_CLASS_CAST ((klass), CLUTTER_TYPE_BACKEND, ClutterBackendClass))
 #define CLUTTER_IS_BACKEND_CLASS(klass) (G_TYPE_CHECK_CLASS_TYPE ((klass), CLUTTER_TYPE_BACKEND))
 #define CLUTTER_BACKEND_GET_CLASS(obj)  (G_TYPE_INSTANCE_GET_CLASS ((obj), CLUTTER_TYPE_BACKEND, ClutterBackendClass))
 
 G_BEGIN_DECLS
-
-typedef struct _ClutterBackendPrivate   ClutterBackendPrivate;
 
 struct _ClutterBackend
 {
@@ -47,7 +46,6 @@ struct _ClutterBackend
   CoglRenderer *cogl_renderer;
   CoglDisplay *cogl_display;
   CoglContext *cogl_context;
-  GSource *cogl_source;
 
   CoglOnscreen *dummy_onscreen;
 
@@ -73,12 +71,44 @@ struct _ClutterBackendClass
                                                 GError         **error);
   CoglRenderer *        (* get_renderer)       (ClutterBackend  *backend,
                                                 GError         **error);
+  CoglDisplay *         (* get_display)        (ClutterBackend  *backend,
+                                                CoglRenderer    *renderer,
+                                                GError         **error);
+  CoglContext *         (* get_context)        (ClutterBackend  *backend,
+                                                CoglDisplay     *display,
+                                                GError         **error);
   gboolean              (* create_context)     (ClutterBackend  *backend,
                                                 GError         **error);
 
   ClutterSeat *         (* get_default_seat)   (ClutterBackend *backend);
 
   gboolean              (* is_display_server)  (ClutterBackend *backend);
+
+  ClutterSprite * (* get_sprite) (ClutterBackend     *backend,
+                                  ClutterStage       *stage,
+                                  const ClutterEvent *for_event);
+
+  ClutterSprite * (* lookup_sprite) (ClutterBackend       *backend,
+                                     ClutterStage         *stage,
+                                     ClutterInputDevice   *device,
+                                     ClutterEventSequence *sequence);
+
+  ClutterSprite * (* get_pointer_sprite) (ClutterBackend *backend,
+                                          ClutterStage   *stage);
+
+  void (* destroy_sprite) (ClutterBackend *backend,
+                           ClutterSprite  *sprite);
+
+  gboolean (* foreach_sprite) (ClutterBackend               *backend,
+                               ClutterStage                 *stage,
+                               ClutterStageInputForeachFunc  func,
+                               gpointer                      user_data);
+
+  ClutterKeyFocus * (* get_key_focus) (ClutterBackend *backend,
+                                       ClutterStage   *stage);
+
+  ClutterCursor * (* get_cursor) (ClutterBackend    *backend,
+                                  ClutterCursorType  cursor_type);
 
   /* signals */
   void (* resolution_changed) (ClutterBackend *backend);
@@ -100,6 +130,11 @@ void clutter_backend_set_fallback_resource_scale (ClutterBackend *backend,
 float clutter_backend_get_fallback_resource_scale (ClutterBackend *backend);
 
 gboolean clutter_backend_is_display_server (ClutterBackend *backend);
+
+gboolean clutter_backend_foreach_sprite (ClutterBackend               *backend,
+                                         ClutterStage                 *stage,
+                                         ClutterStageInputForeachFunc  func,
+                                         gpointer                      user_data);
 
 CLUTTER_EXPORT
 void clutter_backend_destroy (ClutterBackend *backend);

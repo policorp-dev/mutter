@@ -27,55 +27,23 @@
 
 #include "cogl/winsys/cogl-onscreen-egl.h"
 
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+
 #include "cogl/cogl-context-private.h"
+#include "cogl/cogl-display-egl-private.h"
 #include "cogl/cogl-frame-info-private.h"
+#include "cogl/cogl-renderer-egl.h"
 #include "cogl/cogl-renderer-private.h"
 #include "cogl/cogl-trace.h"
-#include "cogl/winsys/cogl-winsys-egl-private.h"
 
 typedef struct _CoglOnscreenEglPrivate
 {
   EGLSurface egl_surface;
-
-  /* Can use PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC (or the EXT variant) */
-  EGLBoolean (*pf_eglSwapBuffersWithDamage) (EGLDisplay, EGLSurface, const EGLint *, EGLint);
 } CoglOnscreenEglPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (CoglOnscreenEgl, cogl_onscreen_egl,
                             COGL_TYPE_ONSCREEN)
-
-gboolean
-cogl_onscreen_egl_choose_config (CoglOnscreenEgl  *onscreen_egl,
-                                 EGLConfig        *out_egl_config,
-                                 GError          **error)
-{
-  CoglFramebuffer *framebuffer = COGL_FRAMEBUFFER (onscreen_egl);
-  CoglContext *context = cogl_framebuffer_get_context (framebuffer);
-  CoglDisplay *display = context->display;
-  CoglRenderer *renderer = display->renderer;
-  CoglRendererEGL *egl_renderer = renderer->winsys;
-  EGLint attributes[MAX_EGL_CONFIG_ATTRIBS];
-  EGLConfig egl_config;
-  EGLint config_count = 0;
-  EGLBoolean status;
-
-  cogl_display_egl_determine_attributes (display, attributes);
-
-  status = eglChooseConfig (egl_renderer->edpy,
-                            attributes,
-                            &egl_config, 1,
-                            &config_count);
-  if (status != EGL_TRUE || config_count == 0)
-    {
-      g_set_error (error, COGL_WINSYS_ERROR,
-                   COGL_WINSYS_ERROR_CREATE_ONSCREEN,
-                   "Failed to find a suitable EGL configuration");
-      return FALSE;
-    }
-
-  *out_egl_config = egl_config;
-  return TRUE;
-}
 
 static void
 cogl_onscreen_egl_dispose (GObject *object)
@@ -85,28 +53,31 @@ cogl_onscreen_egl_dispose (GObject *object)
     cogl_onscreen_egl_get_instance_private (onscreen_egl);
   CoglFramebuffer *framebuffer = COGL_FRAMEBUFFER (object);
   CoglContext *context = cogl_framebuffer_get_context (framebuffer);
-  CoglDisplayEGL *egl_display = context->display->winsys;
-  CoglRenderer *renderer = context->display->renderer;
-  CoglRendererEGL *egl_renderer = renderer->winsys;
+  CoglDisplay *display = cogl_context_get_display (context);
+  CoglDisplayEGL *display_egl = COGL_DISPLAY_EGL (display);
+  CoglRenderer *renderer = cogl_context_get_renderer (context);
+  CoglRendererEGL *renderer_egl = COGL_RENDERER_EGL (renderer);
+  EGLDisplay edpy = cogl_renderer_egl_get_edisplay (renderer_egl);
+  EGLSurface dummy_surface = cogl_display_egl_get_dummy_surface (display_egl);
 
   if (priv->egl_surface != EGL_NO_SURFACE)
     {
       /* Cogl always needs a valid context bound to something so if we
        * are destroying the onscreen that is currently bound we'll
        * switch back to the dummy drawable. */
-      if ((egl_display->dummy_surface != EGL_NO_SURFACE ||
-           (egl_renderer->private_features &
-            COGL_EGL_WINSYS_FEATURE_SURFACELESS_CONTEXT) != 0) &&
-          (egl_display->current_draw_surface == priv->egl_surface ||
-           egl_display->current_read_surface == priv->egl_surface))
+      if ((dummy_surface != EGL_NO_SURFACE ||
+           cogl_renderer_egl_has_feature (renderer_egl,
+                                           COGL_EGL_WINSYS_FEATURE_SURFACELESS_CONTEXT)) &&
+          (cogl_display_egl_get_current_draw_surface (display_egl) == priv->egl_surface ||
+           cogl_display_egl_get_current_read_surface (display_egl) == priv->egl_surface))
         {
-          _cogl_winsys_egl_make_current (context->display,
-                                         egl_display->dummy_surface,
-                                         egl_display->dummy_surface,
-                                         egl_display->current_context);
+          cogl_display_egl_make_current (display_egl,
+                                         dummy_surface,
+                                         dummy_surface,
+                                         cogl_display_egl_get_current_context (display_egl));
         }
 
-      if (eglDestroySurface (egl_renderer->edpy, priv->egl_surface)
+      if (eglDestroySurface (edpy, priv->egl_surface)
           == EGL_FALSE)
         g_warning ("Failed to destroy EGL surface");
       priv->egl_surface = EGL_NO_SURFACE;
@@ -124,28 +95,19 @@ bind_onscreen_with_context (CoglOnscreen *onscreen,
     cogl_onscreen_egl_get_instance_private (onscreen_egl);
   CoglFramebuffer *framebuffer = COGL_FRAMEBUFFER (onscreen);
   CoglContext *context = cogl_framebuffer_get_context (framebuffer);
+  CoglDisplay *display = cogl_context_get_display (context);
 
-  gboolean status = _cogl_winsys_egl_make_current (context->display,
+  gboolean status = cogl_display_egl_make_current (COGL_DISPLAY_EGL (display),
                                                    priv->egl_surface,
                                                    priv->egl_surface,
                                                    egl_context);
   if (status)
     {
-      CoglRenderer *renderer = context->display->renderer;
-      CoglRendererEGL *egl_renderer = renderer->winsys;
+      CoglRenderer *renderer = cogl_context_get_renderer (context);
+      EGLDisplay edpy =
+        cogl_renderer_egl_get_edisplay (COGL_RENDERER_EGL (renderer));
 
-      if (egl_renderer->pf_eglSwapBuffersWithDamageKHR)
-        {
-          priv->pf_eglSwapBuffersWithDamage =
-            egl_renderer->pf_eglSwapBuffersWithDamageKHR;
-        }
-      else
-        {
-          priv->pf_eglSwapBuffersWithDamage =
-            egl_renderer->pf_eglSwapBuffersWithDamageEXT;
-        }
-
-      eglSwapInterval (egl_renderer->edpy, 1);
+      eglSwapInterval (edpy, 1);
     }
 }
 
@@ -154,9 +116,11 @@ cogl_onscreen_egl_bind (CoglOnscreen *onscreen)
 {
   CoglFramebuffer *framebuffer = COGL_FRAMEBUFFER (onscreen);
   CoglContext *context = cogl_framebuffer_get_context (framebuffer);
-  CoglDisplayEGL *egl_display = context->display->winsys;
+  CoglDisplay *display = cogl_context_get_display (context);
+  CoglDisplayEGL *display_egl = COGL_DISPLAY_EGL (display);
 
-  bind_onscreen_with_context (onscreen, egl_display->egl_context);
+  bind_onscreen_with_context (onscreen,
+                              cogl_display_egl_get_egl_context (display_egl));
 }
 
 #ifndef EGL_BUFFER_AGE_EXT
@@ -171,22 +135,24 @@ cogl_onscreen_egl_get_buffer_age (CoglOnscreen *onscreen)
     cogl_onscreen_egl_get_instance_private (onscreen_egl);
   CoglFramebuffer *framebuffer = COGL_FRAMEBUFFER (onscreen);
   CoglContext *context = cogl_framebuffer_get_context (framebuffer);
-  CoglRenderer *renderer = context->display->renderer;
-  CoglRendererEGL *egl_renderer = renderer->winsys;
-  CoglDisplayEGL *egl_display = context->display->winsys;
+  CoglRenderer *renderer = cogl_context_get_renderer (context);
+  CoglRendererEGL *renderer_egl = COGL_RENDERER_EGL (renderer);
+  EGLDisplay edpy = cogl_renderer_egl_get_edisplay (renderer_egl);
+  CoglDisplay *display = cogl_context_get_display (context);
+  CoglDisplayEGL *display_egl = COGL_DISPLAY_EGL (display);
   EGLSurface surface = priv->egl_surface;
   static gboolean warned = FALSE;
   int age = 0;
 
-  if (!(egl_renderer->private_features & COGL_EGL_WINSYS_FEATURE_BUFFER_AGE))
+  if (!cogl_renderer_egl_has_feature (renderer_egl, COGL_EGL_WINSYS_FEATURE_BUFFER_AGE))
     return 0;
 
-  if (!_cogl_winsys_egl_make_current (context->display,
+  if (!cogl_display_egl_make_current (display_egl,
 				      surface, surface,
-                                      egl_display->egl_context))
+                                      cogl_display_egl_get_egl_context (display_egl)))
     return 0;
 
-  if (!eglQuerySurface (egl_renderer->edpy, surface, EGL_BUFFER_AGE_EXT, &age))
+  if (!eglQuerySurface (edpy, surface, EGL_BUFFER_AGE_EXT, &age))
     {
       if (!warned)
         g_critical ("Failed to query buffer age, got error %x", eglGetError ());
@@ -200,7 +166,7 @@ cogl_onscreen_egl_get_buffer_age (CoglOnscreen *onscreen)
   return age;
 }
 
-static void
+static gboolean
 cogl_onscreen_egl_swap_region (CoglOnscreen    *onscreen,
                                const MtkRegion *region,
                                CoglFrameInfo   *info,
@@ -211,8 +177,9 @@ cogl_onscreen_egl_swap_region (CoglOnscreen    *onscreen,
     cogl_onscreen_egl_get_instance_private (onscreen_egl);
   CoglFramebuffer *framebuffer = COGL_FRAMEBUFFER (onscreen);
   CoglContext *context = cogl_framebuffer_get_context (framebuffer);
-  CoglRenderer *renderer = context->display->renderer;
-  CoglRendererEGL *egl_renderer = renderer->winsys;
+  CoglRenderer *renderer = cogl_context_get_renderer (context);
+  CoglRendererEGL *renderer_egl = COGL_RENDERER_EGL (renderer);
+  g_autoptr (GError) error = NULL;
   int n_rectangles;
   int *egl_rectangles;
 
@@ -231,14 +198,21 @@ cogl_onscreen_egl_swap_region (CoglOnscreen    *onscreen,
                                         COGL_FRAMEBUFFER (onscreen),
                                         COGL_FRAMEBUFFER_STATE_BIND);
 
-  if (egl_renderer->pf_eglSwapBuffersRegion (egl_renderer->edpy,
-                                             priv->egl_surface,
-                                             n_rectangles,
-                                             egl_rectangles) == EGL_FALSE)
-    g_warning ("Error reported by eglSwapBuffersRegion");
+  if (!cogl_renderer_egl_swap_buffers_region (renderer_egl,
+                                              priv->egl_surface,
+                                              n_rectangles,
+                                              egl_rectangles,
+                                              &error))
+    {
+      g_warning ("Error reported by eglSwapBuffersRegion: %s",
+                  error ? error->message : "unknown");
+      return FALSE;
+    }
 
   /* Update latest sync object after buffer swap */
   cogl_framebuffer_flush (framebuffer);
+
+  return TRUE;
 }
 
 static void
@@ -250,12 +224,12 @@ cogl_onscreen_egl_queue_damage_region (CoglOnscreen    *onscreen,
     cogl_onscreen_egl_get_instance_private (onscreen_egl);
   CoglFramebuffer *framebuffer = COGL_FRAMEBUFFER (onscreen);
   CoglContext *context = cogl_framebuffer_get_context (framebuffer);
-  CoglRenderer *renderer = context->display->renderer;
-  CoglRendererEGL *egl_renderer = renderer->winsys;
+  CoglRenderer *renderer = cogl_context_get_renderer (context);
+  CoglRendererEGL *renderer_egl = COGL_RENDERER_EGL (renderer);
   int n_rectangles;
   int *egl_rectangles;
 
-  if (!egl_renderer->pf_eglSetDamageRegion)
+  if (!cogl_renderer_egl_has_set_damage_region (renderer_egl))
     return;
 
   g_return_if_fail (region);
@@ -268,35 +242,14 @@ cogl_onscreen_egl_queue_damage_region (CoglOnscreen    *onscreen,
                                 cogl_framebuffer_get_height (framebuffer),
                                 egl_rectangles);
 
-  if (egl_renderer->pf_eglSetDamageRegion (egl_renderer->edpy,
-                                           priv->egl_surface,
-                                           egl_rectangles,
-                                           n_rectangles) == EGL_FALSE)
+  if (!cogl_renderer_egl_set_damage_region (renderer_egl,
+                                            priv->egl_surface,
+                                            egl_rectangles,
+                                            n_rectangles))
     g_warning ("Error reported by eglSetDamageRegion");
 }
 
-void
-cogl_onscreen_egl_maybe_create_timestamp_query (CoglOnscreen  *onscreen,
-                                                CoglFrameInfo *info)
-{
-  CoglFramebuffer *framebuffer = COGL_FRAMEBUFFER (onscreen);
-  CoglContext *context = cogl_framebuffer_get_context (framebuffer);
-
-  if (!cogl_context_has_feature (context, COGL_FEATURE_ID_TIMESTAMP_QUERY))
-    return;
-
-  info->gpu_time_before_buffer_swap_ns =
-    cogl_context_get_gpu_time_ns (context);
-  info->cpu_time_before_buffer_swap_us = g_get_monotonic_time ();
-
-  /* Set up a timestamp query for when all rendering will be finished. */
-  info->timestamp_query =
-    cogl_framebuffer_create_timestamp_query (framebuffer);
-
-  info->has_valid_gpu_rendering_duration = TRUE;
-}
-
-static void
+static gboolean
 cogl_onscreen_egl_swap_buffers_with_damage (CoglOnscreen    *onscreen,
                                             const MtkRegion *region,
                                             CoglFrameInfo   *info,
@@ -307,8 +260,9 @@ cogl_onscreen_egl_swap_buffers_with_damage (CoglOnscreen    *onscreen,
     cogl_onscreen_egl_get_instance_private (onscreen_egl);
   CoglFramebuffer *framebuffer = COGL_FRAMEBUFFER (onscreen);
   CoglContext *context = cogl_framebuffer_get_context (framebuffer);
-  CoglRenderer *renderer = context->display->renderer;
-  CoglRendererEGL *egl_renderer = renderer->winsys;
+  CoglRenderer *renderer = cogl_context_get_renderer (context);
+  CoglRendererEGL *renderer_egl = COGL_RENDERER_EGL (renderer);
+  EGLDisplay egl_display = cogl_renderer_egl_get_edisplay (renderer_egl);
 
   COGL_TRACE_BEGIN_SCOPED (CoglOnscreenEGLSwapBuffersWithDamage,
                            "Cogl::Onscreen::egl_swap_buffers_with_damage()");
@@ -323,8 +277,9 @@ cogl_onscreen_egl_swap_buffers_with_damage (CoglOnscreen    *onscreen,
                                         framebuffer,
                                         COGL_FRAMEBUFFER_STATE_BIND);
 
-  if (region && priv->pf_eglSwapBuffersWithDamage)
+  if (region && cogl_renderer_egl_has_swap_buffers_with_damage (renderer_egl))
     {
+      g_autoptr (GError) error = NULL;
       int n_rectangles;
       int *egl_rectangles;
 
@@ -334,17 +289,28 @@ cogl_onscreen_egl_swap_buffers_with_damage (CoglOnscreen    *onscreen,
                                     cogl_framebuffer_get_height (framebuffer),
                                     egl_rectangles);
 
-      if (priv->pf_eglSwapBuffersWithDamage (egl_renderer->edpy,
-                                             priv->egl_surface,
-                                             egl_rectangles,
-                                             n_rectangles) == EGL_FALSE)
-        g_warning ("Error reported by eglSwapBuffersWithDamage");
+      if (!cogl_renderer_egl_swap_buffers_with_damage (renderer_egl,
+                                                       priv->egl_surface,
+                                                       egl_rectangles,
+                                                       n_rectangles,
+                                                       &error))
+        {
+          g_warning ("Error reported by eglSwapBuffersWithDamage: %s",
+                     error ? error->message : "unknown");
+          return FALSE;
+        }
     }
-  else
-    eglSwapBuffers (egl_renderer->edpy, priv->egl_surface);
+  else if (eglSwapBuffers (egl_display, priv->egl_surface) == EGL_FALSE)
+    {
+      g_warning ("Error 0x%x reported by eglSwapBuffers",
+                 (unsigned int) eglGetError ());
+      return FALSE;
+    }
 
   /* Update latest sync object after buffer swap */
   cogl_framebuffer_flush (framebuffer);
+
+  return TRUE;
 }
 
 void

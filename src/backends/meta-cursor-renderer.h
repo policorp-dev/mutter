@@ -25,7 +25,6 @@
 #include <glib-object.h>
 
 #include "backends/meta-backend-types.h"
-#include "backends/meta-cursor.h"
 #include "core/util-private.h"
 
 #define META_TYPE_HW_CURSOR_INHIBITOR (meta_hw_cursor_inhibitor_get_type ())
@@ -49,32 +48,46 @@ struct _MetaCursorRendererClass
 {
   GObjectClass parent_class;
 
-  gboolean (* update_cursor) (MetaCursorRenderer *renderer,
-                              MetaCursorSprite   *cursor_sprite);
+  void (* update_sprite) (MetaCursorRenderer *renderer,
+                          ClutterSprite      *sprite);
+
+  void (* update_cursor) (MetaCursorRenderer *renderer,
+                          ClutterCursor      *cursor);
+
+  gboolean (* view_has_hw_cursor) (MetaCursorRenderer *renderer,
+                                   ClutterStageView   *view);
 };
 
-MetaCursorRenderer * meta_cursor_renderer_new (MetaBackend        *backend,
-                                               ClutterInputDevice *device);
+MetaCursorRenderer * meta_cursor_renderer_new (MetaBackend *backend);
 
 void meta_cursor_renderer_set_cursor (MetaCursorRenderer *renderer,
-                                      MetaCursorSprite   *cursor_sprite);
+                                      ClutterCursor      *cursor);
+
+void meta_cursor_renderer_prepare_cursor (MetaCursorRenderer *renderer,
+                                          ClutterCursor      *cursor);
 
 void meta_cursor_renderer_update_position (MetaCursorRenderer *renderer);
 void meta_cursor_renderer_force_update (MetaCursorRenderer *renderer);
 
 META_EXPORT_TEST
-MetaCursorSprite * meta_cursor_renderer_get_cursor (MetaCursorRenderer *renderer);
+ClutterCursor * meta_cursor_renderer_get_cursor (MetaCursorRenderer *renderer);
 
 graphene_rect_t meta_cursor_renderer_calculate_rect (MetaCursorRenderer *renderer,
-                                                     MetaCursorSprite   *cursor_sprite);
+                                                     ClutterCursor      *cursor);
 
 void meta_cursor_renderer_emit_painted (MetaCursorRenderer *renderer,
-                                        MetaCursorSprite   *cursor_sprite,
+                                        ClutterCursor      *cursor,
                                         ClutterStageView   *stage_view,
                                         int64_t             view_frame_counter);
-ClutterInputDevice * meta_cursor_renderer_get_input_device (MetaCursorRenderer *renderer);
+
+ClutterSprite * meta_cursor_renderer_get_sprite (MetaCursorRenderer *renderer);
+
+void meta_cursor_renderer_set_sprite (MetaCursorRenderer *renderer,
+                                      ClutterSprite      *sprite);
 
 void meta_cursor_renderer_update_stage_overlay (MetaCursorRenderer *renderer,
-                                                MetaCursorSprite   *cursor_sprite);
+                                                ClutterCursor      *cursor);
 
-MetaBackend * meta_cursor_renderer_get_backend (MetaCursorRenderer *renderer);
+META_EXPORT_TEST
+gboolean meta_cursor_renderer_needs_overlay_on_view (MetaCursorRenderer *renderer,
+                                                     ClutterStageView   *view);

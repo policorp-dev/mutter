@@ -22,7 +22,7 @@
 
 #include <gio/gio.h>
 
-#include "backends/meta-monitor.h"
+#include "backends/meta-monitor-private.h"
 #include "core/meta-context-private.h"
 #include "core/window-private.h"
 #include "wayland/meta-wayland.h"
@@ -38,12 +38,11 @@ typedef enum _WindowState
   WINDOW_STATE_MAXIMIZED = 2,
   WINDOW_STATE_TILED_LEFT = 3,
   WINDOW_STATE_TILED_RIGHT = 4,
+  WINDOW_STATE_FULLSCREEN = 5,
 } WindowState;
 
 struct _MetaWaylandXdgToplevelState
 {
-  MetaWaylandXdgSessionState *session_state;
-
   WindowState window_state;
   struct {
     MtkRectangle rect;
@@ -108,6 +107,8 @@ window_state_to_string (WindowState state)
       return "tiled-left";
     case WINDOW_STATE_TILED_RIGHT:
       return "tiled-right";
+    case WINDOW_STATE_FULLSCREEN:
+      return "fullscreen";
     }
 
   g_assert_not_reached ();
@@ -136,6 +137,7 @@ meta_wayland_xdg_toplevel_state_to_string (MetaWaylandXdgToplevelState *state)
     case WINDOW_STATE_MAXIMIZED:
     case WINDOW_STATE_TILED_LEFT:
     case WINDOW_STATE_TILED_RIGHT:
+    case WINDOW_STATE_FULLSCREEN:
       g_string_append_printf (str, " Rect [%d,%d +%d,%d]",
                               state->tiled.rect.x,
                               state->tiled.rect.y,
@@ -157,7 +159,6 @@ meta_wayland_xdg_session_state_ensure_toplevel (MetaWaylandXdgSessionState *sess
   if (!toplevel_state)
     {
       toplevel_state = g_new0 (MetaWaylandXdgToplevelState, 1);
-      toplevel_state->session_state = session_state;
       g_hash_table_insert (session_state->toplevels,
                            g_strdup (name), toplevel_state);
     }
@@ -182,7 +183,7 @@ meta_wayland_xdg_session_state_serialize (MetaSessionState *session_state,
 {
   MetaWaylandXdgSessionState *xdg_session_state =
     META_WAYLAND_XDG_SESSION_STATE (session_state);
-  GHashTable *toplevels;
+  g_autoptr (GHashTable) toplevels = NULL;
   GHashTableIter iter;
   gpointer key, value;
   GvdbItem *item;
@@ -200,7 +201,7 @@ meta_wayland_xdg_session_state_serialize (MetaSessionState *session_state,
     {
       char *name = key;
       MetaWaylandXdgToplevelState *toplevel_state = value;
-      GHashTable *toplevel;
+      g_autoptr (GHashTable) toplevel = NULL;
 
       meta_topic (META_DEBUG_SESSION_MANAGEMENT,
                   "Serializing toplevel state %s", name);
@@ -221,6 +222,7 @@ meta_wayland_xdg_session_state_serialize (MetaSessionState *session_state,
         case WINDOW_STATE_MAXIMIZED:
         case WINDOW_STATE_TILED_LEFT:
         case WINDOW_STATE_TILED_RIGHT:
+        case WINDOW_STATE_FULLSCREEN:
           item = gvdb_hash_table_insert (toplevel, "tiled-rect");
           gvdb_item_set_value (item, new_rect_variant (&toplevel_state->tiled.rect));
           break;
@@ -292,7 +294,7 @@ meta_wayland_xdg_session_state_parse (MetaSessionState  *session_state,
       tiled_rect = gvdb_table_get_value (toplevel, "tiled-rect");
       if (tiled_rect && g_variant_is_of_type (tiled_rect, G_VARIANT_TYPE ("(iiii)")))
         {
-          variant_to_rect (floating_rect, &toplevel_state->tiled.rect);
+          variant_to_rect (tiled_rect, &toplevel_state->tiled.rect);
         }
 
       is_minimized = gvdb_table_get_value (toplevel, "is-minimized");
@@ -321,6 +323,7 @@ meta_wayland_xdg_session_state_save_window (MetaSessionState *state,
     META_WAYLAND_XDG_SESSION_STATE (state);
   MetaWaylandXdgToplevelState *toplevel_state;
   MtkRectangle rect;
+  MetaTileMode tile_mode;
 
   toplevel_state =
     meta_wayland_xdg_session_state_ensure_toplevel (xdg_session_state,
@@ -331,20 +334,27 @@ meta_wayland_xdg_session_state_save_window (MetaSessionState *state,
                 "minimized", &toplevel_state->is_minimized,
                 NULL);
 
-  if (meta_window_get_maximized (window) ==
-      (META_MAXIMIZE_VERTICAL | META_MAXIMIZE_HORIZONTAL))
+  tile_mode = meta_window_config_get_tile_mode (window->config);
+
+  if (meta_window_is_maximized (window))
     {
       toplevel_state->window_state = WINDOW_STATE_MAXIMIZED;
 
       toplevel_state->tiled.rect = rect;
     }
-  else if (window->tile_mode == META_TILE_LEFT ||
-           window->tile_mode == META_TILE_RIGHT)
+  else if (tile_mode == META_TILE_LEFT ||
+           tile_mode == META_TILE_RIGHT)
     {
-      if (window->tile_mode == META_TILE_LEFT)
+      if (tile_mode == META_TILE_LEFT)
         toplevel_state->window_state = WINDOW_STATE_TILED_LEFT;
-      else if (window->tile_mode == META_TILE_RIGHT)
+      else if (tile_mode == META_TILE_RIGHT)
         toplevel_state->window_state = WINDOW_STATE_TILED_RIGHT;
+
+      toplevel_state->tiled.rect = rect;
+    }
+  else if (meta_window_is_fullscreen (window))
+    {
+      toplevel_state->window_state = WINDOW_STATE_FULLSCREEN;
 
       toplevel_state->tiled.rect = rect;
     }
@@ -392,10 +402,11 @@ meta_wayland_xdg_session_state_restore_window (MetaSessionState *state,
     META_WAYLAND_XDG_SESSION_STATE (state);
   MetaWaylandXdgToplevelState *toplevel_state;
   MtkRectangle *rect = NULL;
-  MetaLogicalMonitor *target_monitor = NULL;
 
   toplevel_state = g_hash_table_lookup (xdg_session_state->toplevels, name);
   if (!toplevel_state)
+    return FALSE;
+  if (toplevel_state->window_state == WINDOW_STATE_NONE)
     return FALSE;
 
   switch (toplevel_state->window_state)
@@ -406,15 +417,22 @@ meta_wayland_xdg_session_state_restore_window (MetaSessionState *state,
       rect = &toplevel_state->floating.rect;
       break;
     case WINDOW_STATE_MAXIMIZED:
+    case WINDOW_STATE_FULLSCREEN:
       rect = &toplevel_state->tiled.rect;
       break;
     case WINDOW_STATE_TILED_LEFT:
     case WINDOW_STATE_TILED_RIGHT:
       rect = &toplevel_state->tiled.rect;
+      break;
+    }
+
+  if (rect)
+    {
+      MetaLogicalMonitor *target_monitor;
+
       target_monitor = determine_monitor_for_rect (window, rect);
       if (target_monitor)
-        window->tile_monitor_number = target_monitor->number;
-      break;
+        g_set_object (&window->target_monitor, target_monitor);
     }
 
   if (toplevel_state->workspace_idx >= 0)
@@ -424,22 +442,20 @@ meta_wayland_xdg_session_state_restore_window (MetaSessionState *state,
                                              TRUE);
     }
 
-  if (rect)
-    {
-      meta_window_move_resize (window,
-                               (META_MOVE_RESIZE_WAYLAND_CLIENT_RESIZE |
-                                META_MOVE_RESIZE_WAYLAND_FINISH_MOVE_RESIZE |
-                                META_MOVE_RESIZE_MOVE_ACTION |
-                                META_MOVE_RESIZE_RESIZE_ACTION |
-                                META_MOVE_RESIZE_CONSTRAIN),
-                               *rect);
-    }
-
   switch (toplevel_state->window_state)
     {
     case WINDOW_STATE_NONE:
-    case WINDOW_STATE_FLOATING:
       break;
+    case WINDOW_STATE_FLOATING:
+      {
+        g_autoptr (MetaWindowConfig) config = NULL;
+
+        config = meta_window_config_new_from (window->config);
+        meta_window_config_set_position (config, rect->x, rect->y);
+        meta_window_config_set_size (config, rect->width, rect->height);
+        meta_window_process_config (window, config);
+        break;
+      }
     case WINDOW_STATE_TILED_LEFT:
       meta_window_tile (window, META_TILE_LEFT);
       break;
@@ -447,15 +463,15 @@ meta_wayland_xdg_session_state_restore_window (MetaSessionState *state,
       meta_window_tile (window, META_TILE_RIGHT);
       break;
     case WINDOW_STATE_MAXIMIZED:
-      meta_window_maximize (window, META_MAXIMIZE_VERTICAL |
-                                    META_MAXIMIZE_HORIZONTAL);
+      meta_window_maximize (window);
+      break;
+    case WINDOW_STATE_FULLSCREEN:
+      meta_window_make_fullscreen (window);
       break;
     }
 
   if (toplevel_state->is_minimized)
     meta_window_minimize (window);
-
-  window->placed = TRUE;
 
   if (meta_is_topic_enabled (META_DEBUG_SESSION_MANAGEMENT))
     {
@@ -481,6 +497,16 @@ meta_wayland_xdg_session_state_remove_window (MetaSessionState *state,
   g_hash_table_remove (xdg_session_state->toplevels, name);
 }
 
+static gboolean
+meta_wayland_xdg_session_state_has_window (MetaSessionState *state,
+                                           const char       *name)
+{
+  MetaWaylandXdgSessionState *xdg_session_state =
+    META_WAYLAND_XDG_SESSION_STATE (state);
+
+  return g_hash_table_contains (xdg_session_state->toplevels, name);
+}
+
 static void
 meta_wayland_xdg_session_state_class_init (MetaWaylandXdgSessionStateClass *klass)
 {
@@ -496,6 +522,8 @@ meta_wayland_xdg_session_state_class_init (MetaWaylandXdgSessionStateClass *klas
     meta_wayland_xdg_session_state_restore_window;
   session_state_class->remove_window =
     meta_wayland_xdg_session_state_remove_window;
+  session_state_class->has_window =
+    meta_wayland_xdg_session_state_has_window;
 }
 
 static void

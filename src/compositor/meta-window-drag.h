@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "core/util-private.h"
 #include "meta/common.h"
 #include "meta/window.h"
 
@@ -37,16 +38,24 @@ G_DECLARE_FINAL_TYPE (MetaWindowDrag, meta_window_drag,
 MetaWindowDrag * meta_window_drag_new (MetaWindow *window,
                                        MetaGrabOp  grab_op);
 
-gboolean meta_window_drag_begin (MetaWindowDrag       *drag,
-                                 ClutterInputDevice   *device,
-                                 ClutterEventSequence *sequence,
-                                 uint32_t              timestamp,
-                                 MetaDragWindowFlags   flags);
+gboolean meta_window_drag_begin (MetaWindowDrag      *drag,
+                                 ClutterSprite       *sprite,
+                                 uint32_t             timestamp,
+                                 MetaDragWindowFlags  flags);
 
+META_EXPORT_TEST
 void meta_window_drag_end (MetaWindowDrag *drag);
 
 void meta_window_drag_update_resize (MetaWindowDrag *drag);
 
+META_EXPORT_TEST
+void meta_window_drag_calculate_window_position (MetaWindowDrag *window_drag,
+                                                 int             window_width,
+                                                 int             window_height,
+                                                 int            *out_x,
+                                                 int            *out_y);
+
+META_EXPORT_TEST
 MetaWindow * meta_window_drag_get_window (MetaWindowDrag *window_drag);
 
 MetaGrabOp meta_window_drag_get_grab_op (MetaWindowDrag *window_drag);
@@ -58,3 +67,11 @@ void meta_window_drag_set_position_hint (MetaWindowDrag   *window_drag,
 
 gboolean meta_window_drag_process_event (MetaWindowDrag     *window_drag,
                                          const ClutterEvent *event);
+
+void meta_window_drag_calculate_window_size (MetaWindowDrag *window_drag,
+                                             int            *out_width,
+                                             int            *out_height);
+
+void meta_window_drag_destroy (MetaWindowDrag *window_drag);
+
+gboolean meta_window_drag_is_ending (MetaWindowDrag *window_drag);

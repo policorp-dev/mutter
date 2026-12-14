@@ -22,10 +22,10 @@
 #include "wayland/meta-wayland-cursor-surface.h"
 
 #include "backends/meta-backend-private.h"
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "cogl/cogl.h"
 #include "core/boxes-private.h"
-#include "wayland/meta-cursor-sprite-wayland.h"
+#include "wayland/meta-cursor-wayland.h"
 #include "wayland/meta-wayland-buffer.h"
 #include "wayland/meta-wayland-presentation-time-private.h"
 #include "wayland/meta-wayland-private.h"
@@ -36,7 +36,7 @@ struct _MetaWaylandCursorSurfacePrivate
 {
   int hot_x;
   int hot_y;
-  MetaCursorSpriteWayland *cursor_sprite;
+  MetaCursorWayland *cursor_sprite;
   MetaCursorRenderer *cursor_renderer;
   MetaWaylandBuffer *buffer;
   struct wl_list frame_callbacks;
@@ -54,7 +54,6 @@ update_cursor_sprite_texture (MetaWaylandCursorSurface *cursor_surface)
     meta_wayland_cursor_surface_get_instance_private (cursor_surface);
   MetaWaylandSurface *surface =
     meta_wayland_surface_role_get_surface (META_WAYLAND_SURFACE_ROLE (cursor_surface));
-  MetaCursorSprite *cursor_sprite = META_CURSOR_SPRITE (priv->cursor_sprite);
   MetaMultiTexture *texture;
 
   if (!priv->cursor_renderer)
@@ -87,14 +86,14 @@ update_cursor_sprite_texture (MetaWaylandCursorSurface *cursor_surface)
           hotspot_scale_y = surface->applied_state.scale;
         }
 
-      meta_cursor_sprite_set_texture (cursor_sprite,
-                                      meta_multi_texture_get_plane (texture, 0),
-                                      (int) roundf (priv->hot_x * hotspot_scale_x),
-                                      (int) roundf (priv->hot_y * hotspot_scale_y));
+      meta_cursor_wayland_set_texture (priv->cursor_sprite,
+                                       meta_multi_texture_get_plane (texture, 0),
+                                       (int) roundf (priv->hot_x * hotspot_scale_x),
+                                       (int) roundf (priv->hot_y * hotspot_scale_y));
     }
   else
     {
-      meta_cursor_sprite_set_texture (cursor_sprite, NULL, 0, 0);
+      meta_cursor_wayland_set_texture (priv->cursor_sprite, NULL, 0, 0);
     }
 
   meta_cursor_renderer_force_update (priv->cursor_renderer);
@@ -207,7 +206,13 @@ meta_wayland_cursor_surface_is_on_logical_monitor (MetaWaylandSurfaceRole *role,
     META_WAYLAND_CURSOR_SURFACE (surface->role);
   MetaWaylandCursorSurfacePrivate *priv =
     meta_wayland_cursor_surface_get_instance_private (cursor_surface);
-  ClutterInputDevice *device;
+  MetaContext *context =
+    meta_wayland_compositor_get_context (surface->compositor);
+  MetaBackend *backend = meta_context_get_backend (context);
+  ClutterBackend *clutter_backend =
+    meta_backend_get_clutter_backend (backend);
+  ClutterSeat *seat = clutter_backend_get_default_seat (clutter_backend);
+  ClutterSprite *sprite;
   graphene_point_t point;
   graphene_rect_t logical_monitor_rect;
 
@@ -217,9 +222,8 @@ meta_wayland_cursor_surface_is_on_logical_monitor (MetaWaylandSurfaceRole *role,
   logical_monitor_rect =
     mtk_rectangle_to_graphene_rect (&logical_monitor->rect);
 
-  device = meta_cursor_renderer_get_input_device (priv->cursor_renderer);
-  clutter_seat_query_state (clutter_input_device_get_seat (device),
-                            device, NULL, &point, NULL);
+  sprite = meta_cursor_renderer_get_sprite (priv->cursor_renderer);
+  clutter_seat_query_state (seat, sprite, &point, NULL);
 
   return graphene_rect_contains_point (&logical_monitor_rect, &point);
 }
@@ -237,15 +241,17 @@ meta_wayland_cursor_surface_get_preferred_scale_monitor (MetaWaylandSurfaceRole 
   MetaBackend *backend = meta_context_get_backend (context);
   MetaMonitorManager *monitor_manager =
     meta_backend_get_monitor_manager (backend);
-  ClutterInputDevice *device;
+  ClutterBackend *clutter_backend =
+    meta_backend_get_clutter_backend (backend);
+  ClutterSeat *seat = clutter_backend_get_default_seat (clutter_backend);
+  ClutterSprite *sprite;
   graphene_point_t point;
 
   if (!priv->cursor_renderer)
     return FALSE;
 
-  device = meta_cursor_renderer_get_input_device (priv->cursor_renderer);
-  clutter_seat_query_state (clutter_input_device_get_seat (device),
-                            device, NULL, &point, NULL);
+  sprite = meta_cursor_renderer_get_sprite (priv->cursor_renderer);
+  clutter_seat_query_state (seat, sprite, &point, NULL);
 
   return meta_monitor_manager_get_logical_monitor_at (monitor_manager,
                                                       point.x,
@@ -259,16 +265,12 @@ meta_wayland_cursor_surface_dispose (GObject *object)
     META_WAYLAND_CURSOR_SURFACE (object);
   MetaWaylandCursorSurfacePrivate *priv =
     meta_wayland_cursor_surface_get_instance_private (cursor_surface);
-  MetaWaylandSurface *surface =
-    meta_wayland_surface_role_get_surface (META_WAYLAND_SURFACE_ROLE (object));
-  MetaWaylandSeat *seat = surface->compositor->seat;
-  MetaWaylandPointer *pointer = seat->pointer;
   MetaWaylandFrameCallback *cb, *next;
 
   wl_list_for_each_safe (cb, next, &priv->frame_callbacks, link)
     wl_resource_destroy (cb->resource);
 
-  g_clear_object (&priv->cursor_renderer);
+  meta_wayland_cursor_surface_set_renderer (cursor_surface, NULL);
   g_clear_object (&priv->cursor_sprite);
 
   if (priv->buffer)
@@ -276,8 +278,6 @@ meta_wayland_cursor_surface_dispose (GObject *object)
       meta_wayland_buffer_dec_use_count (priv->buffer);
       g_clear_object (&priv->buffer);
     }
-
-  meta_wayland_pointer_update_cursor_surface (pointer);
 
   G_OBJECT_CLASS (meta_wayland_cursor_surface_parent_class)->dispose (object);
 }
@@ -298,6 +298,8 @@ meta_wayland_cursor_surface_constructed (GObject *object)
   MetaCursorTracker *cursor_tracker = meta_backend_get_cursor_tracker (backend);
   MetaWaylandBuffer *buffer;
 
+  G_OBJECT_CLASS (meta_wayland_cursor_surface_parent_class)->constructed (object);
+
   buffer = meta_wayland_surface_get_buffer (surface);
 
   g_warn_if_fail (!buffer || buffer->resource);
@@ -308,8 +310,9 @@ meta_wayland_cursor_surface_constructed (GObject *object)
       meta_wayland_buffer_inc_use_count (priv->buffer);
     }
 
-  priv->cursor_sprite = meta_cursor_sprite_wayland_new (surface,
-                                                        cursor_tracker);
+  priv->cursor_sprite = meta_cursor_wayland_new (surface, cursor_tracker);
+
+  G_OBJECT_CLASS (meta_wayland_cursor_surface_parent_class)->constructed (object);
 }
 
 static void
@@ -341,13 +344,13 @@ meta_wayland_cursor_surface_class_init (MetaWaylandCursorSurfaceClass *klass)
   object_class->dispose = meta_wayland_cursor_surface_dispose;
 }
 
-MetaCursorSprite *
-meta_wayland_cursor_surface_get_sprite (MetaWaylandCursorSurface *cursor_surface)
+ClutterCursor *
+meta_wayland_cursor_surface_get_cursor (MetaWaylandCursorSurface *cursor_surface)
 {
   MetaWaylandCursorSurfacePrivate *priv =
     meta_wayland_cursor_surface_get_instance_private (cursor_surface);
 
-  return META_CURSOR_SPRITE (priv->cursor_sprite);
+  return CLUTTER_CURSOR (priv->cursor_sprite);
 }
 
 void
@@ -367,23 +370,9 @@ meta_wayland_cursor_surface_set_hotspot (MetaWaylandCursorSurface *cursor_surfac
   update_cursor_sprite_texture (cursor_surface);
 }
 
-void
-meta_wayland_cursor_surface_get_hotspot (MetaWaylandCursorSurface *cursor_surface,
-                                         int                      *hotspot_x,
-                                         int                      *hotspot_y)
-{
-  MetaWaylandCursorSurfacePrivate *priv =
-    meta_wayland_cursor_surface_get_instance_private (cursor_surface);
-
-  if (hotspot_x)
-    *hotspot_x = priv->hot_x;
-  if (hotspot_y)
-    *hotspot_y = priv->hot_y;
-}
-
 static void
 on_cursor_painted (MetaCursorRenderer       *renderer,
-                   MetaCursorSprite         *displayed_sprite,
+                   ClutterCursor            *displayed_cursor,
                    ClutterStageView         *stage_view,
                    int64_t                   view_frame_counter,
                    MetaWaylandCursorSurface *cursor_surface)
@@ -400,7 +389,7 @@ on_cursor_painted (MetaCursorRenderer       *renderer,
   MetaWaylandCompositor *compositor =
     meta_context_get_wayland_compositor (context);
 
-  if (displayed_sprite != META_CURSOR_SPRITE (priv->cursor_sprite))
+  if (displayed_cursor != CLUTTER_CURSOR (priv->cursor_sprite))
     return;
 
   while (!wl_list_empty (&priv->frame_callbacks))
@@ -416,6 +405,15 @@ on_cursor_painted (MetaCursorRenderer       *renderer,
                                                  stage_view,
                                                  view_frame_counter,
                                                  cursor_surface);
+}
+
+static void
+cursor_renderer_weak_notify (gpointer  user_data,
+                             GObject  *object_location)
+{
+  MetaWaylandCursorSurface *cursor_surface = user_data;
+
+  meta_wayland_cursor_surface_set_renderer (cursor_surface, NULL);
 }
 
 void
@@ -436,26 +434,19 @@ meta_wayland_cursor_surface_set_renderer (MetaWaylandCursorSurface *cursor_surfa
     {
       g_clear_signal_handler (&priv->cursor_painted_handler_id,
                               priv->cursor_renderer);
-      g_object_unref (priv->cursor_renderer);
+      g_object_weak_unref (G_OBJECT (priv->cursor_renderer),
+                           cursor_renderer_weak_notify, cursor_surface);
     }
   if (renderer)
     {
       priv->cursor_painted_handler_id =
         g_signal_connect_object (renderer, "cursor-painted",
                                  G_CALLBACK (on_cursor_painted), cursor_surface, 0);
-      g_object_ref (renderer);
+      g_object_weak_ref (G_OBJECT (renderer),
+                         cursor_renderer_weak_notify, cursor_surface);
     }
 
   priv->cursor_renderer = renderer;
   update_cursor_sprite_texture (cursor_surface);
   meta_wayland_surface_notify_preferred_scale_monitor (surface);
-}
-
-MetaCursorRenderer *
-meta_wayland_cursor_surface_get_renderer (MetaWaylandCursorSurface *cursor_surface)
-{
-  MetaWaylandCursorSurfacePrivate *priv =
-    meta_wayland_cursor_surface_get_instance_private (cursor_surface);
-
-  return priv->cursor_renderer;
 }

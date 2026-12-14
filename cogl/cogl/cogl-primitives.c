@@ -327,8 +327,8 @@ validate_tex_coords_cb (CoglPipeline *pipeline,
   /* Convert the texture coordinates to GL.
    */
   transform_result =
-    COGL_TEXTURE_GET_CLASS (texture)->transform_quad_coords_to_gl (texture,
-                                                                   out_tex_coords);
+    COGL_TEXTURE_GET_CLASS (texture)->transform_quad_coords (texture,
+                                                             out_tex_coords);
   /* If the texture has waste or we are using GL_TEXTURE_RECT we
    * can't handle texture repeating so we can't use the layer if
    * repeating is required.
@@ -580,7 +580,7 @@ _cogl_rectangles_validate_layer_cb (CoglPipeline *pipeline,
           warning_seen = TRUE;
 
           /* Note: currently only 2D textures can be sliced. */
-          tex_2d = state->ctx->default_gl_texture_2d_tex;
+          tex_2d = cogl_context_get_default_2d_texture (state->ctx);
           cogl_pipeline_set_layer_texture (pipeline, layer_index, tex_2d);
           return TRUE;
         }

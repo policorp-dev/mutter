@@ -17,13 +17,16 @@ Forwarded: no
  src/tests/clutter/conform/grab.c      |  6 ++++++
  src/tests/clutter/conform/meson.build |  8 +++++++-
  src/tests/meson.build                 | 16 ++++++++++++++--
- 4 files changed, 51 insertions(+), 3 deletions(-)
+ src/tests/monitor-tests-common.c      |  6 +++++-
+ src/tests/mtk/meson.build             |  1 +
+ src/tests/mtk/time-utils-tests.c      |  6 ++++++
+ 7 files changed, 63 insertions(+), 4 deletions(-)
 
 diff --git a/src/tests/clutter/conform/gesture.c b/src/tests/clutter/conform/gesture.c
-index f3901a2..c0affef 100644
+index 980233b..fd912de 100644
 --- a/src/tests/clutter/conform/gesture.c
 +++ b/src/tests/clutter/conform/gesture.c
-@@ -133,6 +133,12 @@ gesture_state_machine_move_to_waiting (void)
+@@ -132,6 +132,12 @@ gesture_state_machine_move_to_waiting (void)
    ClutterGesture *gesture = CLUTTER_GESTURE (g_object_new (TEST_TYPE_GESTURE, NULL));
    gboolean was_updated;
  
@@ -36,7 +39,7 @@ index f3901a2..c0affef 100644
    virtual_pointer = clutter_seat_create_virtual_device (seat, CLUTTER_POINTER_DEVICE);
    now_us = g_get_monotonic_time ();
  
-@@ -193,6 +199,12 @@ gesture_state_machine_move_to_cancelled_while_possible (void)
+@@ -192,6 +198,12 @@ gesture_state_machine_move_to_cancelled_while_possible (void)
    gboolean was_updated;
    ClutterGestureState gesture_state_change;
  
@@ -50,8 +53,8 @@ index f3901a2..c0affef 100644
    now_us = g_get_monotonic_time ();
  
 @@ -240,6 +252,12 @@ gesture_state_machine_move_to_cancelled_on_sequence_cancel (void)
-   gboolean was_updated;
    ClutterGestureState gesture_state_change;
+   g_autoptr (ClutterGrab) grab = NULL;
  
 +  if (g_getenv ("DEB_ALLOW_FLAKY_TESTS") == NULL)
 +    {
@@ -93,11 +96,11 @@ index 93a8cf4..9018a53 100644
    pointer = clutter_seat_create_virtual_device (seat, CLUTTER_POINTER_DEVICE);
  
 diff --git a/src/tests/clutter/conform/meson.build b/src/tests/clutter/conform/meson.build
-index 488db05..f32892e 100644
+index f540972..f445409 100644
 --- a/src/tests/clutter/conform/meson.build
 +++ b/src/tests/clutter/conform/meson.build
-@@ -68,6 +68,12 @@ test_env.set('CLUTTER_ENABLE_DIAGNOSTIC', '0')
- test_env.set('GSETTINGS_SCHEMA_DIR', locally_compiled_schemas_dir)
+@@ -75,6 +75,12 @@ foreach name, value: sanitizer_variables
+ endforeach
  
  foreach test : clutter_conform_tests
 +  extra_suites = []
@@ -109,7 +112,7 @@ index 488db05..f32892e 100644
    test_executable = executable('@0@'.format(test),
      sources: [
        '@0@.c'.format(test),
-@@ -83,7 +89,7 @@ foreach test : clutter_conform_tests
+@@ -90,7 +96,7 @@ foreach test : clutter_conform_tests
    )
  
    test(test, test_executable,
@@ -119,10 +122,10 @@ index 488db05..f32892e 100644
      is_parallel: false,
    )
 diff --git a/src/tests/meson.build b/src/tests/meson.build
-index c58f70b..e095e0d 100644
+index a58ddac..e1251f1 100644
 --- a/src/tests/meson.build
 +++ b/src/tests/meson.build
-@@ -514,6 +514,7 @@ test_cases += [
+@@ -696,6 +696,7 @@ test_cases += [
      'name': 'input-capture',
      'suite': 'backends/native',
      'sources': [ 'input-capture-tests.c' ],
@@ -130,11 +133,18 @@ index c58f70b..e095e0d 100644
    },
    {
      'name': 'thread',
-@@ -905,9 +906,20 @@ foreach test_case: test_cases
- 
+@@ -1027,6 +1028,7 @@ wayland_test_cases = [
+   {
+     'name': 'wayland-subsurface',
+     'suite': 'wayland',
++    'flaky': true,
+     'sources': [
+       'wayland-subsurface-tests.c',
+       wayland_test_utils,
+@@ -1310,8 +1312,18 @@ foreach test_case: test_cases
    args = test_case.get('args', [])
+   test_case_env = test_case.get('env', test_env)
  
-+
 +  extra_suites = []
 +
 +  if test_case.get('flaky', false)
@@ -145,14 +155,13 @@ index c58f70b..e095e0d 100644
 +    extra_suites += 'broken'
 +  endif
 +
-   message('test @0@ args: @1@'.format(test_case['name'], args))
    test(test_case['name'], test_executable,
 -    suite: ['core', 'mutter/' + test_case['suite']],
 +    suite: ['core', 'mutter/' + test_case['suite']] + extra_suites,
      args: args,
-     env: test_env,
+     env: test_case_env,
      depends: test_depends,
-@@ -970,7 +982,7 @@ stacking_tests = [
+@@ -1418,7 +1430,7 @@ stacking_tests = [
  
  foreach stacking_test: stacking_tests
    test(stacking_test, test_runner,
@@ -161,3 +170,49 @@ index c58f70b..e095e0d 100644
      env: test_env,
      args: [
        files('stacking' / stacking_test + '.metatest'),
+diff --git a/src/tests/monitor-tests-common.c b/src/tests/monitor-tests-common.c
+index 44dcb10..2780d94 100644
+--- a/src/tests/monitor-tests-common.c
++++ b/src/tests/monitor-tests-common.c
+@@ -276,7 +276,11 @@ meta_check_monitor_test_clients_state (void)
+ 
+   meta_check_test_client_state (wayland_monitor_test_client);
+   meta_check_test_client_state (x11_monitor_test_client);
+-  check_test_client_x11_state (x11_monitor_test_client);
++
++  if (g_getenv ("DEB_ALLOW_FLAKY_TESTS") == NULL)
++    g_test_skip ("https://gitlab.gnome.org/GNOME/mutter/-/issues/4200");
++  else
++    check_test_client_x11_state (x11_monitor_test_client);
+ }
+ 
+ static MetaMonitorTestSetup *
+diff --git a/src/tests/mtk/meson.build b/src/tests/mtk/meson.build
+index 4e21b2f..d372d2d 100644
+--- a/src/tests/mtk/meson.build
++++ b/src/tests/mtk/meson.build
+@@ -30,6 +30,7 @@ test_cases += [
+   {
+     'name': 'mtk-time-utils',
+     'suite': 'unit',
++    'flaky': true,
+     'sources': [
+       'mtk/time-utils-tests.c',
+     ]
+diff --git a/src/tests/mtk/time-utils-tests.c b/src/tests/mtk/time-utils-tests.c
+index 3f54f6b..1b054f8 100644
+--- a/src/tests/mtk/time-utils-tests.c
++++ b/src/tests/mtk/time-utils-tests.c
+@@ -28,6 +28,12 @@ test_extrapolate_interval_boundary (void)
+   int64_t now_us;
+   int64_t next_interval_boundary_us;
+ 
++  if (g_getenv ("DEB_ALLOW_FLAKY_TESTS") == NULL)
++    {
++      g_test_skip ("https://gitlab.gnome.org/GNOME/mutter/-/issues/4199");
++      return;
++    }
++
+   now_us = g_get_monotonic_time ();
+ 
+   next_interval_boundary_us =

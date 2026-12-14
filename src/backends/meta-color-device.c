@@ -29,7 +29,8 @@
 #include "backends/meta-color-manager-private.h"
 #include "backends/meta-color-profile.h"
 #include "backends/meta-color-store.h"
-#include "backends/meta-monitor.h"
+#include "backends/meta-crtc.h"
+#include "backends/meta-monitor-private.h"
 #include "core/meta-debug-control-private.h"
 
 #define EFI_PANEL_COLOR_INFO_PATH \
@@ -74,7 +75,6 @@ struct _MetaColorDevice
   gulong device_profile_ready_handler_id;
 
   MetaColorProfile *assigned_profile;
-  gulong assigned_profile_ready_handler_id;
   GCancellable *assigned_profile_cancellable;
 
   GCancellable *cancellable;
@@ -83,12 +83,20 @@ struct _MetaColorDevice
 
   PendingState pending_state;
   gboolean is_ready;
+  gboolean has_white_point;
+
+  float reference_luminance_factor;
+
+  gboolean is_calibrating;
 };
 
 G_DEFINE_TYPE (MetaColorDevice, meta_color_device,
                G_TYPE_OBJECT)
 
 static const char *efivar_test_path = NULL;
+
+static void setup_created_cd_device (MetaColorDevice *color_device,
+                                     CdDevice        *cd_device);
 
 /*
  * Generate a colord DeviceId according to
@@ -177,7 +185,7 @@ update_assigned_profile (MetaColorDevice *color_device)
   MetaColorManager *color_manager = color_device->color_manager;
   MetaColorStore *color_store =
     meta_color_manager_get_color_store (color_manager);
-  CdProfile *default_profile;
+  g_autoptr (CdProfile) default_profile = NULL;
   GCancellable *cancellable;
 
   default_profile = cd_device_get_default_profile (color_device->cd_device);
@@ -269,7 +277,7 @@ meta_color_device_dispose (GObject *object)
   MetaColorDevice *color_device = META_COLOR_DEVICE (object);
   MetaColorManager *color_manager = color_device->color_manager;
   CdClient *cd_client = meta_color_manager_get_cd_client (color_manager);
-  CdDevice *cd_device;
+  g_autoptr (CdDevice) cd_device = NULL;
   const char *cd_device_id;
 
   meta_topic (META_DEBUG_COLOR,
@@ -292,7 +300,8 @@ meta_color_device_dispose (GObject *object)
   g_clear_object (&color_device->assigned_profile);
   g_clear_object (&color_device->device_profile);
 
-  cd_device = color_device->cd_device;
+  g_set_object (&cd_device, color_device->cd_device);
+
   cd_device_id = color_device->cd_device_id;
   if (!cd_device && !color_device->is_ready &&
       cd_device_id && meta_color_manager_is_ready (color_manager))
@@ -303,7 +312,7 @@ meta_color_device_dispose (GObject *object)
                                     cd_device_id,
                                     &error);
       if (!cd_device &&
-          !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+          !g_error_matches (error, CD_CLIENT_ERROR, CD_CLIENT_ERROR_NOT_FOUND))
         {
           g_warning ("Failed to find colord device %s: %s",
                      cd_device_id, error->message);
@@ -491,14 +500,40 @@ ensure_device_profile_cb (GObject      *source_object,
 }
 
 static void
+on_cd_device_found (GObject      *object,
+                    GAsyncResult *res,
+                    gpointer      user_data)
+{
+  g_autoptr (GError) error = NULL;
+  MetaColorDevice *color_device = user_data;
+  CdDevice *cd_device;
+
+  cd_device = cd_client_find_device_finish (CD_CLIENT (object), res, &error);
+  if (!cd_device)
+    {
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        return;
+
+      g_warning ("Failed to find existing colord device for '%s': %s",
+                 color_device->cd_device_id,
+                 error->message);
+      meta_color_device_notify_ready (color_device, FALSE);
+      return;
+    }
+
+  meta_topic (META_DEBUG_COLOR,
+              "Reusing existing colord device '%s'",
+              color_device->cd_device_id);
+  setup_created_cd_device (color_device, cd_device);
+}
+
+static void
 on_cd_device_created (GObject      *object,
                       GAsyncResult *res,
                       gpointer      user_data)
 {
   CdClient *cd_client = CD_CLIENT (object);
   MetaColorDevice *color_device = user_data;
-  MetaColorManager *color_manager;
-  MetaColorStore *color_store;
   CdDevice *cd_device;
   g_autoptr (GError) error = NULL;
 
@@ -508,12 +543,36 @@ on_cd_device_created (GObject      *object,
       if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
         return;
 
+      if (g_error_matches (error, CD_CLIENT_ERROR, CD_CLIENT_ERROR_ALREADY_EXISTS))
+        {
+          meta_topic (META_DEBUG_COLOR,
+                      "Colord device '%s' already exists, looking it up",
+                      color_device->cd_device_id);
+
+          cd_client_find_device (cd_client,
+                                 color_device->cd_device_id,
+                                 color_device->cancellable,
+                                 on_cd_device_found,
+                                 color_device);
+          return;
+        }
+
       g_warning ("Failed to create colord device for '%s': %s",
                  color_device->cd_device_id,
                  error->message);
       meta_color_device_notify_ready (color_device, FALSE);
       return;
     }
+
+  setup_created_cd_device (color_device, cd_device);
+}
+
+static void
+setup_created_cd_device (MetaColorDevice *color_device,
+                         CdDevice        *cd_device)
+{
+  MetaColorManager *color_manager;
+  MetaColorStore *color_store;
 
   color_device->cd_device = cd_device;
 
@@ -591,7 +650,7 @@ generate_color_device_props (MetaMonitor *monitor)
                            edid_checksum_md5);
     }
 
-  if (meta_monitor_is_laptop_panel (monitor))
+  if (meta_monitor_is_builtin (monitor))
     {
       add_device_property (device_props,
                            CD_DEVICE_PROPERTY_EMBEDDED,
@@ -631,18 +690,52 @@ get_color_metadata_from_monitor (MetaMonitor        *monitor,
                                  ClutterColorimetry *colorimetry,
                                  ClutterEOTF        *eotf)
 {
-  colorimetry->type = CLUTTER_COLORIMETRY_TYPE_COLORSPACE;
-  eotf->type = CLUTTER_EOTF_TYPE_NAMED;
+  MetaOutput *output;
+  const MetaOutputInfo *output_info;
+  MetaEdidInfo *edid_info;
+  const struct di_color_primaries *primaries;
 
   switch (meta_monitor_get_color_mode (monitor))
     {
     case META_COLOR_MODE_DEFAULT:
+      colorimetry->type = CLUTTER_COLORIMETRY_TYPE_COLORSPACE;
       colorimetry->colorspace = CLUTTER_COLORSPACE_SRGB;
-      eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_SRGB;
+      eotf->type = CLUTTER_EOTF_TYPE_NAMED;
+      eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_GAMMA22;
       return;
     case META_COLOR_MODE_BT2100:
+      colorimetry->type = CLUTTER_COLORIMETRY_TYPE_COLORSPACE;
       colorimetry->colorspace = CLUTTER_COLORSPACE_BT2020;
+      eotf->type = CLUTTER_EOTF_TYPE_NAMED;
       eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_PQ;
+      return;
+    case META_COLOR_MODE_SDR_NATIVE:
+      output = meta_monitor_get_main_output (monitor);
+      output_info = meta_output_get_info (output);
+      edid_info = output_info->edid_info;
+      primaries = &edid_info->default_color_primaries;
+      colorimetry->type = CLUTTER_COLORIMETRY_TYPE_PRIMARIES;
+      colorimetry->primaries = g_new (ClutterPrimaries, 1);
+      colorimetry->primaries->r_x = primaries->primary[0].x;
+      colorimetry->primaries->r_y = primaries->primary[0].y;
+      colorimetry->primaries->g_x = primaries->primary[1].x;
+      colorimetry->primaries->g_y = primaries->primary[1].y;
+      colorimetry->primaries->b_x = primaries->primary[2].x;
+      colorimetry->primaries->b_y = primaries->primary[2].y;
+      colorimetry->primaries->w_x = primaries->default_white.x;
+      colorimetry->primaries->w_y = primaries->default_white.y;
+
+      if (G_APPROX_VALUE (edid_info->default_gamma, 2.2f, 0.0001f))
+        {
+          eotf->type = CLUTTER_EOTF_TYPE_NAMED;
+          eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_GAMMA22;
+        }
+      else
+        {
+          eotf->type = CLUTTER_EOTF_TYPE_GAMMA;
+          eotf->gamma_exp = (float) edid_info->default_gamma;
+        }
+
       return;
     }
 
@@ -657,15 +750,11 @@ update_color_state (MetaColorDevice *color_device)
     meta_color_manager_get_backend (color_device->color_manager);
   MetaContext *context = meta_backend_get_context (backend);
   MetaDebugControl *debug_control = meta_context_get_debug_control (context);
-  MetaSettings *settings = meta_backend_get_settings (backend);
   ClutterContext *clutter_context = meta_backend_get_clutter_context (backend);
   g_autoptr (ClutterColorState) color_state = NULL;
-  ClutterColorimetry colorimetry;
+  g_auto (ClutterColorimetry) colorimetry = { 0 };
   ClutterEOTF eotf;
-  MetaMonitorSpec *monitor_spec;
-  MetaColorMode color_mode;
   ClutterLuminance luminance;
-  float reference_luminance_factor;
   UpdateResult result = 0;
 
   get_color_metadata_from_monitor (monitor, &colorimetry, &eotf);
@@ -679,15 +768,7 @@ update_color_state (MetaColorDevice *color_device)
     }
 
   luminance = *clutter_eotf_get_default_luminance (eotf);
-
-  monitor_spec = meta_monitor_get_spec (color_device->monitor);
-  color_mode = meta_monitor_get_color_mode (color_device->monitor);
-  reference_luminance_factor =
-    (float) meta_settings_get_output_luminance (settings,
-                                                monitor_spec,
-                                                color_mode) /
-    100.0f;
-  luminance.ref = luminance.ref * reference_luminance_factor;
+  luminance.ref = luminance.ref * color_device->reference_luminance_factor;
 
   color_state = clutter_color_state_params_new_from_primitives (clutter_context,
                                                                 colorimetry,
@@ -711,7 +792,6 @@ meta_color_device_new (MetaColorManager *color_manager,
   MetaBackend *backend = meta_color_manager_get_backend (color_manager);
   MetaContext *context = meta_backend_get_context (backend);
   MetaDebugControl *debug_control = meta_context_get_debug_control (context);
-  MetaSettings *settings = meta_backend_get_settings (backend);
   MetaColorDevice *color_device;
 
   color_device = g_object_new (META_TYPE_COLOR_DEVICE, NULL);
@@ -719,6 +799,7 @@ meta_color_device_new (MetaColorManager *color_manager,
   color_device->monitor = g_object_ref (monitor);
   color_device->cancellable = g_cancellable_new ();
   color_device->color_manager = color_manager;
+  color_device->reference_luminance_factor = 1.0;
 
   update_color_state (color_device);
 
@@ -737,11 +818,6 @@ meta_color_device_new (MetaColorManager *color_manager,
                           G_CALLBACK (on_manager_ready),
                           color_device);
     }
-
-  g_signal_connect_object (settings, "output-luminance-changed",
-                           G_CALLBACK (meta_color_device_update),
-                           color_device,
-                           G_CONNECT_SWAPPED | G_CONNECT_AFTER);
 
   g_signal_connect_object (debug_control, "notify::force-hdr",
                            G_CALLBACK (meta_color_device_update),
@@ -1109,18 +1185,20 @@ create_icc_profile_from_edid (MetaColorDevice     *color_device,
 }
 
 static void
-create_device_profile_from_edid (MetaColorDevice *color_device,
-                                 GTask           *task)
+create_device_icc_profile (MetaColorDevice *color_device,
+                           GTask           *task)
 {
   const MetaEdidInfo *edid_info =
     meta_monitor_get_edid_info (color_device->monitor);
+  const char *edid_checksum_md5 =
+    meta_monitor_get_edid_checksum_md5 (color_device->monitor);
   GenerateProfileData *data = g_task_get_task_data (task);
   g_autoptr (CdIcc) cd_icc = NULL;
   g_autoptr (GBytes) bytes = NULL;
   g_autofree char *file_md5_checksum = NULL;
   g_autoptr (GError) error = NULL;
 
-  if (edid_info)
+  if (edid_info && edid_checksum_md5)
     {
       meta_topic (META_DEBUG_COLOR,
                   "Generating ICC profile for '%s' from EDID",
@@ -1141,7 +1219,17 @@ create_device_profile_from_edid (MetaColorDevice *color_device,
       if (!cd_icc_create_default_full (cd_icc,
                                        CD_ICC_LOAD_FLAGS_PRIMARIES,
                                        &error))
-        g_clear_object (&cd_icc);
+        {
+          g_clear_object (&cd_icc);
+        }
+      else
+        {
+          cd_icc_add_metadata (cd_icc, CD_PROFILE_PROPERTY_FILENAME,
+                               data->file_path);
+          cd_icc_add_metadata (cd_icc,
+                               CD_PROFILE_METADATA_MAPPING_DEVICE_ID,
+                               color_device->cd_device_id);
+        }
     }
 
   if (!cd_icc)
@@ -1290,13 +1378,27 @@ on_efi_panel_color_info_loaded (GObject      *source_object,
     }
 
 out:
-  create_device_profile_from_edid (color_device, g_steal_pointer (&task));
+  create_device_icc_profile (color_device, g_steal_pointer (&task));
 }
 
 void
 meta_set_color_efivar_test_path (const char *path)
 {
   efivar_test_path = path;
+}
+
+void
+meta_color_device_set_reference_luminance_factor (MetaColorDevice *color_device,
+                                                  float            factor)
+{
+  color_device->reference_luminance_factor = factor;
+  meta_color_device_update (color_device);
+}
+
+float
+meta_color_device_get_reference_luminance_factor (MetaColorDevice *color_device)
+{
+  return color_device->reference_luminance_factor;
 }
 
 void
@@ -1318,7 +1420,7 @@ meta_color_device_generate_profile (MetaColorDevice     *color_device,
   g_task_set_task_data (task, data,
                         (GDestroyNotify) generate_profile_data_free);
 
-  if ((meta_monitor_is_laptop_panel (color_device->monitor) &&
+  if ((meta_monitor_is_builtin (color_device->monitor) &&
        meta_monitor_supports_color_transform (color_device->monitor)) ||
       efivar_test_path)
     {
@@ -1336,7 +1438,7 @@ meta_color_device_generate_profile (MetaColorDevice     *color_device,
     }
   else
     {
-      create_device_profile_from_edid (color_device, task);
+      create_device_icc_profile (color_device, task);
     }
 }
 
@@ -1388,25 +1490,43 @@ update_white_point (MetaColorDevice *color_device)
   MetaColorProfile *color_profile;
   size_t lut_size;
   unsigned int temperature;
+  gboolean is_identity;
+  gboolean applied = FALSE;
 
   if (!meta_color_device_is_ready (color_device))
     return 0;
 
+  /* Night Light needs the temperature, not a profile: both the uncalibrated
+   * gamma ramp and the CTM fallback work without one. Devices that have no
+   * colord profile assigned must still get the temperature applied. */
   color_profile = meta_color_device_get_assigned_profile (color_device);
-  if (!color_profile)
+
+  if (color_device->is_calibrating)
+    temperature = meta_color_manager_get_default_temperature (color_manager);
+  else
+    temperature = meta_color_manager_get_temperature (color_manager);
+
+  /* Without a profile the ramp comes from the temperature alone, and at the
+   * default temperature it is a bit-exact identity. Programming that would
+   * queue a KMS update that cannot change the output, so skip it unless a
+   * non-identity white point is programmed and has to be cleared. */
+  is_identity = !color_profile &&
+    temperature == meta_color_manager_get_default_temperature (color_manager);
+  if (is_identity && !color_device->has_white_point)
     return 0;
 
-  temperature = meta_color_manager_get_temperature (color_manager);
+  color_device->has_white_point = !is_identity;
 
   meta_topic (META_DEBUG_COLOR,
               "Updating white point of device '%s' (%s) "
               "using color profile '%s' and temperature %uK",
               meta_color_device_get_id (color_device),
               meta_monitor_get_connector (monitor),
-              meta_color_profile_get_id (color_profile),
+              color_profile ? meta_color_profile_get_id (color_profile)
+                            : "(none)",
               temperature);
 
-  if (meta_monitor_is_laptop_panel (monitor))
+  if (color_profile && meta_monitor_is_builtin (monitor))
     {
       const char *brightness_profile;
 
@@ -1427,18 +1547,45 @@ update_white_point (MetaColorDevice *color_device)
     {
       g_autoptr (MetaGammaLut) lut = NULL;
 
+      /* Prefer GAMMA_LUT whenever the hardware exposes it, even without a
+       * profile (uncalibrated blackbody ramp), and never fall back to CTM. */
       lut = meta_color_profile_generate_gamma_lut (color_profile,
                                                    temperature,
                                                    lut_size);
 
       meta_monitor_set_gamma_lut (monitor, lut);
+      applied = TRUE;
+    }
+  else if (meta_monitor_is_ctm_supported (monitor))
+    {
+      float red_scale, green_scale, blue_scale;
+      g_autoptr (MetaCtm) ctm = NULL;
+
+      /* Only reached when GAMMA_LUT is unavailable: a diagonal matrix built
+       * from the same blackbody RGB scales the uncalibrated gamma path uses.
+       * No ICC profile is needed, the scales come only from the temperature. */
+      meta_color_get_temperature_rgb_scales (temperature,
+                                             &red_scale,
+                                             &green_scale,
+                                             &blue_scale);
+
+      meta_topic (META_DEBUG_COLOR,
+                  "Falling back to CTM on '%s' (no GAMMA_LUT); scales "
+                  "(%.3f, %.3f, %.3f) for %uK",
+                  meta_color_device_get_id (color_device),
+                  red_scale, green_scale, blue_scale,
+                  temperature);
+
+      ctm = meta_ctm_new_from_rgb_scales (red_scale, green_scale, blue_scale);
+      meta_monitor_set_ctm (monitor, ctm);
+      applied = TRUE;
     }
 
-  return UPDATE_RESULT_CALIBRATION;
+  return applied ? UPDATE_RESULT_CALIBRATION : 0;
 }
 
-void
-meta_color_device_update (MetaColorDevice *color_device)
+static void
+do_update (MetaColorDevice *color_device)
 {
   MetaMonitor *monitor = color_device->monitor;
   UpdateResult result = 0;
@@ -1454,4 +1601,65 @@ meta_color_device_update (MetaColorDevice *color_device)
 
   if (result & UPDATE_RESULT_COLOR_STATE)
     g_signal_emit (color_device, signals[COLOR_STATE_CHANGED], 0);
+}
+
+void
+meta_color_device_update (MetaColorDevice *color_device)
+{
+  if (color_device->is_calibrating)
+    return;
+
+  do_update (color_device);
+}
+
+gboolean
+meta_color_device_start_calibration (MetaColorDevice  *color_device,
+                                     GError          **error)
+{
+  if (!color_device->is_ready)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "Device is not ready");
+      return FALSE;
+    }
+
+  if (meta_monitor_get_gamma_lut_size (color_device->monitor) == 0)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "Device cannot be calibrated");
+      return FALSE;
+    }
+
+  if (color_device->is_calibrating)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "Device is already being calibrated");
+      return FALSE;
+    }
+
+  color_device->is_calibrating = TRUE;
+  do_update (color_device);
+  return TRUE;
+}
+
+void
+meta_color_device_stop_calibration (MetaColorDevice *color_device)
+{
+  g_return_if_fail (color_device->is_ready);
+
+  color_device->is_calibrating = FALSE;
+  do_update (color_device);
+}
+
+size_t
+meta_color_device_get_calibration_lut_size (MetaColorDevice *color_device)
+{
+  return meta_monitor_get_gamma_lut_size (color_device->monitor);
+}
+
+void
+meta_color_device_set_calibration_lut (MetaColorDevice    *color_device,
+                                       const MetaGammaLut *lut)
+{
+  meta_monitor_set_gamma_lut (color_device->monitor, lut);
 }

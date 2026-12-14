@@ -41,6 +41,9 @@
 
 #include <math.h>
 
+#include "clutter/clutter-color-pipeline-shader.h"
+#include "clutter/clutter-context-private.h"
+#include "clutter/clutter-main.h"
 #include "cogl/cogl.h"
 #include "compositor/clutter-utils.h"
 #include "compositor/meta-texture-mipmap.h"
@@ -77,15 +80,6 @@ static CoglPipelineKey opaque_overlay_pipeline_key =
 static CoglPipelineKey blended_overlay_pipeline_key =
   "meta-shaped-texture-blended-pipeline-key";
 
-typedef enum _PipelineCacheSlot
-{
-  PIPELINE_CACHE_SLOT_UNMASKED,
-  PIPELINE_CACHE_SLOT_UNMASKED_TOWER,
-  PIPELINE_CACHE_SLOT_MASKED,
-  PIPELINE_CACHE_SLOT_MASKED_TOWER,
-  PIPELINE_CACHE_SLOT_UNBLENDED,
-  PIPELINE_CACHE_SLOT_UNBLENDED_TOWER,
-} PipelineCacheSlot;
 
 struct _MetaShapedTexture
 {
@@ -95,7 +89,6 @@ struct _MetaShapedTexture
 
   MetaMultiTexture *texture;
   CoglTexture *mask_texture;
-  CoglSnippet *snippet;
   ClutterColorState *color_state;
 
   CoglPipeline *base_pipeline;
@@ -127,6 +120,9 @@ struct _MetaShapedTexture
   int buffer_scale;
 
   guint create_mipmaps : 1;
+
+  MetaMultiTextureAlphaMode premult;
+  MetaMultiTextureCoefficients coeffs;
 };
 
 G_DEFINE_TYPE_WITH_CODE (MetaShapedTexture, meta_shaped_texture, G_TYPE_OBJECT,
@@ -236,6 +232,8 @@ meta_shaped_texture_init (MetaShapedTexture *stex)
   stex->create_mipmaps = TRUE;
   stex->is_y_inverted = TRUE;
   stex->transform = MTK_MONITOR_TRANSFORM_NORMAL;
+  stex->coeffs = META_MULTI_TEXTURE_COEFFICIENTS_NONE;
+  stex->premult = META_MULTI_TEXTURE_ALPHA_MODE_NONE;
 }
 
 static void
@@ -314,16 +312,19 @@ meta_shaped_texture_set_clip_region (MetaShapedTexture *stex,
     stex->clip_region = mtk_region_ref (clip_region);
 }
 
+MtkRegion *
+meta_shaped_texture_get_clip_region (MetaShapedTexture *stex)
+{
+  g_return_val_if_fail (META_IS_SHAPED_TEXTURE (stex), NULL);
+
+  return stex->clip_region;
+}
+
 static void
 meta_shaped_texture_reset_pipelines (MetaShapedTexture *stex)
 {
-  ClutterPipelineCache *pipeline_cache =
-    clutter_context_get_pipeline_cache (stex->clutter_context);
-
   g_clear_object (&stex->base_pipeline);
   g_clear_object (&stex->combined_pipeline);
-
-  clutter_pipeline_cache_unset_all_pipelines (pipeline_cache, stex);
 }
 
 static void
@@ -341,8 +342,6 @@ meta_shaped_texture_dispose (GObject *object)
 
   g_clear_pointer (&stex->opaque_region, mtk_region_unref);
   g_clear_pointer (&stex->clip_region, mtk_region_unref);
-
-  g_clear_pointer (&stex->snippet, g_object_unref);
 
   G_OBJECT_CLASS (meta_shaped_texture_parent_class)->dispose (object);
 }
@@ -411,17 +410,15 @@ static CoglPipeline *
 get_combined_pipeline (MetaShapedTexture   *stex,
                        ClutterPaintContext *paint_context)
 {
-  MetaMultiTextureFormat format;
   CoglPipeline *pipeline;
-  CoglSnippet *fragment_globals_snippet;
-  CoglSnippet *fragment_snippet;
+  MetaMultiTextureCoefficients coeffs;
+  MetaMultiTextureAlphaMode premult;
   int i, n_planes;
 
   if (stex->combined_pipeline)
     return stex->combined_pipeline;
 
   pipeline = cogl_pipeline_copy (get_base_pipeline (stex, paint_context));
-  format = meta_multi_texture_get_format (stex->texture);
   n_planes = meta_multi_texture_get_n_planes (stex->texture);
 
   for (i = 0; i < n_planes; i++)
@@ -430,14 +427,27 @@ get_combined_pipeline (MetaShapedTexture   *stex,
                                        "RGBA = REPLACE(TEXTURE)", NULL);
     }
 
-  meta_multi_texture_format_get_snippets (format,
-                                          &fragment_globals_snippet,
-                                          &fragment_snippet);
-  cogl_pipeline_add_snippet (pipeline, fragment_globals_snippet);
-  cogl_pipeline_add_snippet (pipeline, fragment_snippet);
+  if (stex->coeffs != META_MULTI_TEXTURE_COEFFICIENTS_NONE)
+    {
+      coeffs = stex->coeffs;
+    }
+  else
+    {
+      if (meta_multi_texture_is_simple (stex->texture))
+        coeffs = META_MULTI_TEXTURE_COEFFICIENTS_IDENTITY_FULL;
+      else
+        coeffs = META_MULTI_TEXTURE_COEFFICIENTS_BT709_LIMITED;
+    }
 
-  g_clear_object (&fragment_globals_snippet);
-  g_clear_object (&fragment_snippet);
+  if (stex->premult != META_MULTI_TEXTURE_ALPHA_MODE_NONE)
+    premult = stex->premult;
+  else
+    premult = META_MULTI_TEXTURE_ALPHA_MODE_PREMULT_ELECTRICAL;
+
+  meta_multi_texture_add_pipeline_sampling (stex->texture,
+                                            coeffs,
+                                            premult,
+                                            pipeline);
 
   stex->combined_pipeline = pipeline;
 
@@ -445,25 +455,14 @@ get_combined_pipeline (MetaShapedTexture   *stex,
 }
 
 static void
-attach_and_save_color_snippet (MetaShapedTexture *stex,
-                               ClutterColorState *color_state,
-                               ClutterColorState *target_color_state,
-                               CoglPipeline      *pipeline,
-                               PipelineCacheSlot  cache_slot)
+attach_color_transform (ClutterColorState               *color_state,
+                        ClutterColorState               *target_color_state,
+                        CoglPipeline                    *pipeline,
+                        ClutterColorStateTransformFlags  flags)
 {
-  ClutterPipelineCache *pipeline_cache =
-    clutter_context_get_pipeline_cache (stex->clutter_context);
-
-  clutter_color_state_add_pipeline_transform (color_state,
-                                              target_color_state,
-                                              pipeline);
-
-  clutter_pipeline_cache_set_pipeline (pipeline_cache,
-                                       stex,
-                                       cache_slot,
-                                       color_state,
-                                       target_color_state,
-                                       pipeline);
+  clutter_color_pipeline_shader_set_color_state (pipeline,
+                                                 color_state,
+                                                 target_color_state, flags);
 }
 
 static CoglPipeline *
@@ -471,10 +470,9 @@ get_unmasked_pipeline (MetaShapedTexture   *stex,
                        ClutterPaintContext *paint_context,
                        MetaMultiTexture    *tex)
 {
-  ClutterPipelineCache *pipeline_cache =
-    clutter_context_get_pipeline_cache (stex->clutter_context);
   ClutterColorState *color_state;
   ClutterColorState *target_color_state;
+  CoglPipeline *pipeline;
 
   color_state = stex->color_state;
   target_color_state =
@@ -482,44 +480,14 @@ get_unmasked_pipeline (MetaShapedTexture   *stex,
 
   if (stex->texture == tex)
     {
-      CoglPipeline *pipeline;
-
-      pipeline =
-        clutter_pipeline_cache_get_pipeline (pipeline_cache,
-                                             stex,
-                                             PIPELINE_CACHE_SLOT_UNMASKED,
-                                             color_state,
-                                             target_color_state);
-      if (pipeline)
-        return pipeline;
-
       pipeline = cogl_pipeline_copy (get_combined_pipeline (stex, paint_context));
-      if (stex->snippet)
-        cogl_pipeline_add_layer_snippet (pipeline, 0, stex->snippet);
-
-      attach_and_save_color_snippet (stex,
-                                     color_state, target_color_state,
-                                     pipeline, PIPELINE_CACHE_SLOT_UNMASKED);
+      attach_color_transform (color_state, target_color_state, pipeline, 0);
       return pipeline;
     }
   else
     {
-      CoglPipeline *pipeline;
-
-      pipeline =
-        clutter_pipeline_cache_get_pipeline (pipeline_cache,
-                                             stex,
-                                             PIPELINE_CACHE_SLOT_UNMASKED_TOWER,
-                                             color_state,
-                                             target_color_state);
-      if (pipeline)
-        return pipeline;
-
       pipeline = cogl_pipeline_copy (get_base_pipeline (stex, paint_context));
-
-      attach_and_save_color_snippet (stex,
-                                     color_state, target_color_state,
-                                     pipeline, PIPELINE_CACHE_SLOT_UNMASKED_TOWER);
+      attach_color_transform (color_state, target_color_state, pipeline, 0);
       return pipeline;
     }
 }
@@ -529,10 +497,9 @@ get_masked_pipeline (MetaShapedTexture   *stex,
                      ClutterPaintContext *paint_context,
                      MetaMultiTexture    *tex)
 {
-  ClutterPipelineCache *pipeline_cache =
-    clutter_context_get_pipeline_cache (stex->clutter_context);
   ClutterColorState *color_state;
   ClutterColorState *target_color_state;
+  CoglPipeline *pipeline;
 
   color_state = stex->color_state;
   target_color_state =
@@ -542,50 +509,20 @@ get_masked_pipeline (MetaShapedTexture   *stex,
 
   if (stex->texture == tex)
     {
-      CoglPipeline *pipeline;
-
-      pipeline =
-        clutter_pipeline_cache_get_pipeline (pipeline_cache,
-                                             stex,
-                                             PIPELINE_CACHE_SLOT_MASKED,
-                                             color_state,
-                                             target_color_state);
-      if (pipeline)
-        return pipeline;
-
       pipeline = cogl_pipeline_copy (get_base_pipeline (stex, paint_context));
       cogl_pipeline_set_layer_combine (pipeline, 1,
                                        "RGBA = MODULATE (PREVIOUS, TEXTURE[A])",
                                        NULL);
-      if (stex->snippet)
-        cogl_pipeline_add_layer_snippet (pipeline, 0, stex->snippet);
-
-      attach_and_save_color_snippet (stex,
-                                     color_state, target_color_state,
-                                     pipeline, PIPELINE_CACHE_SLOT_MASKED);
+      attach_color_transform (color_state, target_color_state, pipeline, 0);
       return pipeline;
     }
   else
     {
-      CoglPipeline *pipeline;
-
-      pipeline =
-        clutter_pipeline_cache_get_pipeline (pipeline_cache,
-                                             stex,
-                                             PIPELINE_CACHE_SLOT_MASKED_TOWER,
-                                             color_state,
-                                             target_color_state);
-      if (pipeline)
-        return pipeline;
-
       pipeline = cogl_pipeline_copy (get_base_pipeline (stex, paint_context));
       cogl_pipeline_set_layer_combine (pipeline, 1,
                                        "RGBA = MODULATE (PREVIOUS, TEXTURE[A])",
                                        NULL);
-
-      attach_and_save_color_snippet (stex,
-                                     color_state, target_color_state,
-                                     pipeline, PIPELINE_CACHE_SLOT_MASKED_TOWER);
+      attach_color_transform (color_state, target_color_state, pipeline, 0);
       return pipeline;
     }
 }
@@ -595,10 +532,9 @@ get_unblended_pipeline (MetaShapedTexture   *stex,
                         ClutterPaintContext *paint_context,
                         MetaMultiTexture    *tex)
 {
-  ClutterPipelineCache *pipeline_cache =
-    clutter_context_get_pipeline_cache (stex->clutter_context);
   ClutterColorState *color_state;
   ClutterColorState *target_color_state;
+  CoglPipeline *pipeline;
 
   color_state = stex->color_state;
   target_color_state =
@@ -606,50 +542,23 @@ get_unblended_pipeline (MetaShapedTexture   *stex,
 
   if (stex->texture == tex)
     {
-      CoglPipeline *pipeline;
-
-      pipeline =
-        clutter_pipeline_cache_get_pipeline (pipeline_cache,
-                                             stex,
-                                             PIPELINE_CACHE_SLOT_UNBLENDED,
-                                             color_state,
-                                             target_color_state);
-      if (pipeline)
-        return pipeline;
-
       pipeline = cogl_pipeline_copy (get_combined_pipeline (stex, paint_context));
       cogl_pipeline_set_layer_combine (pipeline, 0,
                                        "RGBA = REPLACE (TEXTURE)",
                                        NULL);
-      if (stex->snippet)
-        cogl_pipeline_add_layer_snippet (pipeline, 0, stex->snippet);
-
-      attach_and_save_color_snippet (stex,
-                                     color_state, target_color_state,
-                                     pipeline, PIPELINE_CACHE_SLOT_UNBLENDED);
+      cogl_pipeline_set_blend (pipeline, "RGBA = ADD (SRC_COLOR, 0)", NULL);
+      attach_color_transform (color_state, target_color_state,
+                              pipeline, CLUTTER_COLOR_STATE_TRANSFORM_OPAQUE);
       return pipeline;
     }
   else
     {
-      CoglPipeline *pipeline;
-
-      pipeline =
-        clutter_pipeline_cache_get_pipeline (pipeline_cache,
-                                             stex,
-                                             PIPELINE_CACHE_SLOT_UNBLENDED_TOWER,
-                                             color_state,
-                                             target_color_state);
-      if (pipeline)
-        return pipeline;
-
       pipeline = cogl_pipeline_copy (get_base_pipeline (stex, paint_context));
       cogl_pipeline_set_layer_combine (pipeline, 0,
                                        "RGBA = REPLACE (TEXTURE)",
                                        NULL);
-
-      attach_and_save_color_snippet (stex,
-                                     color_state, target_color_state,
-                                     pipeline, PIPELINE_CACHE_SLOT_UNBLENDED_TOWER);
+      cogl_pipeline_set_blend (pipeline, "RGBA = ADD (SRC_COLOR, 0)", NULL);
+      attach_color_transform (color_state, target_color_state, pipeline, 0);
       return pipeline;
     }
 }
@@ -784,7 +693,6 @@ set_multi_texture (MetaShapedTexture *stex,
     }
 
   meta_texture_mipmap_set_base_texture (stex->texture_mipmap, stex->texture);
-  meta_texture_mipmap_invalidate (stex->texture_mipmap);
 }
 
 static inline void
@@ -1079,13 +987,12 @@ do_paint_content (MetaShapedTexture   *stex,
   g_clear_pointer (&blended_tex_region, mtk_region_unref);
 }
 
-static void
-meta_shaped_texture_paint_content (ClutterContent      *content,
+void
+meta_shaped_texture_paint_content (MetaShapedTexture   *stex,
                                    ClutterActor        *actor,
                                    ClutterPaintNode    *root_node,
                                    ClutterPaintContext *paint_context)
 {
-  MetaShapedTexture *stex = META_SHAPED_TEXTURE (content);
   ClutterActorBox alloc;
   uint8_t opacity;
 
@@ -1116,6 +1023,18 @@ meta_shaped_texture_paint_content (ClutterContent      *content,
   do_paint_content (stex, root_node, paint_context, &alloc, opacity);
 }
 
+static void
+meta_shaped_texture_clutter_paint_content (ClutterContent      *content,
+                                           ClutterActor        *actor,
+                                           ClutterPaintNode    *root_node,
+                                           ClutterPaintContext *paint_context)
+{
+  meta_shaped_texture_paint_content (META_SHAPED_TEXTURE (content),
+                                     actor,
+                                     root_node,
+                                     paint_context);
+}
+
 static gboolean
 meta_shaped_texture_get_preferred_size (ClutterContent *content,
                                         float          *width,
@@ -1137,7 +1056,7 @@ meta_shaped_texture_get_preferred_size (ClutterContent *content,
 static void
 clutter_content_iface_init (ClutterContentInterface *iface)
 {
-  iface->paint_content = meta_shaped_texture_paint_content;
+  iface->paint_content = meta_shaped_texture_clutter_paint_content;
   iface->get_preferred_size = meta_shaped_texture_get_preferred_size;
 }
 
@@ -1341,23 +1260,6 @@ meta_shaped_texture_set_is_y_inverted (MetaShapedTexture *stex,
   meta_shaped_texture_reset_pipelines (stex);
 
   stex->is_y_inverted = is_y_inverted;
-}
-
-/**
- * meta_shaped_texture_set_snippet: (skip)
- */
-void
-meta_shaped_texture_set_snippet (MetaShapedTexture *stex,
-                                 CoglSnippet       *snippet)
-{
-  if (stex->snippet == snippet)
-    return;
-
-  meta_shaped_texture_reset_pipelines (stex);
-
-  g_clear_pointer (&stex->snippet, g_object_unref);
-  if (snippet)
-    stex->snippet = g_object_ref (snippet);
 }
 
 /**
@@ -1596,30 +1498,30 @@ meta_shaped_texture_should_get_via_offscreen (MetaShapedTexture *stex)
 }
 
 /**
- * meta_shaped_texture_get_image:
+ * meta_shaped_texture_paint_to_bitmap:
  * @stex: A #MetaShapedTexture
  * @clip: (nullable): A clipping rectangle, to help prevent extra processing.
  * In the case that the clipping rectangle is partially or fully
  * outside the bounds of the texture, the rectangle will be clipped.
+ * @format: The pixel format for the image data
  *
- * Flattens the two layers of the shaped texture into one ARGB32
- * image by alpha blending the two images, and returns the flattened
- * image.
+ * Captures the shaped texture contents as a [class@Cogl.Bitmap] in the
+ * specified format.
  *
- * Returns: (nullable) (transfer full): a new cairo surface to be freed with
- * cairo_surface_destroy().
+ * Returns: (nullable) (transfer full): a new [class@Cogl.Bitmap]
  */
-cairo_surface_t *
-meta_shaped_texture_get_image (MetaShapedTexture *stex,
-                               MtkRectangle      *clip)
+CoglBitmap *
+meta_shaped_texture_paint_to_bitmap (MetaShapedTexture *stex,
+                                     MtkRectangle      *clip,
+                                     CoglPixelFormat    format)
 {
   MtkRectangle *image_clip = NULL;
+  CoglBitmap *bitmap;
   CoglTexture *texture;
-  ClutterBackend *clutter_backend =
-    clutter_context_get_backend (stex->clutter_context);
-  CoglContext *cogl_context =
-    clutter_backend_get_cogl_context (clutter_backend);
-  cairo_surface_t *surface;
+  ClutterBackend *clutter_backend;
+  CoglContext *cogl_context;
+  int tex_width, tex_height;
+  uint8_t *buffer;
 
   g_return_val_if_fail (META_IS_SHAPED_TEXTURE (stex), NULL);
 
@@ -1633,6 +1535,9 @@ meta_shaped_texture_get_image (MetaShapedTexture *stex,
 
   if (stex->dst_width == 0 || stex->dst_height == 0)
     return NULL;
+
+  clutter_backend = clutter_context_get_backend (stex->clutter_context);
+  cogl_context = clutter_backend_get_cogl_context (clutter_backend);
 
   if (clip != NULL)
     {
@@ -1667,31 +1572,32 @@ meta_shaped_texture_get_image (MetaShapedTexture *stex,
                                     image_clip->width,
                                     image_clip->height);
 
-  surface = cairo_image_surface_create (CAIRO_FORMAT_ARGB32,
-                                        cogl_texture_get_width (texture),
-                                        cogl_texture_get_height (texture));
+  tex_width = cogl_texture_get_width (texture);
+  tex_height = cogl_texture_get_height (texture);
 
-  cogl_texture_get_data (texture, COGL_PIXEL_FORMAT_CAIRO_ARGB32_COMPAT,
-                         cairo_image_surface_get_stride (surface),
-                         cairo_image_surface_get_data (surface));
+  bitmap = cogl_bitmap_new_with_malloc_buffer (cogl_context,
+                                               tex_width, tex_height,
+                                               format,
+                                               NULL);
+  if (!bitmap)
+    {
+      if (image_clip)
+        g_object_unref (texture);
+      return NULL;
+    }
 
-  cairo_surface_mark_dirty (surface);
+  buffer = cogl_bitmap_map (bitmap,
+                            COGL_BUFFER_ACCESS_WRITE, 0,
+                            NULL);
+  cogl_texture_get_data (texture, format,
+                         cogl_bitmap_get_rowstride (bitmap),
+                         buffer);
+  cogl_bitmap_unmap (bitmap);
 
   if (image_clip)
     g_object_unref (texture);
 
-  return surface;
-}
-
-void
-meta_shaped_texture_set_fallback_size (MetaShapedTexture *stex,
-                                       int                fallback_width,
-                                       int                fallback_height)
-{
-  stex->fallback_width = fallback_width;
-  stex->fallback_height = fallback_height;
-
-  invalidate_size (stex);
+  return bitmap;
 }
 
 MetaShapedTexture *
@@ -1825,4 +1731,25 @@ meta_shaped_texture_get_unscaled_height (MetaShapedTexture *stex)
   unscaled_size = get_unscaled_size (stex);
 
   return unscaled_size.height;
+}
+
+/**
+ * meta_shaped_texture_set_color_repr:
+ * @stex: The #MetaShapedTexture
+ */
+void
+meta_shaped_texture_set_color_repr (MetaShapedTexture            *stex,
+                                    MetaMultiTextureAlphaMode     premult,
+                                    MetaMultiTextureCoefficients  coeffs)
+{
+  g_return_if_fail (META_IS_SHAPED_TEXTURE (stex));
+
+  if (stex->premult == premult && stex->coeffs == coeffs)
+    return;
+
+  stex->premult = premult;
+  stex->coeffs = coeffs;
+
+  meta_texture_mipmap_set_coeffs (stex->texture_mipmap, coeffs);
+  meta_shaped_texture_reset_pipelines (stex);
 }

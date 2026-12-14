@@ -22,6 +22,7 @@
 #include <glib-object.h>
 
 #include "meta/boxes.h"
+#include "meta/meta-enums.h"
 #include "meta/types.h"
 
 /**
@@ -64,19 +65,6 @@ typedef enum
   META_WINDOW_DND,
   META_WINDOW_OVERRIDE_OTHER
 } MetaWindowType;
-
-/**
- * MetaMaximizeFlags:
- * @META_MAXIMIZE_HORIZONTAL: Horizontal
- * @META_MAXIMIZE_VERTICAL: Vertical
- * @META_MAXIMIZE_BOTH: Both
- */
-typedef enum
-{
-  META_MAXIMIZE_HORIZONTAL = 1 << 0,
-  META_MAXIMIZE_VERTICAL   = 1 << 1,
-  META_MAXIMIZE_BOTH       = (1 << 0 | 1 << 1),
-} MetaMaximizeFlags;
 
 /**
  * MetaWindowClientType:
@@ -183,9 +171,6 @@ META_EXPORT
 const char * meta_window_get_sandboxed_app_id (MetaWindow *window);
 
 META_EXPORT
-const char * meta_window_get_gtk_theme_variant (MetaWindow *window);
-
-META_EXPORT
 const char * meta_window_get_gtk_application_id (MetaWindow *window);
 
 META_EXPORT
@@ -263,7 +248,7 @@ void     meta_window_foreach_ancestor         (MetaWindow            *window,
                                                void                  *user_data);
 
 META_EXPORT
-MetaMaximizeFlags meta_window_get_maximized (MetaWindow *window);
+gboolean          meta_window_is_maximized (MetaWindow *window);
 
 META_EXPORT
 gboolean          meta_window_is_fullscreen (MetaWindow *window);
@@ -286,12 +271,10 @@ void meta_window_set_icon_geometry (MetaWindow   *window,
                                     MtkRectangle *rect);
 
 META_EXPORT
-void meta_window_maximize   (MetaWindow        *window,
-                             MetaMaximizeFlags  directions);
+void meta_window_maximize   (MetaWindow        *window);
 
 META_EXPORT
-void meta_window_unmaximize (MetaWindow        *window,
-                             MetaMaximizeFlags  directions);
+void meta_window_unmaximize (MetaWindow        *window);
 
 META_EXPORT
 void        meta_window_minimize           (MetaWindow  *window);
@@ -324,7 +307,7 @@ void        meta_window_delete             (MetaWindow  *window,
                                             guint32      timestamp);
 
 META_EXPORT
-guint       meta_window_get_stable_sequence (MetaWindow *window);
+guint32     meta_window_get_stable_sequence (MetaWindow *window);
 
 META_EXPORT
 guint32     meta_window_get_user_time (MetaWindow *window);
@@ -393,12 +376,11 @@ void meta_window_get_work_area_all_monitors    (MetaWindow   *window,
                                                 MtkRectangle *area);
 
 META_EXPORT
-gboolean meta_window_begin_grab_op (MetaWindow           *window,
-                                    MetaGrabOp            op,
-                                    ClutterInputDevice   *device,
-                                    ClutterEventSequence *sequence,
-                                    guint32               timestamp,
-                                    graphene_point_t     *pos_hint);
+gboolean meta_window_begin_grab_op (MetaWindow       *window,
+                                    MetaGrabOp        op,
+                                    ClutterSprite    *sprite,
+                                    guint32           timestamp,
+                                    graphene_point_t *pos_hint);
 
 META_EXPORT
 gboolean meta_window_can_maximize (MetaWindow *window);
@@ -439,3 +421,54 @@ META_EXPORT
 void meta_window_protocol_to_stage_rect (MetaWindow *window,
                                          const MtkRectangle *protocol_rect,
                                          MtkRectangle       *stage_rect);
+
+META_EXPORT
+const char * meta_window_get_tag (MetaWindow *window);
+
+META_EXPORT
+void meta_window_set_type (MetaWindow     *window,
+                           MetaWindowType  type);
+
+META_EXPORT
+void meta_window_hide_from_window_list (MetaWindow *window);
+
+META_EXPORT
+void meta_window_show_in_window_list (MetaWindow *window);
+
+META_EXPORT
+MetaMaximizeFlags meta_window_get_maximize_flags (MetaWindow *window);
+
+META_EXPORT
+void meta_window_set_maximize_flags   (MetaWindow        *window,
+                                       MetaMaximizeFlags  directions);
+
+META_EXPORT
+void meta_window_set_unmaximize_flags (MetaWindow        *window,
+                                       MetaMaximizeFlags  directions);
+
+META_EXPORT
+void meta_window_inhibit_mapped (MetaWindow *window);
+
+META_EXPORT
+void meta_window_uninhibit_mapped (MetaWindow *window);
+
+META_EXPORT
+gboolean meta_window_is_mapped_inhibited (MetaWindow *window);
+
+META_EXPORT
+void meta_window_add_external_constraint    (MetaWindow             *window,
+                                             MetaExternalConstraint *constraint);
+
+META_EXPORT
+void meta_window_remove_external_constraint (MetaWindow             *window,
+                                             MetaExternalConstraint *constraint);
+
+META_EXPORT
+gboolean meta_window_get_min_size (MetaWindow *window,
+                                   int        *width,
+                                   int        *height);
+
+META_EXPORT
+gboolean meta_window_get_max_size (MetaWindow *window,
+                                   int        *width,
+                                   int        *height);

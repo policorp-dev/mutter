@@ -46,8 +46,6 @@
 #include <unistd.h>
 
 #include "backends/meta-backend-private.h"
-#include "backends/meta-egl-ext.h"
-#include "backends/meta-egl.h"
 #include "cogl/cogl.h"
 #include "common/meta-cogl-drm-formats.h"
 #include "common/meta-drm-format-helpers.h"
@@ -58,14 +56,12 @@
 #include "wayland/meta-wayland-versions.h"
 #include "wayland/meta-wayland-linux-drm-syncobj.h"
 
-#ifdef HAVE_NATIVE_BACKEND
 #include "backends/native/meta-drm-buffer-gbm.h"
 #include "backends/native/meta-kms-device.h"
 #include "backends/native/meta-kms-plane.h"
 #include "backends/native/meta-kms-utils.h"
 #include "backends/native/meta-onscreen-native.h"
 #include "backends/native/meta-renderer-native.h"
-#endif
 
 #include "linux-dmabuf-v1-server-protocol.h"
 
@@ -123,7 +119,7 @@ struct _MetaWaylandDmaBufManager
   dev_t main_device_id;
 
   GArray *formats;
-  MetaAnonymousFile *format_table_file;
+  MtkAnonymousFile *format_table_file;
   MetaWaylandDmaBufFeedback *default_feedback;
 };
 
@@ -150,7 +146,6 @@ G_DEFINE_TYPE (MetaWaylandDmaBufManager, meta_wayland_dma_buf_manager,
 
 static GQuark quark_dma_buf_surface_feedback;
 
-#ifdef HAVE_NATIVE_BACKEND
 static gboolean
 should_send_modifiers_native (MetaBackend *backend)
 {
@@ -164,30 +159,25 @@ should_send_modifiers_native (MetaBackend *backend)
 
   return meta_renderer_native_send_modifiers (renderer_native);
 }
-#endif
 
 static gboolean
 should_send_modifiers (MetaBackend *backend)
 {
-  MetaEgl *egl = meta_backend_get_egl (backend);
   ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
   CoglContext *cogl_context =
     clutter_backend_get_cogl_context (clutter_backend);
-  EGLDisplay egl_display = cogl_context_get_egl_display (cogl_context);
+  CoglRendererEGL *renderer_egl =
+    COGL_RENDERER_EGL (cogl_context_get_renderer (cogl_context));
 
-#ifdef HAVE_NATIVE_BACKEND
   if (META_IS_BACKEND_NATIVE (backend))
     return should_send_modifiers_native (backend);
-#endif
 
-  return meta_egl_has_extensions (egl,
-                                  egl_display,
-                                  NULL,
-                                  "EGL_EXT_image_dma_buf_import_modifiers",
-                                  NULL);
+  return cogl_renderer_egl_has_extensions (renderer_egl,
+                                           NULL,
+                                           "EGL_EXT_image_dma_buf_import_modifiers",
+                                           NULL);
 }
 
-#ifdef HAVE_NATIVE_BACKEND
 static gboolean
 should_send_modifiers_scanout_tranches (MetaBackend *backend)
 {
@@ -199,7 +189,6 @@ should_send_modifiers_scanout_tranches (MetaBackend *backend)
   renderer_native = META_RENDERER_NATIVE (meta_backend_get_renderer (backend));
   return meta_renderer_native_has_addfb2 (renderer_native);
 }
-#endif
 
 static gint
 compare_tranches (gconstpointer a,
@@ -286,20 +275,30 @@ meta_wayland_dma_buf_tranche_send (MetaWaylandDmaBufTranche *tranche,
 }
 
 static void
+meta_wayland_dma_buf_feedback_send_format_table (MetaWaylandDmaBufFeedback *feedback,
+                                                 MetaWaylandDmaBufManager  *dma_buf_manager,
+                                                 struct wl_resource        *resource)
+{
+  size_t size;
+  int fd;
+
+  fd = mtk_anonymous_file_open_fd (dma_buf_manager->format_table_file,
+                                   MTK_ANONYMOUS_FILE_MAPMODE_PRIVATE);
+  if (fd < 0)
+    return;
+
+  size = mtk_anonymous_file_size (dma_buf_manager->format_table_file);
+  zwp_linux_dmabuf_feedback_v1_send_format_table (resource, fd, size);
+  mtk_anonymous_file_close_fd (fd);
+}
+
+static void
 meta_wayland_dma_buf_feedback_send (MetaWaylandDmaBufFeedback *feedback,
                                     MetaWaylandDmaBufManager  *dma_buf_manager,
                                     struct wl_resource        *resource)
 {
-  size_t size;
-  int fd;
   struct wl_array main_device_buf;
   dev_t *device_id_ptr;
-
-  fd = meta_anonymous_file_open_fd (dma_buf_manager->format_table_file,
-                                    META_ANONYMOUS_FILE_MAPMODE_PRIVATE);
-  size = meta_anonymous_file_size (dma_buf_manager->format_table_file);
-  zwp_linux_dmabuf_feedback_v1_send_format_table (resource, fd, size);
-  meta_anonymous_file_close_fd (fd);
 
   wl_array_init (&main_device_buf);
   device_id_ptr = wl_array_add (&main_device_buf, sizeof (*device_id_ptr));
@@ -362,10 +361,10 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
   MetaContext *context =
     meta_wayland_compositor_get_context (buffer->compositor);
   MetaBackend *backend = meta_context_get_backend (context);
-  MetaEgl *egl = meta_backend_get_egl (backend);
   ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
   CoglContext *cogl_context = clutter_backend_get_cogl_context (clutter_backend);
-  EGLDisplay egl_display = cogl_context_get_egl_display (cogl_context);
+  CoglRendererEGL *renderer_egl =
+    COGL_RENDERER_EGL (cogl_context_get_renderer (cogl_context));
   MetaWaylandDmaBufBuffer *dma_buf = buffer->dma_buf.dma_buf;
   MetaMultiTextureFormat multi_format;
   CoglPixelFormat cogl_format;
@@ -411,17 +410,16 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
           modifiers[n_planes] = dma_buf->drm_modifier;
         }
 
-      egl_image = meta_egl_create_dmabuf_image (egl,
-                                                egl_display,
-                                                dma_buf->width,
-                                                dma_buf->height,
-                                                dma_buf->drm_format,
-                                                n_planes,
-                                                dma_buf->fds,
-                                                dma_buf->strides,
-                                                dma_buf->offsets,
-                                                modifiers,
-                                                error);
+      egl_image = cogl_renderer_egl_create_dmabuf_image (renderer_egl,
+                                                         dma_buf->width,
+                                                         dma_buf->height,
+                                                         dma_buf->drm_format,
+                                                         n_planes,
+                                                         dma_buf->fds,
+                                                         dma_buf->strides,
+                                                         dma_buf->offsets,
+                                                         modifiers,
+                                                         error);
       if (egl_image == EGL_NO_IMAGE_KHR)
         return FALSE;
 
@@ -434,7 +432,7 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
                                                          flags,
                                                          error);
 
-      meta_egl_destroy_image (egl, egl_display, egl_image, NULL);
+      cogl_renderer_egl_destroy_image (renderer_egl, egl_image, NULL);
 
       if (!cogl_texture)
         return FALSE;
@@ -471,19 +469,18 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
           g_return_val_if_fail (plane_format_info != NULL, FALSE);
           drm_format = plane_format_info->drm_format;
 
-          egl_image = meta_egl_create_dmabuf_image (egl,
-                                                    egl_display,
-                                                    dma_buf->width /
-                                                    horizontal_factor,
-                                                    dma_buf->height /
-                                                    vertical_factor,
-                                                    drm_format,
-                                                    1,
-                                                    &dma_buf->fds[plane_index],
-                                                    &dma_buf->strides[plane_index],
-                                                    &dma_buf->offsets[plane_index],
-                                                    &dma_buf->drm_modifier,
-                                                    error);
+          egl_image = cogl_renderer_egl_create_dmabuf_image (renderer_egl,
+                                                             dma_buf->width /
+                                                             horizontal_factor,
+                                                             dma_buf->height /
+                                                             vertical_factor,
+                                                             drm_format,
+                                                             1,
+                                                             &dma_buf->fds[plane_index],
+                                                             &dma_buf->strides[plane_index],
+                                                             &dma_buf->offsets[plane_index],
+                                                             &dma_buf->drm_modifier,
+                                                             error);
           if (egl_image == EGL_NO_IMAGE_KHR)
             return FALSE;
 
@@ -496,7 +493,7 @@ meta_wayland_dma_buf_realize_texture (MetaWaylandBuffer  *buffer,
                                                              flags,
                                                              error);
 
-          meta_egl_destroy_image (egl, egl_display, egl_image, NULL);
+          cogl_renderer_egl_destroy_image (renderer_egl, egl_image, NULL);
 
           if (!cogl_texture)
             return FALSE;
@@ -528,7 +525,6 @@ meta_wayland_dma_buf_buffer_attach (MetaWaylandBuffer  *buffer,
   return TRUE;
 }
 
-#ifdef HAVE_NATIVE_BACKEND
 static struct gbm_bo *
 import_scanout_gbm_bo (MetaWaylandDmaBufBuffer  *dma_buf,
                        MetaGpuKms               *gpu_kms,
@@ -604,7 +600,6 @@ import_scanout_gbm_bo (MetaWaylandDmaBufBuffer  *dma_buf,
 
   return gbm_bo;
 }
-#endif
 
 static gboolean
 has_modifier (GArray   *modifiers,
@@ -620,7 +615,6 @@ has_modifier (GArray   *modifiers,
   return FALSE;
 }
 
-#ifdef HAVE_NATIVE_BACKEND
 static gboolean
 crtc_supports_modifier (MetaCrtcKms *crtc_kms,
                         uint32_t     drm_format,
@@ -631,16 +625,18 @@ crtc_supports_modifier (MetaCrtcKms *crtc_kms,
 
   g_return_val_if_fail (plane, FALSE);
 
-  crtc_modifiers = meta_kms_plane_get_modifiers_for_format (plane, drm_format);
-  if (!crtc_modifiers)
+  if (!meta_kms_plane_is_format_supported (plane, drm_format))
     return FALSE;
 
   if (drm_modifier == DRM_FORMAT_MOD_INVALID)
     return TRUE;
 
+  crtc_modifiers = meta_kms_plane_get_modifiers_for_format (plane, drm_format);
+  if (!crtc_modifiers)
+    return FALSE;
+
   return has_modifier (crtc_modifiers, drm_modifier);
 }
-#endif
 
 CoglScanout *
 meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandBuffer     *buffer,
@@ -649,7 +645,6 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandBuffer     *buffer,
                                           const graphene_rect_t *src_rect,
                                           const MtkRectangle    *dst_rect)
 {
-#ifdef HAVE_NATIVE_BACKEND
   MetaWaylandDmaBufBuffer *dma_buf;
   MetaRendererView *renderer_view = META_RENDERER_VIEW (stage_view);
   MetaCrtc *crtc;
@@ -754,9 +749,6 @@ meta_wayland_dma_buf_try_acquire_scanout (MetaWaylandBuffer     *buffer,
     }
 
   return g_steal_pointer (&scanout);
-#else
-  return NULL;
-#endif
 }
 
 static void
@@ -862,7 +854,6 @@ static const struct wl_buffer_interface dma_buf_buffer_impl =
 MetaWaylandDmaBufBuffer *
 meta_wayland_dma_buf_fds_for_wayland_buffer (MetaWaylandBuffer *buffer)
 {
-#ifdef HAVE_NATIVE_BACKEND
   MetaContext *context =
     meta_wayland_compositor_get_context (buffer->compositor);
   MetaBackend *backend = meta_context_get_backend (context);
@@ -900,9 +891,6 @@ meta_wayland_dma_buf_fds_for_wayland_buffer (MetaWaylandBuffer *buffer)
 
   gbm_bo_destroy (gbm_bo);
   return dma_buf;
-#else
-  return NULL;
-#endif
 }
 
 /**
@@ -931,7 +919,7 @@ meta_wayland_dma_buf_from_buffer (MetaWaylandBuffer *buffer)
 
 typedef struct _MetaWaylandDmaBufSource
 {
-  GSource base;
+  GSource parent;
 
   MetaWaylandDmaBufSourceDispatch dispatch;
   MetaWaylandBuffer *buffer;
@@ -940,21 +928,6 @@ typedef struct _MetaWaylandDmaBufSource
   gpointer fd_tags[META_WAYLAND_DMA_BUF_MAX_FDS];
   int owned_sync_fd[META_WAYLAND_DMA_BUF_MAX_FDS];
 } MetaWaylandDmaBufSource;
-
-static gboolean
-is_fd_readable (int fd)
-{
-  GPollFD poll_fd;
-
-  poll_fd.fd = fd;
-  poll_fd.events = G_IO_IN;
-  poll_fd.revents = 0;
-
-  if (!g_poll (&poll_fd, 1, 0))
-    return FALSE;
-
-  return (poll_fd.revents & (G_IO_IN | G_IO_NVAL)) != 0;
-}
 
 static gboolean
 meta_wayland_dma_buf_source_dispatch (GSource     *base,
@@ -982,13 +955,13 @@ meta_wayland_dma_buf_source_dispatch (GSource     *base,
       if (fd < 0)
         fd = dma_buf->fds[i];
 
-      if (!is_fd_readable (fd))
+      if (!mtk_is_fd_readable (fd))
         {
           ready = FALSE;
           continue;
         }
 
-      g_source_remove_unix_fd (&source->base, fd_tag);
+      g_source_remove_unix_fd (&source->parent, fd_tag);
       source->fd_tags[i] = NULL;
       g_clear_fd (&source->owned_sync_fd[i], NULL);
     }
@@ -1015,7 +988,7 @@ meta_wayland_dma_buf_source_finalize (GSource *base)
 
       if (fd_tag)
         {
-          g_source_remove_unix_fd (&source->base, fd_tag);
+          g_source_remove_unix_fd (&source->parent, fd_tag);
           source->fd_tags[i] = NULL;
           g_clear_fd (&source->owned_sync_fd[i], NULL);
         }
@@ -1103,7 +1076,7 @@ meta_wayland_dma_buf_create_source (MetaWaylandBuffer               *buffer,
       if (fd < 0)
         break;
 
-      if (is_fd_readable (fd))
+      if (mtk_is_fd_readable (fd))
         continue;
 
       if (!source)
@@ -1113,13 +1086,13 @@ meta_wayland_dma_buf_create_source (MetaWaylandBuffer               *buffer,
       if (source->owned_sync_fd[i] >= 0)
         fd = source->owned_sync_fd[i];
 
-      source->fd_tags[i] = g_source_add_unix_fd (&source->base, fd, G_IO_IN);
+      source->fd_tags[i] = g_source_add_unix_fd (&source->parent, fd, G_IO_IN);
     }
 
   if (!source)
     return NULL;
 
-  return &source->base;
+  return &source->parent;
 }
 
 GSource *
@@ -1140,7 +1113,7 @@ meta_wayland_drm_syncobj_create_source (MetaWaylandBuffer                *buffer
       return NULL;
     }
 
-  if (is_fd_readable (sync_fd))
+  if (mtk_is_fd_readable (sync_fd))
     {
       return NULL;
     }
@@ -1149,10 +1122,10 @@ meta_wayland_drm_syncobj_create_source (MetaWaylandBuffer                *buffer
   if (!source)
     return NULL;
 
-  source->fd_tags[0] = g_source_add_unix_fd (&source->base, sync_fd, G_IO_IN);
+  source->fd_tags[0] = g_source_add_unix_fd (&source->parent, sync_fd, G_IO_IN);
   source->owned_sync_fd[0] = g_steal_fd (&sync_fd);
 
-  return &source->base;
+  return &source->parent;
 }
 
 static void
@@ -1167,7 +1140,7 @@ buffer_params_create_common (struct wl_client   *client,
   MetaWaylandDmaBufBuffer *dma_buf;
   MetaWaylandBuffer *buffer;
   struct wl_resource *buffer_resource;
-  GError *error = NULL;
+  g_autoptr (GError) error = NULL;
 
   dma_buf = wl_resource_get_user_data (params_resource);
   if (!dma_buf)
@@ -1355,12 +1328,14 @@ dma_buf_handle_get_default_feedback (struct wl_client   *client,
                                   NULL,
                                   feedback_destructor);
 
+  meta_wayland_dma_buf_feedback_send_format_table (dma_buf_manager->default_feedback,
+                                                   dma_buf_manager,
+                                                   feedback_resource);
   meta_wayland_dma_buf_feedback_send (dma_buf_manager->default_feedback,
                                       dma_buf_manager,
                                       feedback_resource);
 }
 
-#ifdef HAVE_NATIVE_BACKEND
 static int
 find_scanout_tranche_func (gconstpointer a,
                            gconstpointer b)
@@ -1492,12 +1467,10 @@ clear_scanout_tranche (MetaWaylandDmaBufSurfaceFeedback *surface_feedback)
   meta_wayland_dma_buf_tranche_free (tranche);
   feedback->tranches = g_list_delete_link (feedback->tranches, el);
 }
-#endif /* HAVE_NATIVE_BACKEND */
 
 static void
 update_surface_feedback_tranches (MetaWaylandDmaBufSurfaceFeedback *surface_feedback)
 {
-#ifdef HAVE_NATIVE_BACKEND
   MetaCrtc *crtc;
 
   crtc = meta_wayland_surface_get_scanout_candidate (surface_feedback->surface);
@@ -1505,7 +1478,6 @@ update_surface_feedback_tranches (MetaWaylandDmaBufSurfaceFeedback *surface_feed
     ensure_scanout_tranche (surface_feedback, crtc);
   else
     clear_scanout_tranche (surface_feedback);
-#endif /* HAVE_NATIVE_BACKEND */
 }
 
 static void
@@ -1620,6 +1592,9 @@ dma_buf_handle_get_surface_feedback (struct wl_client   *client,
   surface_feedback->resources = g_list_prepend (surface_feedback->resources,
                                                 feedback_resource);
 
+  meta_wayland_dma_buf_feedback_send_format_table (surface_feedback->feedback,
+                                                   dma_buf_manager,
+                                                   feedback_resource);
   meta_wayland_dma_buf_feedback_send (surface_feedback->feedback,
                                       dma_buf_manager,
                                       feedback_resource);
@@ -1693,12 +1668,11 @@ dma_buf_bind (struct wl_client *client,
 
 static void
 add_format (MetaWaylandDmaBufManager *dma_buf_manager,
-            EGLDisplay                egl_display,
+            CoglRendererEGL          *renderer_egl,
             uint32_t                  drm_format)
 {
   MetaContext *context = dma_buf_manager->compositor->context;
   MetaBackend *backend = meta_context_get_backend (context);
-  MetaEgl *egl = meta_backend_get_egl (backend);
   EGLint num_modifiers;
   g_autofree EGLuint64KHR *modifiers = NULL;
   g_autoptr (GError) error = NULL;
@@ -1710,17 +1684,19 @@ add_format (MetaWaylandDmaBufManager *dma_buf_manager,
 
   /* First query the number of available modifiers, then allocate an array,
    * then fill the array. */
-  if (!meta_egl_query_dma_buf_modifiers (egl, egl_display, drm_format, 0, NULL,
-                                         NULL, &num_modifiers, NULL))
+  if (!cogl_renderer_egl_query_dma_buf_modifiers (renderer_egl, drm_format, 0,
+                                                  NULL, NULL, &num_modifiers,
+                                                  NULL))
     goto add_fallback;
 
   if (num_modifiers == 0)
     goto add_fallback;
 
   modifiers = g_new0 (uint64_t, num_modifiers);
-  if (!meta_egl_query_dma_buf_modifiers (egl, egl_display, drm_format,
-                                         num_modifiers, modifiers, NULL,
-                                         &num_modifiers, &error))
+  if (!cogl_renderer_egl_query_dma_buf_modifiers (renderer_egl, drm_format,
+                                                  num_modifiers, modifiers,
+                                                  NULL, &num_modifiers,
+                                                  &error))
     {
       g_warning ("Failed to query modifiers for format 0x%" PRIu32 ": %s",
                  drm_format, error->message);
@@ -1785,17 +1761,15 @@ init_format_table (MetaWaylandDmaBufManager *dma_buf_manager)
     }
 
   dma_buf_manager->format_table_file =
-    meta_anonymous_file_new (size, (uint8_t *) format_table);
+    mtk_anonymous_file_new ("dmabuf-format-table",
+                            size, (uint8_t *) format_table);
 }
 
 static gboolean
 init_formats (MetaWaylandDmaBufManager  *dma_buf_manager,
-              EGLDisplay                 egl_display,
+              CoglRendererEGL           *renderer_egl,
               GError                   **error)
 {
-  MetaContext *context = dma_buf_manager->compositor->context;
-  MetaBackend *backend = meta_context_get_backend (context);
-  MetaEgl *egl = meta_backend_get_egl (backend);
   EGLint num_formats;
   g_autofree EGLint *driver_formats = NULL;
   int i;
@@ -1804,8 +1778,8 @@ init_formats (MetaWaylandDmaBufManager  *dma_buf_manager,
   dma_buf_manager->formats = g_array_new (FALSE, FALSE,
                                           sizeof (MetaWaylandDmaBufFormat));
 
-  if (!meta_egl_query_dma_buf_formats (egl, egl_display, 0, NULL, &num_formats,
-                                       error))
+  if (!cogl_renderer_egl_query_dma_buf_formats (renderer_egl, 0, NULL,
+                                                &num_formats, error))
     return FALSE;
 
   if (num_formats == 0)
@@ -1816,8 +1790,9 @@ init_formats (MetaWaylandDmaBufManager  *dma_buf_manager,
     }
 
   driver_formats = g_new0 (EGLint, num_formats);
-  if (!meta_egl_query_dma_buf_formats (egl, egl_display, num_formats,
-                                       driver_formats, &num_formats, error))
+  if (!cogl_renderer_egl_query_dma_buf_formats (renderer_egl, num_formats,
+                                                driver_formats, &num_formats,
+                                                error))
     return FALSE;
 
   for (i = 0; i < num_formats; i++)
@@ -1825,7 +1800,7 @@ init_formats (MetaWaylandDmaBufManager  *dma_buf_manager,
       format_info = meta_format_info_from_drm_format (driver_formats[i]);
       if (format_info && format_info->multi_texture_format !=
           META_MULTI_TEXTURE_FORMAT_INVALID)
-        add_format (dma_buf_manager, egl_display, driver_formats[i]);
+        add_format (dma_buf_manager, renderer_egl, driver_formats[i]);
     }
 
   if (dma_buf_manager->formats->len == 0)
@@ -1875,10 +1850,10 @@ meta_wayland_dma_buf_manager_new (MetaWaylandCompositor  *compositor,
   MetaContext *context =
     meta_wayland_compositor_get_context (compositor);
   MetaBackend *backend = meta_context_get_backend (context);
-  MetaEgl *egl = meta_backend_get_egl (backend);
   ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
   CoglContext *cogl_context = clutter_backend_get_cogl_context (clutter_backend);
-  EGLDisplay egl_display = cogl_context_get_egl_display (cogl_context);
+  CoglRendererEGL *renderer_egl =
+    COGL_RENDERER_EGL (cogl_context_get_renderer (cogl_context));
   dev_t device_id = 0;
   int protocol_version;
   EGLDeviceEXT egl_device;
@@ -1888,20 +1863,20 @@ meta_wayland_dma_buf_manager_new (MetaWaylandCompositor  *compositor,
   const char *device_path = NULL;
   struct stat device_stat;
 
-  g_assert (backend && egl && clutter_backend && cogl_context && egl_display);
+  g_assert (backend && clutter_backend && cogl_context);
 
-  if (!meta_egl_has_extensions (egl, egl_display, NULL,
-                                "EGL_EXT_image_dma_buf_import_modifiers",
-                                NULL))
+  if (!cogl_renderer_egl_has_extensions (renderer_egl, NULL,
+                                         "EGL_EXT_image_dma_buf_import_modifiers",
+                                         NULL))
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
                    "Missing 'EGL_EXT_image_dma_buf_import_modifiers'");
       return NULL;
     }
 
-  if (!meta_egl_query_display_attrib (egl, egl_display,
-                                      EGL_DEVICE_EXT, &attrib,
-                                      &local_error))
+  if (!cogl_renderer_egl_query_display_attrib (renderer_egl,
+                                               EGL_DEVICE_EXT, &attrib,
+                                               &local_error))
     {
       g_warning ("Failed to query EGL device from primary EGL display: %s",
                  local_error->message);
@@ -1910,13 +1885,13 @@ meta_wayland_dma_buf_manager_new (MetaWaylandCompositor  *compositor,
     }
   egl_device = (EGLDeviceEXT) attrib;
 
-  if (meta_egl_egl_device_has_extensions (egl, egl_device, NULL,
-                                          "EGL_EXT_device_drm_render_node",
-                                          NULL))
+  if (cogl_renderer_egl_device_has_extensions (renderer_egl, egl_device, NULL,
+                                               "EGL_EXT_device_drm_render_node",
+                                               NULL))
     {
-      if (!meta_egl_query_device_string (egl, egl_device,
-                                         EGL_DRM_RENDER_NODE_FILE_EXT,
-                                         &device_path, &local_error))
+      if (!cogl_renderer_egl_query_device_string (renderer_egl, egl_device,
+                                                  EGL_DRM_RENDER_NODE_FILE_EXT,
+                                                  &device_path, &local_error))
         {
           g_warning ("Failed to query EGL render node path: %s",
                      local_error->message);
@@ -1925,13 +1900,13 @@ meta_wayland_dma_buf_manager_new (MetaWaylandCompositor  *compositor,
     }
 
   if (!device_path &&
-      meta_egl_egl_device_has_extensions (egl, egl_device, NULL,
-                                          "EGL_EXT_device_drm",
-                                          NULL))
+      cogl_renderer_egl_device_has_extensions (renderer_egl, egl_device, NULL,
+                                               "EGL_EXT_device_drm",
+                                               NULL))
     {
-      if (!meta_egl_query_device_string (egl, egl_device,
-                                         EGL_DRM_DEVICE_FILE_EXT,
-                                         &device_path, &local_error))
+      if (!cogl_renderer_egl_query_device_string (renderer_egl, egl_device,
+                                                  EGL_DRM_DEVICE_FILE_EXT,
+                                                  &device_path, &local_error))
         {
           g_warning ("Failed to query EGL render node path: %s",
                      local_error->message);
@@ -1968,7 +1943,7 @@ initialize:
   dma_buf_manager->compositor = compositor;
   dma_buf_manager->main_device_id = device_id;
 
-  if (!init_formats (dma_buf_manager, egl_display, &local_error))
+  if (!init_formats (dma_buf_manager, renderer_egl, &local_error))
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                    "No supported formats detected: %s", local_error->message);
@@ -2029,7 +2004,7 @@ meta_wayland_dma_buf_manager_finalize (GObject *object)
     META_WAYLAND_DMA_BUF_MANAGER (object);
 
   g_clear_pointer (&dma_buf_manager->format_table_file,
-                   meta_anonymous_file_free);
+                   mtk_anonymous_file_free);
   g_clear_pointer (&dma_buf_manager->formats, g_array_unref);
   g_clear_pointer (&dma_buf_manager->default_feedback,
                    meta_wayland_dma_buf_feedback_free);

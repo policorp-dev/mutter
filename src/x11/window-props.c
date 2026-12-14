@@ -44,6 +44,7 @@
 #include <string.h>
 
 #include "compositor/compositor-private.h"
+#include "core/meta-window-config-private.h"
 #include "core/meta-workspace-manager-private.h"
 #include "core/util-private.h"
 #include "meta/meta-x11-group.h"
@@ -350,8 +351,11 @@ meta_window_set_custom_frame_extents (MetaWindow      *window,
 
           frame_rect = meta_window_config_get_rect (window->config);
           meta_window_client_rect_to_frame_rect (window, &frame_rect, &frame_rect);
-          meta_window_config_set_rect (window->config, frame_rect);
-          meta_window_client_rect_to_frame_rect (window, &window->unconstrained_rect, &window->unconstrained_rect);
+          meta_window_config_update_rect (window->config, frame_rect);
+
+          meta_window_client_rect_to_frame_rect (window,
+                                                 &window->unconstrained_rect,
+                                                 &window->unconstrained_rect);
         }
     }
   else
@@ -384,18 +388,16 @@ reload_gtk_frame_extents (MetaWindow    *window,
           int left, right, top, bottom;
           MetaFrameBorder extents;
 
-          meta_window_protocol_to_stage_point (window,
-                                               value->v.cardinal_list.cardinals[0],
-                                               value->v.cardinal_list.cardinals[1],
-                                               &left,
-                                               &right,
-                                               MTK_ROUNDING_STRATEGY_GROW);
-          meta_window_protocol_to_stage_point (window,
-                                               value->v.cardinal_list.cardinals[2],
-                                               value->v.cardinal_list.cardinals[3],
-                                               &top,
-                                               &bottom,
-                                               MTK_ROUNDING_STRATEGY_GROW);
+          meta_window_protocol_to_stage_size (window,
+                                              value->v.cardinal_list.cardinals[0],
+                                              value->v.cardinal_list.cardinals[1],
+                                              &left,
+                                              &right);
+          meta_window_protocol_to_stage_size (window,
+                                              value->v.cardinal_list.cardinals[2],
+                                              value->v.cardinal_list.cardinals[3],
+                                              &top,
+                                              &bottom);
 
           extents.left = left;
           extents.right = right;
@@ -417,6 +419,14 @@ reload_struts (MetaWindow    *window,
                gboolean       initial)
 {
   meta_window_update_struts (window);
+}
+
+static void
+reload_toplevel_tag (MetaWindow    *window,
+                     MetaPropValue *value,
+                     gboolean       initial)
+{
+  meta_window_set_tag (window, value->v.str);
 }
 
 static void
@@ -742,37 +752,12 @@ reload_mutter_hints (MetaWindow    *window,
 {
   if (value->type != META_PROP_VALUE_INVALID)
     {
-      char     *new_hints = value->v.str;
-      char     *old_hints = window->mutter_hints;
-      gboolean  changed   = FALSE;
-
-      if (new_hints)
-        {
-          if (!old_hints || strcmp (new_hints, old_hints))
-            changed = TRUE;
-        }
-      else
-        {
-          if (old_hints)
-            changed = TRUE;
-        }
-
-      if (changed)
-        {
-          g_free (old_hints);
-
-          if (new_hints)
-            window->mutter_hints = g_strdup (new_hints);
-          else
-            window->mutter_hints = NULL;
-
-          g_object_notify (G_OBJECT (window), "mutter-hints");
-        }
+      if (g_set_str (&window->mutter_hints, value->v.str))
+        g_object_notify (G_OBJECT (window), "mutter-hints");
     }
   else if (window->mutter_hints)
     {
-      g_free (window->mutter_hints);
-      window->mutter_hints = NULL;
+      g_clear_pointer (&window->mutter_hints, g_free);
 
       g_object_notify (G_OBJECT (window), "mutter-hints");
     }
@@ -786,6 +771,9 @@ reload_net_wm_state (MetaWindow    *window,
   MetaX11Display *x11_display = window->display->x11_display;
   MetaWindowX11 *window_x11 = META_WINDOW_X11 (window);
   MetaWindowX11Private *priv = meta_window_x11_get_private (window_x11);
+  g_autoptr (MetaWindowConfig) config = NULL;
+  gboolean maximize_horizontally = FALSE;
+  gboolean maximize_vertically = FALSE;
   int i;
 
   if (!initial)
@@ -796,9 +784,20 @@ reload_net_wm_state (MetaWindow    *window,
       return;
     }
 
-  window->maximized_horizontally = FALSE;
-  window->maximized_vertically = FALSE;
-  meta_window_config_set_is_fullscreen (window->config, FALSE);
+  if (meta_window_is_ready (window))
+    {
+      config = meta_window_config_new_from (window->config);
+    }
+  else
+    {
+      if (!priv->wm_state_config)
+        priv->wm_state_config = meta_window_config_new_from (window->config);
+      config = g_object_ref (priv->wm_state_config);
+    }
+
+  meta_window_config_set_maximized_directions (config, FALSE, FALSE);
+  meta_window_config_set_is_fullscreen (config, FALSE);
+
   priv->wm_state_modal = FALSE;
   priv->wm_state_skip_taskbar = FALSE;
   priv->wm_state_skip_pager = FALSE;
@@ -813,9 +812,9 @@ reload_net_wm_state (MetaWindow    *window,
   while (i < value->v.atom_list.n_atoms)
     {
       if (value->v.atom_list.atoms[i] == x11_display->atom__NET_WM_STATE_MAXIMIZED_HORZ)
-        window->maximize_horizontally_after_placement = TRUE;
+        maximize_horizontally = TRUE;
       else if (value->v.atom_list.atoms[i] == x11_display->atom__NET_WM_STATE_MAXIMIZED_VERT)
-        window->maximize_vertically_after_placement = TRUE;
+        maximize_vertically = TRUE;
       else if (value->v.atom_list.atoms[i] == x11_display->atom__NET_WM_STATE_HIDDEN)
         window->minimize_after_placement = TRUE;
       else if (value->v.atom_list.atoms[i] == x11_display->atom__NET_WM_STATE_MODAL)
@@ -826,7 +825,7 @@ reload_net_wm_state (MetaWindow    *window,
         priv->wm_state_skip_pager = TRUE;
       else if (value->v.atom_list.atoms[i] == x11_display->atom__NET_WM_STATE_FULLSCREEN)
         {
-          meta_window_config_set_is_fullscreen (window->config, TRUE);
+          meta_window_config_set_is_fullscreen (config, TRUE);
           g_object_notify (G_OBJECT (window), "fullscreen");
         }
       else if (value->v.atom_list.atoms[i] == x11_display->atom__NET_WM_STATE_ABOVE)
@@ -840,6 +839,13 @@ reload_net_wm_state (MetaWindow    *window,
 
       ++i;
     }
+
+  meta_window_config_set_maximized_directions (config,
+                                               maximize_horizontally,
+                                               maximize_vertically);
+
+  if (meta_window_is_ready (window))
+    meta_window_config_set_from (window->config, config);
 
   meta_topic (META_DEBUG_X11,
               "Reloaded _NET_WM_STATE for %s",
@@ -1257,20 +1263,17 @@ scale_size_hints (MetaWindow    *window,
                                        hints->x, hints->y,
                                        &hints->x, &hints->y,
                                        MTK_ROUNDING_STRATEGY_SHRINK);
-  meta_window_protocol_to_stage_point (window,
-                                       hints->width, hints->height,
-                                       &hints->width, &hints->height,
-                                       MTK_ROUNDING_STRATEGY_GROW);
+  meta_window_protocol_to_stage_size (window,
+                                      hints->width, hints->height,
+                                      &hints->width, &hints->height);
 
-  meta_window_protocol_to_stage_point (window,
-                                       hints->min_width, hints->min_height,
-                                       &hints->min_width, &hints->min_height,
-                                       MTK_ROUNDING_STRATEGY_GROW);
+  meta_window_protocol_to_stage_size (window,
+                                      hints->min_width, hints->min_height,
+                                      &hints->min_width, &hints->min_height);
 
-  meta_window_protocol_to_stage_point (window,
-                                       hints->max_width, hints->max_height,
-                                       &hints->max_width, &hints->max_height,
-                                       MTK_ROUNDING_STRATEGY_GROW);
+  meta_window_protocol_to_stage_size (window,
+                                      hints->max_width, hints->max_height,
+                                      &hints->max_width, &hints->max_height);
 
   meta_window_protocol_to_stage_point (window,
                                        hints->width_inc, hints->height_inc,
@@ -1287,10 +1290,9 @@ scale_size_hints (MetaWindow    *window,
                                        &hints->max_aspect.x, &hints->max_aspect.y,
                                        MTK_ROUNDING_STRATEGY_ROUND);
 
-  meta_window_protocol_to_stage_point (window,
-                                       hints->base_width, hints->base_height,
-                                       &hints->base_width, &hints->base_height,
-                                       MTK_ROUNDING_STRATEGY_GROW);
+  meta_window_protocol_to_stage_size (window,
+                                      hints->base_width, hints->base_height,
+                                      &hints->base_width, &hints->base_height);
 }
 
 static void
@@ -1542,30 +1544,6 @@ reload_transient_for (MetaWindow    *window,
 }
 
 static void
-reload_gtk_theme_variant (MetaWindow    *window,
-                          MetaPropValue *value,
-                          gboolean       initial)
-{
-  char     *requested_variant = NULL;
-  char     *current_variant   = window->gtk_theme_variant;
-
-  if (value->type != META_PROP_VALUE_INVALID)
-    {
-      requested_variant = value->v.str;
-      meta_topic (META_DEBUG_X11,
-                  "Requested \"%s\" theme variant for window %s.",
-                  requested_variant, window->desc);
-    }
-
-  if (g_strcmp0 (requested_variant, current_variant) != 0)
-    {
-      g_free (current_variant);
-
-      window->gtk_theme_variant = g_strdup (requested_variant);
-    }
-}
-
-static void
 reload_bypass_compositor (MetaWindow    *window,
                           MetaPropValue *value,
                           gboolean       initial)
@@ -1734,7 +1712,6 @@ meta_x11_display_init_window_prop_hooks (MetaX11Display *x11_display)
     { x11_display->atom__NET_WM_STATE,     META_PROP_VALUE_ATOM_LIST, reload_net_wm_state,     LOAD_INIT | INIT_ONLY },
     { x11_display->atom__MOTIF_WM_HINTS,   META_PROP_VALUE_MOTIF_HINTS, reload_mwm_hints,      LOAD_INIT },
     { XA_WM_TRANSIENT_FOR,                 META_PROP_VALUE_WINDOW,    reload_transient_for,    LOAD_INIT | INCLUDE_OR },
-    { x11_display->atom__GTK_THEME_VARIANT, META_PROP_VALUE_UTF8,     reload_gtk_theme_variant, LOAD_INIT },
     { x11_display->atom__GTK_APPLICATION_ID,               META_PROP_VALUE_UTF8,         reload_gtk_application_id,               LOAD_INIT },
     { x11_display->atom__GTK_UNIQUE_BUS_NAME,              META_PROP_VALUE_UTF8,         reload_gtk_unique_bus_name,              LOAD_INIT },
     { x11_display->atom__GTK_APPLICATION_OBJECT_PATH,      META_PROP_VALUE_UTF8,         reload_gtk_application_object_path,      LOAD_INIT },
@@ -1752,6 +1729,7 @@ meta_x11_display_init_window_prop_hooks (MetaX11Display *x11_display)
     { x11_display->atom__NET_WM_STRUT_PARTIAL, META_PROP_VALUE_INVALID, reload_struts, NONE },
     { x11_display->atom__NET_WM_BYPASS_COMPOSITOR, META_PROP_VALUE_CARDINAL,  reload_bypass_compositor, LOAD_INIT | INCLUDE_OR },
     { x11_display->atom__NET_WM_WINDOW_OPACITY, META_PROP_VALUE_CARDINAL, reload_window_opacity, LOAD_INIT | INCLUDE_OR },
+    { x11_display->atom__NET_WM_WINDOW_TAG,    META_PROP_VALUE_STRING, reload_toplevel_tag, LOAD_INIT },
     { x11_display->atom__NET_WM_FULLSCREEN_MONITORS, META_PROP_VALUE_CARDINAL_LIST, reload_fullscreen_monitors, LOAD_INIT | INIT_ONLY },
     { 0 },
   };
@@ -1789,11 +1767,9 @@ meta_x11_display_init_window_prop_hooks (MetaX11Display *x11_display)
 void
 meta_x11_display_free_window_prop_hooks (MetaX11Display *x11_display)
 {
-  g_hash_table_unref (x11_display->prop_hooks);
-  x11_display->prop_hooks = NULL;
+  g_clear_pointer (&x11_display->prop_hooks, g_hash_table_unref);
 
-  g_free (x11_display->prop_hooks_table);
-  x11_display->prop_hooks_table = NULL;
+  g_clear_pointer (&x11_display->prop_hooks_table, g_free);
 }
 
 static MetaWindowPropHooks *

@@ -36,13 +36,12 @@
 #include "cogl/cogl-util.h"
 #include "cogl/cogl-context-private.h"
 #include "cogl/cogl-texture-private.h"
+#include "cogl/cogl-driver-private.h"
 
 #include "cogl/cogl-pipeline.h"
 #include "cogl/cogl-pipeline-layer-private.h"
 #include "cogl/cogl-pipeline-layer-state-private.h"
 #include "cogl/cogl-pipeline-layer-state.h"
-#include "cogl/cogl-context-private.h"
-#include "cogl/cogl-texture-private.h"
 
 #include <string.h>
 
@@ -88,7 +87,7 @@ cogl_pipeline_layer_dispose (GObject *object)
   if (layer->differences & COGL_PIPELINE_LAYER_STATE_FRAGMENT_SNIPPETS)
     _cogl_pipeline_snippet_list_free (&layer->big_state->fragment_snippets);
 
-  if (layer->differences & COGL_PIPELINE_LAYER_STATE_NEEDS_BIG_STATE)
+  if (layer->has_big_state)
     g_free (layer->big_state);
 
   G_OBJECT_CLASS (cogl_pipeline_layer_parent_class)->dispose (object);
@@ -436,16 +435,11 @@ _cogl_pipeline_layer_pre_change_notify (CoglPipeline *required_owner,
    * backend that needs to be notified of the layer change...
    */
     {
-      const CoglPipelineProgend *progend = _cogl_pipeline_progend;
-      const CoglPipelineFragend *fragend = _cogl_pipeline_fragend;
-      const CoglPipelineVertend *vertend = _cogl_pipeline_vertend;
+      CoglDriver *driver = cogl_context_get_driver (required_owner->context);
+      CoglDriverClass *driver_klass = COGL_DRIVER_GET_CLASS (driver);
 
-      if (fragend->layer_pre_change_notify)
-        fragend->layer_pre_change_notify (required_owner, layer, change);
-      if (vertend->layer_pre_change_notify)
-        vertend->layer_pre_change_notify (required_owner, layer, change);
-      if (progend->layer_pre_change_notify)
-        progend->layer_pre_change_notify (required_owner, layer, change);
+      if (driver_klass->pipeline_layer_pre_change_notify)
+        driver_klass->pipeline_layer_pre_change_notify (driver, required_owner, layer, change);
     }
 
 init_layer_state:
@@ -687,6 +681,9 @@ _cogl_pipeline_layer_equal (CoglPipelineLayer *layer0,
   if (layer0 == layer1)
     return TRUE;
 
+  if (layer0->index != layer1->index)
+    return FALSE;
+
   layers_difference =
     _cogl_pipeline_layer_compare_differences (layer0, layer1);
 
@@ -760,7 +757,8 @@ _cogl_pipeline_init_default_layers (CoglContext *ctx)
   CoglPipelineLayer *layer = g_object_new (COGL_TYPE_PIPELINE_LAYER, NULL);
   CoglPipelineLayerBigState *big_state =
     g_new0 (CoglPipelineLayerBigState, 1);
-  CoglPipelineLayer *new;
+  G_GNUC_UNUSED CoglPipelineLayer *new;
+  CoglPipelineLayer *default_layer_n;
 
   layer->index = 0;
 
@@ -771,7 +769,7 @@ _cogl_pipeline_init_default_layers (CoglContext *ctx)
   layer->texture = NULL;
 
   layer->sampler_cache_entry =
-    _cogl_sampler_cache_get_default_entry (ctx->sampler_cache);
+    _cogl_sampler_cache_get_default_entry (cogl_context_get_sampler_cache (ctx));
 
   layer->big_state = big_state;
   layer->has_big_state = TRUE;
@@ -803,7 +801,7 @@ _cogl_pipeline_init_default_layers (CoglContext *ctx)
 
   graphene_matrix_init_identity (&big_state->matrix);
 
-  ctx->default_layer_0 = layer;
+  cogl_context_set_default_layer_0 (ctx, layer);
 
   /* TODO: we should make default_layer_n comprise of two
    * descendants of default_layer_0:
@@ -823,9 +821,10 @@ _cogl_pipeline_init_default_layers (CoglContext *ctx)
    * optimizations for flattening the ancestry when we make
    * the second descendant which reverts the state.
    */
-  ctx->default_layer_n = _cogl_pipeline_layer_copy (layer);
-  new = _cogl_pipeline_set_layer_unit (NULL, ctx->default_layer_n, 1);
-  g_assert (new == ctx->default_layer_n);
+  default_layer_n = _cogl_pipeline_layer_copy (layer);
+  cogl_context_set_default_layer_n (ctx, default_layer_n);
+  new = _cogl_pipeline_set_layer_unit (NULL, default_layer_n, 1);
+  g_assert (new == default_layer_n);
   /* Since we passed a newly allocated layer we don't expect that
    * _set_layer_unit() will have to allocate *another* layer. */
 
@@ -833,8 +832,8 @@ _cogl_pipeline_init_default_layers (CoglContext *ctx)
    * effectively ensures that ->default_layer_n and ->default_layer_0
    * remain immutable.
    */
-  ctx->dummy_layer_dependant =
-    _cogl_pipeline_layer_copy (ctx->default_layer_n);
+  cogl_context_set_dummy_layer_dependant (ctx,
+                                          _cogl_pipeline_layer_copy (default_layer_n));
 }
 
 void

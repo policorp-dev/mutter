@@ -55,15 +55,19 @@
 #include "clutter/clutter-animatable.h"
 #include "clutter/clutter-backend-private.h"
 #include "clutter/clutter-binding-pool.h"
+#include "clutter/clutter-color-pipeline-shader.h"
+#include "clutter/clutter-context-private.h"
 #include "clutter/clutter-debug.h"
 #include "clutter/clutter-enum-types.h"
 #include "clutter/clutter-keysyms.h"
+#include "clutter/clutter-key-controller.h"
 #include "clutter/clutter-main.h"
 #include "clutter/clutter-marshal.h"
 #include "clutter/clutter-private.h"
 #include "clutter/clutter-property-transition.h"
 #include "clutter/clutter-paint-volume-private.h"
 #include "clutter/clutter-input-focus.h"
+#include "mtk/mtk.h"
 
 /* cursor width in pixels */
 #define DEFAULT_CURSOR_SIZE     2
@@ -163,16 +167,14 @@ typedef struct _ClutterTextPrivate
   CoglColor cursor_color;
   guint cursor_size;
 
-  /* Box representing the paint volume. The box is lazily calculated
-     and cached */
-  ClutterPaintVolume paint_volume;
-
   guint preedit_cursor_pos;
   gint preedit_n_chars;
 
   CoglColor selection_color;
 
   CoglColor selected_text_color;
+
+  CoglColor error_color;
 
   gunichar password_char;
 
@@ -185,19 +187,20 @@ typedef struct _ClutterTextPrivate
   /* Signal handler for when the :text-direction changes */
   gulong direction_changed_id;
 
+  ClutterAction *pan_gesture;
+  ClutterAction *click_gesture;
+  ClutterAction *key_controller;
+
+  ClutterAction *key_interception_controller;
+  ClutterActor *key_input_interceptor;
+
   ClutterInputFocus *input_focus;
   ClutterInputContentHintFlags input_hints;
   ClutterInputContentPurpose input_purpose;
 
-  float last_click_x;
-  float last_click_y;
-  uint32_t last_click_time_ms;
-  int click_count;
-
   /* bitfields */
   guint alignment               : 2;
   guint wrap                    : 1;
-  guint use_underline           : 1;
   guint use_markup              : 1;
   guint ellipsize               : 3;
   guint single_line_mode        : 1;
@@ -208,14 +211,12 @@ typedef struct _ClutterTextPrivate
   guint activatable             : 1;
   guint selectable              : 1;
   guint selection_color_set     : 1;
-  guint in_select_drag          : 1;
-  guint in_select_touch         : 1;
+  guint error_color_set         : 1;
   guint cursor_color_set        : 1;
   guint preedit_set             : 1;
   guint is_default_font         : 1;
   guint has_focus               : 1;
   guint selected_text_color_set : 1;
-  guint paint_volume_valid      : 1;
   guint show_password_hint      : 1;
   guint password_hint_visible   : 1;
   guint resolved_direction      : 4;
@@ -240,6 +241,8 @@ enum
   PROP_SELECTION_BOUND,
   PROP_SELECTION_COLOR,
   PROP_SELECTION_COLOR_SET,
+  PROP_ERROR_COLOR,
+  PROP_ERROR_COLOR_SET,
   PROP_CURSOR_VISIBLE,
   PROP_CURSOR_COLOR,
   PROP_CURSOR_COLOR_SET,
@@ -255,6 +258,7 @@ enum
   PROP_SELECTED_TEXT_COLOR_SET,
   PROP_INPUT_HINTS,
   PROP_INPUT_PURPOSE,
+  PROP_INPUT_INTERCEPTOR,
 
   PROP_LAST
 };
@@ -281,6 +285,7 @@ static ClutterTextBuffer *get_buffer (ClutterText *self);
 
 static const CoglColor default_cursor_color    = {   0,   0,   0, 255 };
 static const CoglColor default_selection_color = {   0,   0,   0, 255 };
+static const CoglColor default_error_color     = { 255,   0,   0, 255 };
 static const CoglColor default_text_color      = {   0,   0,   0, 255 };
 static const CoglColor default_selected_text_color = {   0,   0,   0, 255 };
 
@@ -390,24 +395,122 @@ clutter_text_input_focus_commit_text (ClutterInputFocus *focus,
     }
 }
 
+static PangoAttrList *
+translate_preedit_attributes (ClutterText             *clutter_text,
+                              ClutterPreeditAttribute *style_hints,
+                              unsigned int             n_style_hints)
+{
+  PangoAttrList *attr_list;
+  unsigned int i;
+
+  if (!style_hints || n_style_hints == 0)
+    return NULL;
+
+  attr_list = pango_attr_list_new ();
+
+  for (i = 0; i < n_style_hints; i++)
+    {
+      ClutterPreeditAttribute *preedit_attr = &style_hints[i];
+      PangoAttribute *attr1 = NULL, *attr2 = NULL;
+      CoglColor color;
+
+      switch (preedit_attr->hint)
+        {
+        case CLUTTER_PREEDIT_STYLE_NONE:
+          break;
+        case CLUTTER_PREEDIT_STYLE_WHOLE:
+          attr1 = pango_attr_underline_new (PANGO_UNDERLINE_SINGLE);
+          break;
+        case CLUTTER_PREEDIT_STYLE_SELECTION:
+          clutter_text_get_selection_color (clutter_text, &color);
+          attr1 = pango_attr_background_new (color.red * 256,
+                                             color.green * 256,
+                                             color.blue * 256);
+
+          clutter_text_get_selected_text_color (clutter_text, &color);
+          attr2 = pango_attr_foreground_new (color.red * 256,
+                                             color.green * 256,
+                                             color.blue * 256);
+          break;
+        case CLUTTER_PREEDIT_STYLE_PREDICTION:
+          attr1 = pango_attr_foreground_alpha_new (65535 / 2);
+          break;
+        case CLUTTER_PREEDIT_STYLE_PREFIX:
+          attr1 = pango_attr_weight_new (PANGO_WEIGHT_SEMIBOLD);
+          break;
+        case CLUTTER_PREEDIT_STYLE_SUFFIX:
+          attr1 = pango_attr_weight_new (PANGO_WEIGHT_SEMILIGHT);
+          break;
+        case CLUTTER_PREEDIT_STYLE_SPELLING_ERROR:
+          clutter_text_get_error_color (clutter_text, &color);
+          attr1 = pango_attr_underline_new (PANGO_UNDERLINE_ERROR_LINE);
+          attr2 = pango_attr_underline_color_new (color.red * 256,
+                                                  color.green * 256,
+                                                  color.blue * 256);
+          break;
+        case CLUTTER_PREEDIT_STYLE_COMPOSE_ERROR:
+          clutter_text_get_selection_color (clutter_text, &color);
+          attr1 = pango_attr_underline_new (PANGO_UNDERLINE_ERROR_LINE);
+          attr2 = pango_attr_underline_color_new (color.red * 256,
+                                                  color.green * 256,
+                                                  color.blue * 256);
+          break;
+        }
+
+      if (attr1)
+        {
+          attr1->start_index = preedit_attr->start;
+          attr1->end_index = preedit_attr->end;
+          pango_attr_list_insert (attr_list, attr1);
+        }
+
+      if (attr2)
+        {
+          attr2->start_index = preedit_attr->start;
+          attr2->end_index = preedit_attr->end;
+          pango_attr_list_insert (attr_list, attr2);
+        }
+    }
+
+  return attr_list;
+}
+
 static void
-clutter_text_input_focus_set_preedit_text (ClutterInputFocus *focus,
-                                           const gchar       *preedit_text,
-                                           unsigned int       cursor_pos,
-                                           unsigned int       anchor_pos)
+clutter_text_input_focus_set_preedit_text (ClutterInputFocus       *focus,
+                                           const gchar             *preedit_text,
+                                           unsigned int             cursor_pos,
+                                           unsigned int             anchor_pos,
+                                           ClutterPreeditAttribute *style_hints,
+                                           unsigned int             n_style_hints)
 {
   ClutterText *clutter_text = CLUTTER_TEXT_INPUT_FOCUS (focus)->text;
 
   if (clutter_text_get_editable (clutter_text))
     {
-      PangoAttrList *list;
+      g_autoptr (PangoAttrList) attr_list = NULL;
 
-      list = pango_attr_list_new ();
-      pango_attr_list_insert (list, pango_attr_underline_new (PANGO_UNDERLINE_SINGLE));
-      clutter_text_set_preedit_string (clutter_text,
-                                       preedit_text, list,
-                                       cursor_pos);
-      pango_attr_list_unref (list);
+      attr_list = translate_preedit_attributes (clutter_text,
+                                                style_hints, n_style_hints);
+      clutter_actor_grab_key_focus (CLUTTER_ACTOR (clutter_text));
+      clutter_text_set_preedit_string (clutter_text, preedit_text,
+                                       attr_list, cursor_pos);
+    }
+}
+
+static void
+clutter_text_input_focus_action (ClutterInputFocus  *focus,
+                                 ClutterInputAction  action)
+{
+  ClutterText *clutter_text = CLUTTER_TEXT_INPUT_FOCUS (focus)->text;
+
+  switch (action)
+    {
+    case CLUTTER_INPUT_ACTION_SUBMIT:
+      clutter_text_activate (clutter_text);
+      break;
+    case CLUTTER_INPUT_ACTION_LAST:
+      g_assert_not_reached ();
+      break;
     }
 }
 
@@ -420,6 +523,7 @@ clutter_text_input_focus_class_init (ClutterTextInputFocusClass *klass)
   focus_class->delete_surrounding = clutter_text_input_focus_delete_surrounding;
   focus_class->commit_text = clutter_text_input_focus_commit_text;
   focus_class->set_preedit_text = clutter_text_input_focus_set_preedit_text;
+  focus_class->action = clutter_text_input_focus_action;
 }
 
 static void
@@ -575,8 +679,20 @@ clutter_text_get_display_text (ClutterText *self)
     }
 }
 
+static gboolean
+apply_resource_scale_to_scale_attributes_func (PangoAttribute *attr,
+                                               gpointer        user_data)
+{
+  float *resource_scale = user_data;
+
+  if (attr->klass->type == PANGO_ATTR_SCALE)
+    ((PangoAttrFloat *) attr)->value *= *resource_scale;
+
+  return FALSE;
+}
+
 static void
-ensure_effective_pango_scale_attribute (ClutterText *self)
+ensure_effective_pango_scale_attributes (ClutterText *self)
 {
   float resource_scale;
   ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
@@ -585,27 +701,24 @@ ensure_effective_pango_scale_attribute (ClutterText *self)
 
   if (priv->effective_attrs != NULL)
     {
-      PangoAttrIterator *iter;
-      PangoAttribute *scale_attrib;
-      PangoAttrList *old_attributes;
+      PangoAttrList *tmp_attrs;
 
-      old_attributes = priv->effective_attrs;
-      priv->effective_attrs = pango_attr_list_copy (priv->effective_attrs);
-      pango_attr_list_unref (old_attributes);
+      tmp_attrs = priv->effective_attrs;
+      priv->effective_attrs = pango_attr_list_copy (tmp_attrs);
+      pango_attr_list_unref (tmp_attrs);
 
-      iter = pango_attr_list_get_iterator (priv->effective_attrs);
-      scale_attrib = pango_attr_iterator_get (iter, PANGO_ATTR_SCALE);
+      tmp_attrs = pango_attr_list_filter (priv->effective_attrs,
+                                          apply_resource_scale_to_scale_attributes_func,
+                                          &resource_scale);
 
-      if (scale_attrib != NULL)
-        resource_scale *= (float) ((PangoAttrFloat *) scale_attrib)->value;
-
-      pango_attr_iterator_destroy (iter);
+      /* We don't actually filter out any attributes. */
+      g_assert (tmp_attrs == NULL);
     }
   else
     priv->effective_attrs = pango_attr_list_new ();
 
-  pango_attr_list_change (priv->effective_attrs,
-                          pango_attr_scale_new (resource_scale));
+  pango_attr_list_insert_before (priv->effective_attrs,
+                                 pango_attr_scale_new (resource_scale));
 }
 
 static void
@@ -627,7 +740,7 @@ set_effective_pango_attributes (ClutterText   *self,
       g_clear_pointer (&priv->effective_attrs, pango_attr_list_unref);
     }
 
-  ensure_effective_pango_scale_attribute (self);
+  ensure_effective_pango_scale_attributes (self);
 }
 
 static inline void
@@ -837,11 +950,7 @@ clutter_text_dirty_cache (ClutterText *text)
   /* Delete the cached layouts so they will be recreated the next time
      they are needed */
   for (i = 0; i < N_CACHED_LAYOUTS; i++)
-    if (priv->cached_layouts[i].layout)
-      {
-        g_object_unref (priv->cached_layouts[i].layout);
-        priv->cached_layouts[i].layout = NULL;
-      }
+    g_clear_object (&priv->cached_layouts[i].layout);
 
   clutter_actor_invalidate_paint_volume (CLUTTER_ACTOR (text));
 }
@@ -1456,14 +1565,13 @@ clutter_text_set_markup_internal (ClutterText *self,
                                   const gchar *str)
 {
   ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
-  GError *error;
+  g_autoptr (GError) error = NULL;
   gchar *text = NULL;
   PangoAttrList *attrs = NULL;
   gboolean res;
 
   g_assert (str != NULL);
 
-  error = NULL;
   res = pango_parse_markup (str, -1, 0,
                             &attrs,
                             &text,
@@ -1475,9 +1583,8 @@ clutter_text_set_markup_internal (ClutterText *self,
       if (G_LIKELY (error != NULL))
         {
           g_warning ("Failed to set the markup of the actor '%s': %s",
-                     _clutter_actor_get_debug_name (CLUTTER_ACTOR (self)),
-                     error->message);
-          g_error_free (error);
+                      _clutter_actor_get_debug_name (CLUTTER_ACTOR (self)),
+                      error->message);
         }
       else
         g_warning ("Failed to set the markup of the actor '%s'",
@@ -1584,6 +1691,10 @@ clutter_text_set_property (GObject      *gobject,
       clutter_text_set_selection_color (self, g_value_get_boxed (value));
       break;
 
+    case PROP_ERROR_COLOR:
+      clutter_text_set_error_color (self, g_value_get_boxed (value));
+      break;
+
     case PROP_CURSOR_VISIBLE:
       clutter_text_set_cursor_visible (self, g_value_get_boolean (value));
       break;
@@ -1630,6 +1741,10 @@ clutter_text_set_property (GObject      *gobject,
 
     case PROP_INPUT_HINTS:
       clutter_text_set_input_hints (self, g_value_get_enum (value));
+      break;
+
+    case PROP_INPUT_INTERCEPTOR:
+      clutter_text_set_input_interceptor (self, g_value_get_object (value));
       break;
 
     default:
@@ -1712,6 +1827,14 @@ clutter_text_get_property (GObject    *gobject,
       g_value_set_boolean (value, priv->selection_color_set);
       break;
 
+    case PROP_ERROR_COLOR:
+      cogl_value_set_color (value, &priv->error_color);
+      break;
+
+    case PROP_ERROR_COLOR_SET:
+      g_value_set_boolean (value, priv->error_color_set);
+      break;
+
     case PROP_ACTIVATABLE:
       g_value_set_boolean (value, priv->activatable);
       break;
@@ -1766,6 +1889,10 @@ clutter_text_get_property (GObject    *gobject,
 
     case PROP_INPUT_HINTS:
       g_value_set_enum (value, priv->input_hints);
+      break;
+
+    case PROP_INPUT_INTERCEPTOR:
+      g_value_set_object (value, priv->key_input_interceptor);
       break;
 
     default:
@@ -1823,9 +1950,10 @@ clutter_text_dispose (GObject *gobject)
   g_clear_signal_handler (&priv->settings_changed_id,
                           backend);
 
-  g_clear_handle_id (&priv->password_hint_id, g_source_remove);
+  g_clear_handle_id (&priv->password_hint_id, mtk_source_remove);
 
   clutter_text_set_buffer (self, NULL);
+  clutter_text_set_input_interceptor (self, NULL);
 
   G_OBJECT_CLASS (clutter_text_parent_class)->dispose (gobject);
 }
@@ -1851,6 +1979,7 @@ clutter_text_finalize (GObject *gobject)
   g_free (priv->font_name);
 
   g_clear_object (&priv->input_focus);
+  g_clear_object (&priv->key_interception_controller);
 
   G_OBJECT_CLASS (clutter_text_parent_class)->finalize (gobject);
 }
@@ -2000,6 +2129,7 @@ paint_selection_rectangle (ClutterText           *self,
     clutter_paint_context_get_target_color_state (paint_context);
   CoglColor cogl_color = { 0, };
   const CoglColor *color;
+  ClutterColorStateTransformFlags flags = 0;
 
   /* Paint selection background */
   if (priv->selection_color_set)
@@ -2017,9 +2147,12 @@ paint_selection_rectangle (ClutterText           *self,
   cogl_color_premultiply (&cogl_color);
   cogl_pipeline_set_color (color_pipeline, &cogl_color);
 
-  clutter_color_state_add_pipeline_transform (color_state,
-                                              target_color_state,
-                                              color_pipeline);
+  if (cogl_color.alpha == 0xff)
+    flags = CLUTTER_COLOR_STATE_TRANSFORM_OPAQUE;
+
+  clutter_color_pipeline_shader_set_color_state (color_pipeline,
+                                                 color_state,
+                                                 target_color_state, flags);
 
   cogl_framebuffer_push_rectangle_clip (fb,
                                         box->x1, box->y1,
@@ -2071,6 +2204,7 @@ selection_paint (ClutterText         *self,
       CoglContext *cogl_context = clutter_backend_get_cogl_context (backend);
       CoglPipeline *color_pipeline = create_color_pipeline (cogl_context);
       CoglColor cogl_color;
+      ClutterColorStateTransformFlags flags = 0;
 
       /* No selection, just draw the cursor */
       if (priv->cursor_color_set)
@@ -2087,9 +2221,12 @@ selection_paint (ClutterText         *self,
       cogl_color_premultiply (&cogl_color);
       cogl_pipeline_set_color (color_pipeline, &cogl_color);
 
-      clutter_color_state_add_pipeline_transform (color_state,
-                                                  target_color_state,
-                                                  color_pipeline);
+      if (cogl_color.alpha == 0xff)
+        flags = CLUTTER_COLOR_STATE_TRANSFORM_OPAQUE;
+
+      clutter_color_pipeline_shader_set_color_state (color_pipeline,
+                                                     color_state,
+                                                     target_color_state, flags);
 
       cogl_framebuffer_draw_rectangle (fb,
                                        color_pipeline,
@@ -2264,244 +2401,6 @@ clutter_text_select_line (ClutterText *self)
   clutter_text_set_selection (self, start_pos, end_pos);
 }
 
-static int
-clutter_text_update_click_count (ClutterText        *self,
-                                 const ClutterEvent *event)
-{
-  ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
-  ClutterContext *context = clutter_actor_get_context (CLUTTER_ACTOR (self));
-  ClutterSettings *settings = clutter_context_get_settings (context);
-  int double_click_time, double_click_distance;
-  uint32_t evtime;
-  float x, y;
-
-  clutter_event_get_coords (event, &x, &y);
-  evtime = clutter_event_get_time (event);
-
-  g_object_get (settings,
-                "double-click-distance", &double_click_distance,
-                "double-click-time", &double_click_time,
-                NULL);
-
-  if (evtime > (priv->last_click_time_ms + double_click_time) ||
-      (ABS (x - priv->last_click_x) > double_click_distance) ||
-      (ABS (y - priv->last_click_y) > double_click_distance))
-    priv->click_count = 0;
-
-  priv->last_click_time_ms = evtime;
-  priv->last_click_x = x;
-  priv->last_click_y = y;
-
-  priv->click_count = (priv->click_count % 3) + 1;
-
-  return priv->click_count;
-}
-
-static gboolean
-clutter_text_press (ClutterActor *actor,
-                    ClutterEvent *event)
-{
-  ClutterText *self = CLUTTER_TEXT (actor);
-  ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
-  ClutterEventType type = clutter_event_type (event);
-  gboolean res = FALSE;
-  gfloat x, y;
-  gint index_;
-
-  /* if a ClutterText is just used for display purposes, then we
-   * should ignore the events we receive
-   */
-  if (!(priv->editable || priv->selectable))
-    return CLUTTER_EVENT_PROPAGATE;
-
-  clutter_actor_grab_key_focus (actor);
-  clutter_input_focus_reset (priv->input_focus);
-  clutter_input_focus_set_input_panel_state (priv->input_focus,
-                                             CLUTTER_INPUT_PANEL_STATE_TOGGLE);
-
-  if (clutter_input_focus_is_focused (priv->input_focus))
-    clutter_input_focus_filter_event (priv->input_focus, event);
-
-  /* if the actor is empty we just reset everything and not
-   * set up the dragging of the selection since there's nothing
-   * to select
-   */
-  if (clutter_text_buffer_get_length (get_buffer (self)) == 0)
-    {
-      clutter_text_set_positions (self, -1, -1);
-
-      return CLUTTER_EVENT_STOP;
-    }
-
-  clutter_event_get_coords (event, &x, &y);
-
-  res = clutter_actor_transform_stage_point (actor, x, y, &x, &y);
-  if (res)
-    {
-      const char *text;
-      int offset;
-
-      index_ = clutter_text_coords_to_position (self, x, y);
-      text = clutter_text_buffer_get_text (get_buffer (self));
-      offset = bytes_to_offset (text, index_);
-
-      /* what we select depends on the number of button clicks we
-       * receive, and whether we are selectable:
-       *
-       *   1: just position the cursor and the selection
-       *   2: select the current word
-       *   3: select the contents of the whole actor
-       */
-      if (type == CLUTTER_BUTTON_PRESS)
-        {
-          gint click_count;
-
-          click_count = clutter_text_update_click_count (self, event);
-
-          if (click_count == 1)
-            {
-              clutter_text_set_positions (self, offset, offset);
-            }
-          else if (priv->selectable && click_count == 2)
-            {
-              clutter_text_select_word (self);
-            }
-          else if (priv->selectable && click_count == 3)
-            {
-              clutter_text_select_line (self);
-            }
-        }
-      else
-        {
-          /* touch events do not have click count */
-          clutter_text_set_positions (self, offset, offset);
-        }
-    }
-
-  /* we don't need to go any further if we're not selectable */
-  if (!priv->selectable)
-    return CLUTTER_EVENT_STOP;
-
-  /* grab the pointer */
-  priv->in_select_drag = TRUE;
-
-  if (type != CLUTTER_BUTTON_PRESS)
-    priv->in_select_touch = TRUE;
-
-  return CLUTTER_EVENT_STOP;
-}
-
-static gboolean
-clutter_text_move (ClutterActor *actor,
-                   ClutterEvent *event)
-{
-  ClutterText *self = CLUTTER_TEXT (actor);
-  ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
-  gfloat x, y;
-  gint index_, offset;
-  gboolean res;
-  const gchar *text;
-
-  if (!priv->in_select_drag)
-    return CLUTTER_EVENT_PROPAGATE;
-
-  clutter_event_get_coords (event, &x, &y);
-
-  res = clutter_actor_transform_stage_point (actor, x, y, &x, &y);
-  if (!res)
-    return CLUTTER_EVENT_PROPAGATE;
-
-  index_ = clutter_text_coords_to_position (self, x, y);
-  text = clutter_text_buffer_get_text (get_buffer (self));
-  offset = bytes_to_offset (text, index_);
-
-  if (priv->selectable)
-    clutter_text_set_cursor_position (self, offset);
-  else
-    clutter_text_set_positions (self, offset, offset);
-
-  return CLUTTER_EVENT_STOP;
-}
-
-static gboolean
-clutter_text_release (ClutterActor *actor,
-                      ClutterEvent *event)
-{
-  ClutterText *self = CLUTTER_TEXT (actor);
-  ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
-  ClutterEventType type = clutter_event_type (event);
-
-  if (priv->in_select_drag)
-    {
-      if (type == CLUTTER_BUTTON_RELEASE)
-        {
-          if (!priv->in_select_touch)
-            {
-              priv->in_select_drag = FALSE;
-
-              return CLUTTER_EVENT_STOP;
-            }
-        }
-      else
-        {
-          if (priv->in_select_touch)
-            {
-              priv->in_select_touch = FALSE;
-              priv->in_select_drag = FALSE;
-
-              return CLUTTER_EVENT_STOP;
-            }
-        }
-    }
-
-  return CLUTTER_EVENT_PROPAGATE;
-}
-
-static gboolean
-clutter_text_button_press (ClutterActor *actor,
-                           ClutterEvent *event)
-{
-  return clutter_text_press (actor, event);
-}
-
-static gboolean
-clutter_text_motion (ClutterActor *actor,
-                     ClutterEvent *event)
-{
-  return clutter_text_move (actor, event);
-}
-
-static gboolean
-clutter_text_button_release (ClutterActor *actor,
-                             ClutterEvent *event)
-{
-  return clutter_text_release (actor, event);
-}
-
-static gboolean
-clutter_text_touch_event (ClutterActor *actor,
-                          ClutterEvent *event)
-{
-  switch (clutter_event_type (event))
-    {
-    case CLUTTER_TOUCH_BEGIN:
-      return clutter_text_press (actor, event);
-
-    case CLUTTER_TOUCH_END:
-    case CLUTTER_TOUCH_CANCEL:
-      /* TODO: the cancel case probably need a special handler */
-      return clutter_text_release (actor, event);
-
-    case CLUTTER_TOUCH_UPDATE:
-      return clutter_text_move (actor, event);
-
-    default:
-      break;
-    }
-
-  return CLUTTER_EVENT_PROPAGATE;
-}
-
 static void
 clutter_text_remove_password_hint (gpointer data)
 {
@@ -2513,109 +2412,6 @@ clutter_text_remove_password_hint (gpointer data)
 
   clutter_text_dirty_cache (data);
   clutter_actor_queue_redraw (data); // paint volume was already invalidated by clutter_text_dirty_cache()
-}
-
-static gboolean
-clutter_text_key_press (ClutterActor *actor,
-                        ClutterEvent *event)
-{
-  ClutterText *self = CLUTTER_TEXT (actor);
-  ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
-  ClutterBindingPool *pool;
-  ClutterEventFlags flags;
-  ClutterModifierType modifiers;
-  uint32_t keyval;
-  gboolean res;
-
-  if (!priv->editable)
-    return CLUTTER_EVENT_PROPAGATE;
-
-  /* we need to use the ClutterText type name to find our own
-   * key bindings; subclasses will override or chain up this
-   * event handler, so they can do whatever they want there
-   */
-  pool = clutter_binding_pool_find (g_type_name (CLUTTER_TYPE_TEXT));
-  g_assert (pool != NULL);
-
-  flags = clutter_event_get_flags (event);
-  keyval = clutter_event_get_key_symbol (event);
-  modifiers = clutter_event_get_state (event);
-
-  if (!(flags & CLUTTER_EVENT_FLAG_INPUT_METHOD) &&
-      clutter_input_focus_is_focused (priv->input_focus) &&
-      clutter_input_focus_filter_event (priv->input_focus, event))
-    return CLUTTER_EVENT_STOP;
-
-  /* we allow passing synthetic events that only contain
-   * the Unicode value and not the key symbol, unless they
-   * contain the input method flag.
-   */
-  if (keyval == 0 && (flags & CLUTTER_EVENT_FLAG_SYNTHETIC) &&
-      !(flags & CLUTTER_EVENT_FLAG_INPUT_METHOD))
-    res = FALSE;
-  else
-    res = clutter_binding_pool_activate (pool, keyval,
-                                         modifiers,
-                                         G_OBJECT (actor));
-
-  /* if the key binding has handled the event we bail out
-   * as fast as we can; otherwise, we try to insert the
-   * Unicode character inside the key event into the text
-   * actor
-   */
-  if (res)
-    return CLUTTER_EVENT_STOP;
-  else if ((modifiers & CLUTTER_CONTROL_MASK) == 0)
-    {
-      gunichar key_unichar;
-
-      /* Skip keys when control is pressed */
-      key_unichar = clutter_event_get_key_unicode (event);
-
-      /* return is reported as CR, but we want LF */
-      if (key_unichar == '\r')
-        key_unichar = '\n';
-
-      if ((key_unichar == '\n' && !priv->single_line_mode) ||
-          (g_unichar_validate (key_unichar) &&
-           !g_unichar_iscntrl (key_unichar)))
-        {
-          /* truncate the eventual selection so that the
-           * Unicode character can replace it
-           */
-          clutter_text_delete_selection (self);
-          clutter_text_insert_unichar (self, key_unichar);
-
-          if (priv->show_password_hint)
-            {
-              g_clear_handle_id (&priv->password_hint_id, g_source_remove);
-
-              priv->password_hint_visible = TRUE;
-              priv->password_hint_id =
-                g_timeout_add_once (priv->password_hint_timeout,
-                                    clutter_text_remove_password_hint,
-                                    self);
-            }
-
-          return CLUTTER_EVENT_STOP;
-        }
-    }
-
-  return CLUTTER_EVENT_PROPAGATE;
-}
-
-static gboolean
-clutter_text_key_release (ClutterActor *actor,
-                          ClutterEvent *event)
-{
-  ClutterText *self = CLUTTER_TEXT (actor);
-  ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
-
-  if (clutter_input_focus_is_focused (priv->input_focus) &&
-      clutter_input_focus_filter_event (priv->input_focus, event))
-    return CLUTTER_EVENT_STOP;
-
-  return CLUTTER_EVENT_PROPAGATE;
 }
 
 static void
@@ -3174,27 +2970,6 @@ clutter_text_resource_scale_changed (ClutterActor *actor)
   clutter_actor_queue_immediate_relayout (actor);
 }
 
-static gboolean
-clutter_text_event (ClutterActor *self,
-                    ClutterEvent *event)
-{
-  ClutterText *text = CLUTTER_TEXT (self);
-  ClutterTextPrivate *priv = clutter_text_get_instance_private (text);
-  ClutterEventType event_type;
-
-  event_type = clutter_event_type (event);
-
-  if (clutter_input_focus_is_focused (priv->input_focus) &&
-      (event_type == CLUTTER_IM_COMMIT ||
-       event_type == CLUTTER_IM_DELETE ||
-       event_type == CLUTTER_IM_PREEDIT))
-    {
-      return clutter_input_focus_process_event (priv->input_focus, event);
-    }
-
-  return CLUTTER_EVENT_PROPAGATE;
-}
-
 static void
 clutter_text_im_focus (ClutterText *text)
 {
@@ -3204,7 +2979,13 @@ clutter_text_im_focus (ClutterText *text)
   ClutterBackend *backend = clutter_context_get_backend (context);
   ClutterInputMethod *method = clutter_backend_get_input_method (backend);
 
+  if (!priv->editable)
+    return;
+
   if (!method)
+    return;
+
+  if (clutter_input_focus_is_focused (priv->input_focus))
     return;
 
   clutter_input_method_focus_in (method, priv->input_focus);
@@ -3213,7 +2994,25 @@ clutter_text_im_focus (ClutterText *text)
   clutter_input_focus_set_content_hints (priv->input_focus,
                                          priv->input_hints);
   clutter_input_focus_set_can_show_preedit (priv->input_focus, TRUE);
+  clutter_input_focus_set_handled_actions (priv->input_focus,
+                                           CLUTTER_INPUT_ACTION_FLAG_SUBMIT);
   update_cursor_location (text);
+}
+
+static void
+clutter_text_im_unfocus (ClutterText *text)
+{
+  ClutterTextPrivate *priv =
+    clutter_text_get_instance_private (text);
+  ClutterContext *context = clutter_actor_get_context (CLUTTER_ACTOR (text));
+  ClutterBackend *backend = clutter_context_get_backend (context);
+  ClutterInputMethod *method = clutter_backend_get_input_method (backend);
+
+  if (priv->editable && clutter_input_focus_is_focused (priv->input_focus))
+    {
+      clutter_input_focus_reset (priv->input_focus);
+      clutter_input_method_focus_out (method);
+    }
 }
 
 static void
@@ -3222,8 +3021,7 @@ clutter_text_key_focus_in (ClutterActor *actor)
   ClutterText *text = CLUTTER_TEXT (actor);
   ClutterTextPrivate *priv = clutter_text_get_instance_private (text);
 
-  if (priv->editable)
-    clutter_text_im_focus (text);
+  clutter_text_im_focus (text);
 
   priv->has_focus = TRUE;
 
@@ -3235,17 +3033,10 @@ clutter_text_key_focus_out (ClutterActor *actor)
 {
   ClutterTextPrivate *priv =
     clutter_text_get_instance_private (CLUTTER_TEXT (actor));
-  ClutterContext *context = clutter_actor_get_context (actor);
-  ClutterBackend *backend = clutter_context_get_backend (context);
-  ClutterInputMethod *method = clutter_backend_get_input_method (backend);
+
+  clutter_text_im_unfocus (CLUTTER_TEXT (actor));
 
   priv->has_focus = FALSE;
-
-  if (priv->editable && clutter_input_focus_is_focused (priv->input_focus))
-    {
-      clutter_input_focus_reset (priv->input_focus);
-      clutter_input_method_focus_out (method);
-    }
 
   clutter_text_queue_redraw (actor);
 }
@@ -3730,6 +3521,12 @@ clutter_text_set_color_internal (ClutterText     *self,
       other = obj_props[PROP_SELECTED_TEXT_COLOR_SET];
       break;
 
+    case PROP_ERROR_COLOR:
+      if (color)
+        priv->error_color = *color;
+      priv->error_color_set = color != NULL;
+      break;
+
     default:
       g_assert_not_reached ();
       break;
@@ -3813,6 +3610,11 @@ clutter_text_set_color_animated (ClutterText     *self,
                                    &priv->selected_text_color);
       break;
 
+    case PROP_ERROR_COLOR:
+      clutter_transition_set_from (transition, COGL_TYPE_COLOR,
+                                   &priv->error_color);
+      break;
+
     default:
       g_assert_not_reached ();
     }
@@ -3862,6 +3664,13 @@ clutter_text_set_final_state (ClutterAnimatable *animatable,
                                        obj_props[PROP_SELECTION_COLOR],
                                        color);
     }
+  else if (strcmp (property_name, "error-color") == 0)
+    {
+      const CoglColor *color = cogl_value_get_color (value);
+      clutter_text_set_color_internal (CLUTTER_TEXT (animatable),
+                                       obj_props[PROP_ERROR_COLOR],
+                                       color);
+    }
   else
     parent_animatable_iface->set_final_state (animatable, property_name, value);
 }
@@ -3894,18 +3703,11 @@ clutter_text_class_init (ClutterTextClass *klass)
   actor_class->get_preferred_width = clutter_text_get_preferred_width;
   actor_class->get_preferred_height = clutter_text_get_preferred_height;
   actor_class->allocate = clutter_text_allocate;
-  actor_class->key_press_event = clutter_text_key_press;
-  actor_class->key_release_event = clutter_text_key_release;
-  actor_class->button_press_event = clutter_text_button_press;
-  actor_class->button_release_event = clutter_text_button_release;
-  actor_class->motion_event = clutter_text_motion;
-  actor_class->touch_event = clutter_text_touch_event;
   actor_class->key_focus_in = clutter_text_key_focus_in;
   actor_class->key_focus_out = clutter_text_key_focus_out;
   actor_class->has_overlaps = clutter_text_has_overlaps;
   actor_class->calculate_resource_scale = clutter_text_calculate_resource_scale;
   actor_class->resource_scale_changed = clutter_text_resource_scale_changed;
-  actor_class->event = clutter_text_event;
 
   /**
    * ClutterText:buffer:
@@ -3985,7 +3787,7 @@ clutter_text_class_init (ClutterTextClass *klass)
    */
   pspec = g_param_spec_boolean ("editable", NULL, NULL,
                                 FALSE,
-                                G_PARAM_READWRITE);
+                                G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
   obj_props[PROP_EDITABLE] = pspec;
   g_object_class_install_property (gobject_class, PROP_EDITABLE, pspec);
 
@@ -4000,7 +3802,7 @@ clutter_text_class_init (ClutterTextClass *klass)
    */
   pspec = g_param_spec_boolean ("selectable", NULL, NULL,
                                 TRUE,
-                                G_PARAM_READWRITE);
+                                G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
   obj_props[PROP_SELECTABLE] = pspec;
   g_object_class_install_property (gobject_class, PROP_SELECTABLE, pspec);
 
@@ -4011,7 +3813,7 @@ clutter_text_class_init (ClutterTextClass *klass)
    */
   pspec = g_param_spec_boolean ("activatable", NULL, NULL,
                                 TRUE,
-                                G_PARAM_READWRITE);
+                                G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
   obj_props[PROP_ACTIVATABLE] = pspec;
   g_object_class_install_property (gobject_class, PROP_ACTIVATABLE, pspec);
 
@@ -4119,6 +3921,31 @@ clutter_text_class_init (ClutterTextClass *klass)
                                 G_PARAM_STATIC_STRINGS);
   obj_props[PROP_SELECTION_COLOR_SET] = pspec;
   g_object_class_install_property (gobject_class, PROP_SELECTION_COLOR_SET, pspec);
+
+  /**
+   * ClutterText:error-color:
+   *
+   * The color used to highlight errors.
+   */
+  pspec = cogl_param_spec_color ("error-color", NULL, NULL,
+                                 &default_error_color,
+                                 G_PARAM_READWRITE |
+                                 G_PARAM_STATIC_STRINGS |
+                                 CLUTTER_PARAM_ANIMATABLE);
+  obj_props[PROP_ERROR_COLOR] = pspec;
+  g_object_class_install_property (gobject_class, PROP_ERROR_COLOR, pspec);
+
+  /**
+   * ClutterText:error-color-set:
+   *
+   * Will be set to %TRUE if [property@Text:error-color] has been set.
+   */
+  pspec = g_param_spec_boolean ("error-color-set", NULL, NULL,
+                                FALSE,
+                                G_PARAM_READABLE |
+                                G_PARAM_STATIC_STRINGS);
+  obj_props[PROP_ERROR_COLOR_SET] = pspec;
+  g_object_class_install_property (gobject_class, PROP_ERROR_COLOR_SET, pspec);
 
   /**
    * ClutterText:attributes:
@@ -4308,6 +4135,13 @@ clutter_text_class_init (ClutterTextClass *klass)
   obj_props[PROP_INPUT_PURPOSE] = pspec;
   g_object_class_install_property (gobject_class, PROP_INPUT_PURPOSE, pspec);
 
+  pspec = g_param_spec_object ("input-interceptor", NULL, NULL,
+                               CLUTTER_TYPE_ACTOR,
+                               G_PARAM_READWRITE |
+                               G_PARAM_STATIC_STRINGS);
+  obj_props[PROP_INPUT_INTERCEPTOR] = pspec;
+  g_object_class_install_property (gobject_class, PROP_SELECTED_TEXT_COLOR_SET, pspec);
+
   /**
    * ClutterText::text-changed:
    * @self: the #ClutterText that emitted the signal
@@ -4404,33 +4238,18 @@ clutter_text_class_init (ClutterTextClass *klass)
   clutter_text_add_move_binding (binding_pool, "move-left",
                                  CLUTTER_KEY_Left, CLUTTER_CONTROL_MASK,
                                  G_CALLBACK (clutter_text_real_move_left));
-  clutter_text_add_move_binding (binding_pool, "move-left",
-                                 CLUTTER_KEY_KP_Left, CLUTTER_CONTROL_MASK,
-                                 G_CALLBACK (clutter_text_real_move_left));
   clutter_text_add_move_binding (binding_pool, "move-right",
                                  CLUTTER_KEY_Right, CLUTTER_CONTROL_MASK,
-                                 G_CALLBACK (clutter_text_real_move_right));
-  clutter_text_add_move_binding (binding_pool, "move-right",
-                                 CLUTTER_KEY_KP_Right, CLUTTER_CONTROL_MASK,
                                  G_CALLBACK (clutter_text_real_move_right));
   clutter_text_add_move_binding (binding_pool, "move-up",
                                  CLUTTER_KEY_Up, 0,
                                  G_CALLBACK (clutter_text_real_move_up));
-  clutter_text_add_move_binding (binding_pool, "move-up",
-                                 CLUTTER_KEY_KP_Up, 0,
-                                 G_CALLBACK (clutter_text_real_move_up));
   clutter_text_add_move_binding (binding_pool, "move-down",
                                  CLUTTER_KEY_Down, 0,
-                                 G_CALLBACK (clutter_text_real_move_down));
-  clutter_text_add_move_binding (binding_pool, "move-down",
-                                 CLUTTER_KEY_KP_Down, 0,
                                  G_CALLBACK (clutter_text_real_move_down));
 
   clutter_text_add_move_binding (binding_pool, "line-start",
                                  CLUTTER_KEY_Home, 0,
-                                 G_CALLBACK (clutter_text_real_line_start));
-  clutter_text_add_move_binding (binding_pool, "line-start",
-                                 CLUTTER_KEY_KP_Home, 0,
                                  G_CALLBACK (clutter_text_real_line_start));
   clutter_text_add_move_binding (binding_pool, "line-start",
                                  CLUTTER_KEY_Begin, 0,
@@ -4438,16 +4257,9 @@ clutter_text_class_init (ClutterTextClass *klass)
   clutter_text_add_move_binding (binding_pool, "line-end",
                                  CLUTTER_KEY_End, 0,
                                  G_CALLBACK (clutter_text_real_line_end));
-  clutter_text_add_move_binding (binding_pool, "line-end",
-                                 CLUTTER_KEY_KP_End, 0,
-                                 G_CALLBACK (clutter_text_real_line_end));
 
   clutter_binding_pool_install_action (binding_pool, "select-all",
                                        CLUTTER_KEY_a, CLUTTER_CONTROL_MASK,
-                                       G_CALLBACK (clutter_text_real_select_all),
-                                       NULL, NULL);
-  clutter_binding_pool_install_action (binding_pool, "select-all",
-                                       CLUTTER_KEY_A, CLUTTER_CONTROL_MASK,
                                        G_CALLBACK (clutter_text_real_select_all),
                                        NULL, NULL);
 
@@ -4457,14 +4269,6 @@ clutter_text_class_init (ClutterTextClass *klass)
                                        NULL, NULL);
   clutter_binding_pool_install_action (binding_pool, "delete-next",
                                        CLUTTER_KEY_Delete, CLUTTER_CONTROL_MASK,
-                                       G_CALLBACK (clutter_text_real_del_word_next),
-                                       NULL, NULL);
-  clutter_binding_pool_install_action (binding_pool, "delete-next",
-                                       CLUTTER_KEY_KP_Delete, 0,
-                                       G_CALLBACK (clutter_text_real_del_next),
-                                       NULL, NULL);
-  clutter_binding_pool_install_action (binding_pool, "delete-next",
-                                       CLUTTER_KEY_KP_Delete, CLUTTER_CONTROL_MASK,
                                        G_CALLBACK (clutter_text_real_del_word_next),
                                        NULL, NULL);
   clutter_binding_pool_install_action (binding_pool, "delete-prev",
@@ -4484,14 +4288,143 @@ clutter_text_class_init (ClutterTextClass *klass)
                                        CLUTTER_KEY_Return, 0,
                                        G_CALLBACK (clutter_text_real_activate),
                                        NULL, NULL);
-  clutter_binding_pool_install_action (binding_pool, "activate",
-                                       CLUTTER_KEY_KP_Enter, 0,
-                                       G_CALLBACK (clutter_text_real_activate),
-                                       NULL, NULL);
-  clutter_binding_pool_install_action (binding_pool, "activate",
-                                       CLUTTER_KEY_ISO_Enter, 0,
-                                       G_CALLBACK (clutter_text_real_activate),
-                                       NULL, NULL);
+}
+
+static void
+on_click_gesture_pressed (ClutterClickGesture *gesture,
+                          ClutterText         *self)
+{
+  ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
+  ClutterActor *actor = CLUTTER_ACTOR (self);
+  graphene_point_t coords;
+  int index_;
+  const char *text;
+  int offset, click_count;
+
+  /* if a ClutterText is just used for display purposes, then we
+   * should ignore the events we receive
+   */
+  if (!(priv->editable || priv->selectable))
+    return;
+
+  clutter_actor_grab_key_focus (actor);
+  clutter_input_focus_reset (priv->input_focus);
+  clutter_input_focus_set_input_panel_state (priv->input_focus,
+                                             CLUTTER_INPUT_PANEL_STATE_TOGGLE);
+
+  /* if the actor is empty we just reset everything and not
+   * set up the dragging of the selection since there's nothing
+   * to select
+   */
+  if (clutter_text_buffer_get_length (get_buffer (self)) == 0)
+    {
+      clutter_text_set_positions (self, -1, -1);
+      return;
+    }
+
+  clutter_press_gesture_get_coords (CLUTTER_PRESS_GESTURE (priv->click_gesture),
+                                    &coords);
+
+  index_ = clutter_text_coords_to_position (self, coords.x, coords.y);
+  text = clutter_text_buffer_get_text (get_buffer (self));
+  offset = bytes_to_offset (text, index_);
+
+  /* what we select depends on the number of button clicks we
+   * receive, and whether we are selectable:
+   *
+   *   1: just position the cursor and the selection
+   *   2: select the current word
+   *   3: select the contents of the whole actor
+   */
+  click_count =
+    clutter_press_gesture_get_n_presses (CLUTTER_PRESS_GESTURE (gesture));
+
+  if (click_count == 1)
+    clutter_text_set_positions (self, offset, offset);
+  else if (priv->selectable && click_count == 2)
+    clutter_text_select_word (self);
+  else if (priv->selectable && click_count == 3)
+    clutter_text_select_line (self);
+}
+
+static void
+on_pan_update (ClutterPanGesture *gesture,
+               ClutterText       *self)
+{
+  ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
+  graphene_point_t coords;
+  int index_, offset;
+  const char *text;
+
+  /* we don't need to go any further if we're not selectable */
+  if (!priv->selectable)
+    return;
+
+  clutter_pan_gesture_get_centroid (CLUTTER_PAN_GESTURE (priv->pan_gesture),
+                                    &coords);
+
+  index_ = clutter_text_coords_to_position (self, coords.x, coords.y);
+  text = clutter_text_buffer_get_text (get_buffer (self));
+  offset = bytes_to_offset (text, index_);
+
+  if (priv->selectable)
+    clutter_text_set_cursor_position (self, offset);
+  else
+    clutter_text_set_positions (self, offset, offset);
+}
+
+static gboolean
+on_key_controller_key_pressed (ClutterKeyController *key_controller,
+                               ClutterText          *self)
+{
+  ClutterTextPrivate *priv = clutter_text_get_instance_private (self);
+  ClutterModifierType modifiers;
+  gunichar key_unichar;
+  uint32_t keyval;
+
+  if (!priv->editable)
+    return CLUTTER_EVENT_PROPAGATE;
+
+  clutter_key_controller_get_key (key_controller,
+                                  &keyval,
+                                  NULL,
+                                  &key_unichar);
+  clutter_key_controller_get_state (key_controller, &modifiers, NULL, NULL);
+
+  /* Skip keys when control is pressed */
+  if ((modifiers & CLUTTER_CONTROL_MASK) != 0)
+    return CLUTTER_EVENT_PROPAGATE;
+
+  /* return is reported as CR, but we want LF */
+  if (key_unichar == '\r')
+    key_unichar = '\n';
+
+  /* In single-line mode, newlines are ignored */
+  if (key_unichar == '\n' && priv->single_line_mode)
+    return CLUTTER_EVENT_PROPAGATE;
+
+  /* Only insert valid, non-control characters */
+  if (!g_unichar_validate (key_unichar) || g_unichar_iscntrl (key_unichar))
+    return CLUTTER_EVENT_PROPAGATE;
+
+  /* truncate the eventual selection so that the
+   * Unicode character can replace it
+   */
+  clutter_text_delete_selection (self);
+  clutter_text_insert_unichar (self, key_unichar);
+
+  if (priv->show_password_hint)
+    {
+      g_clear_handle_id (&priv->password_hint_id, mtk_source_remove);
+
+      priv->password_hint_visible = TRUE;
+      priv->password_hint_id =
+        mtk_timeout_add_once (priv->password_hint_timeout,
+                              clutter_text_remove_password_hint,
+                              self);
+    }
+
+  return CLUTTER_EVENT_STOP;
 }
 
 static void
@@ -4506,7 +4439,6 @@ clutter_text_init (ClutterText *self)
   priv->wrap = FALSE;
   priv->wrap_mode = PANGO_WRAP_WORD;
   priv->ellipsize = PANGO_ELLIPSIZE_NONE;
-  priv->use_underline = FALSE;
   priv->use_markup = FALSE;
   priv->justify = FALSE;
 
@@ -4523,6 +4455,7 @@ clutter_text_init (ClutterText *self)
   priv->cursor_color = default_cursor_color;
   priv->selection_color = default_selection_color;
   priv->selected_text_color = default_selected_text_color;
+  priv->error_color = default_error_color;
 
   priv->is_default_font = TRUE;
 
@@ -4537,6 +4470,7 @@ clutter_text_init (ClutterText *self)
   priv->selection_color_set = FALSE;
   priv->cursor_color_set = FALSE;
   priv->selected_text_color_set = FALSE;
+  priv->error_color_set = FALSE;
   priv->preedit_set = FALSE;
 
   priv->password_char = 0;
@@ -4551,6 +4485,36 @@ clutter_text_init (ClutterText *self)
                       NULL);
 
   priv->input_focus = clutter_text_input_focus_new (self);
+
+  priv->click_gesture = clutter_click_gesture_new ();
+  clutter_press_gesture_set_required_button (CLUTTER_PRESS_GESTURE (priv->click_gesture),
+                                             CLUTTER_BUTTON_PRIMARY);
+  clutter_click_gesture_set_recognize_on_press (CLUTTER_CLICK_GESTURE (priv->click_gesture),
+                                                TRUE);
+  clutter_actor_add_action (CLUTTER_ACTOR (self), priv->click_gesture);
+
+  g_signal_connect (priv->click_gesture,
+                    "recognize",
+                    G_CALLBACK (on_click_gesture_pressed),
+                    self);
+
+  priv->pan_gesture = clutter_pan_gesture_new ();
+  clutter_actor_add_action (CLUTTER_ACTOR (self), priv->pan_gesture);
+
+  g_signal_connect (priv->pan_gesture,
+                    "pan-update",
+                    G_CALLBACK (on_pan_update),
+                    self);
+
+  clutter_gesture_can_not_cancel (CLUTTER_GESTURE (priv->click_gesture),
+                                  CLUTTER_GESTURE (priv->pan_gesture));
+
+  priv->key_controller = clutter_key_controller_new (priv->input_focus);
+  g_signal_connect (priv->key_controller,
+                    "key-press", G_CALLBACK (on_key_controller_key_pressed),
+                    self);
+
+  clutter_actor_add_action (CLUTTER_ACTOR (self), priv->key_controller);
 }
 
 /**
@@ -4868,10 +4832,14 @@ clutter_text_set_editable (ClutterText *self,
       if (method)
         {
           if (!priv->editable && clutter_input_focus_is_focused (priv->input_focus))
-            clutter_input_method_focus_out (method);
+            clutter_text_im_unfocus (self);
           else if (priv->has_focus)
             clutter_text_im_focus (self);
         }
+
+      clutter_actor_set_cursor_type (CLUTTER_ACTOR (self),
+                                     editable ? CLUTTER_CURSOR_TEXT :
+                                     CLUTTER_CURSOR_INHERIT);
 
       clutter_text_queue_redraw (CLUTTER_ACTOR (self));
 
@@ -5357,6 +5325,48 @@ clutter_text_get_selected_text_color (ClutterText *self,
   priv = clutter_text_get_instance_private (self);
 
   *color = priv->selected_text_color;
+}
+
+/**
+ * clutter_text_set_error_color:
+ * @self: a #ClutterText
+ * @color: (nullable): the color used to highlight errors, or %NULL to unset it
+ *
+ * Sets the color used to highlight errors on a #ClutterText actor.
+ *
+ * If @color is %NULL, the selection color will be the same as the
+ * cursor color, or if no cursor color is set either then it will be
+ * the same as the text color.
+ */
+void
+clutter_text_set_error_color (ClutterText     *self,
+                              const CoglColor *color)
+{
+  g_return_if_fail (CLUTTER_IS_TEXT (self));
+
+  clutter_text_set_color_animated (self, obj_props[PROP_ERROR_COLOR],
+                                   color);
+}
+
+/**
+ * clutter_text_get_error_color:
+ * @self: a #ClutterText
+ * @color: (out caller-allocates): return location for a #CoglColor
+ *
+ * Retrieves the color used to highlight errors on a #ClutterText actor.
+ */
+void
+clutter_text_get_error_color (ClutterText  *self,
+                              CoglColor    *color)
+{
+  ClutterTextPrivate *priv;
+
+  g_return_if_fail (CLUTTER_IS_TEXT (self));
+  g_return_if_fail (color != NULL);
+
+  priv = clutter_text_get_instance_private (self);
+
+  *color = priv->error_color;
 }
 
 /**
@@ -6571,8 +6581,7 @@ clutter_text_set_preedit_string (ClutterText   *self,
 
   priv = clutter_text_get_instance_private (self);
 
-  g_free (priv->preedit_str);
-  priv->preedit_str = NULL;
+  g_clear_pointer (&priv->preedit_str, g_free);
 
   if (priv->preedit_attrs != NULL)
     {
@@ -6605,7 +6614,6 @@ clutter_text_set_preedit_string (ClutterText   *self,
 
   clutter_text_queue_redraw_or_relayout (self);
 }
-
 
 /**
  * clutter_text_get_layout_offsets:
@@ -6726,4 +6734,115 @@ clutter_text_has_preedit (ClutterText *self)
 
   priv = clutter_text_get_instance_private (self);
   return priv->preedit_set;
+}
+
+static void
+on_key_input_interceptor_focus_in (ClutterText *self)
+{
+  clutter_text_im_focus (self);
+}
+
+static void
+on_key_input_interceptor_focus_out (ClutterText *self)
+{
+  clutter_text_im_unfocus (self);
+}
+
+static void
+on_intercepted_key_pressed (ClutterKeyController *key_controller,
+                            ClutterText          *self)
+{
+  gunichar unicode;
+
+  if (!clutter_key_controller_get_key (key_controller, NULL, NULL, &unicode))
+    return;
+  if (!g_unichar_isgraph (unicode))
+    return;
+
+  clutter_actor_grab_key_focus (CLUTTER_ACTOR (self));
+  on_key_controller_key_pressed (key_controller, self);
+}
+
+/**
+ * clutter_text_set_input_interceptor:
+ * @self: a `ClutterText`
+ * @input_interceptor: (nullable): the actor that will intercept keyboard input
+ *
+ * Delegates input handling on an actor, so that events handled
+ * by @input_interceptro will result on @self being focused and
+ * handling input.
+ **/
+void
+clutter_text_set_input_interceptor (ClutterText  *self,
+                                    ClutterActor *input_interceptor)
+{
+  ClutterTextPrivate *priv;
+
+  g_return_if_fail (CLUTTER_IS_TEXT (self));
+
+  priv = clutter_text_get_instance_private (self);
+
+  if (priv->key_input_interceptor == input_interceptor)
+    return;
+
+  if (priv->key_input_interceptor)
+    {
+      if (clutter_actor_has_key_focus (priv->key_input_interceptor))
+        clutter_text_im_unfocus (self);
+
+      g_signal_handlers_disconnect_by_data (priv->key_input_interceptor, self);
+      clutter_actor_remove_action (priv->key_input_interceptor,
+                                   priv->key_interception_controller);
+    }
+
+  g_set_object (&priv->key_input_interceptor, input_interceptor);
+
+  if (input_interceptor)
+    {
+      g_signal_connect_swapped (input_interceptor, "key-focus-in",
+                                G_CALLBACK (on_key_input_interceptor_focus_in),
+                                self);
+      g_signal_connect_swapped (input_interceptor, "key-focus-in",
+                                G_CALLBACK (on_key_input_interceptor_focus_out),
+                                self);
+
+      if (!priv->key_interception_controller)
+        {
+          priv->key_interception_controller =
+            clutter_key_controller_new (priv->input_focus);
+          g_signal_connect (priv->key_interception_controller,
+                            "key-press",
+                            G_CALLBACK (on_intercepted_key_pressed),
+                            self);
+          g_object_ref_sink (priv->key_interception_controller);
+        }
+
+      clutter_actor_add_action (input_interceptor,
+                                priv->key_interception_controller);
+
+      if (clutter_actor_has_key_focus (input_interceptor))
+        clutter_text_im_focus (self);
+    }
+
+  g_object_notify_by_pspec (G_OBJECT (self), obj_props[PROP_INPUT_INTERCEPTOR]);
+}
+
+/**
+ * clutter_text_get_input_interceptor:
+ * @self: a `ClutterText`
+ *
+ * Gets the actor used for intercepting keyboard input.
+ *
+ * Returns: (transfer none): the keyboard input intercepting actor
+ **/
+ClutterActor *
+clutter_text_get_input_interceptor (ClutterText *self)
+{
+  ClutterTextPrivate *priv;
+
+  g_return_val_if_fail (CLUTTER_IS_TEXT (self), NULL);
+
+  priv = clutter_text_get_instance_private (self);
+
+  return priv->key_input_interceptor;
 }

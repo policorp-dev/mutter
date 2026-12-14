@@ -619,7 +619,7 @@ clutter_settings_class_init (ClutterSettingsClass *klass)
    * Sets the minimum duration for a press to be recognized as a long press
    * gesture. The duration is expressed in milliseconds.
    *
-   * See also [property@ClickAction:long-press-duration].
+   * See also [property@PressGesture:long-press-duration-ms].
    */
   obj_props[PROP_LONG_PRESS_DURATION] =
     g_param_spec_int ("long-press-duration", NULL, NULL,
@@ -667,25 +667,6 @@ clutter_settings_init (ClutterSettings *self)
   self->font_name = g_strdup (DEFAULT_FONT_NAME);
 
   self->long_press_duration = 500;
-}
-
-/**
- * clutter_settings_get_default:
- *
- * Retrieves the singleton instance of #ClutterSettings
- *
- * Return value: (transfer none): the instance of #ClutterSettings. The
- *   returned object is owned by Clutter and it should not be unreferenced
- *   directly
- *
- * Deprecated: Use [method@Clutter.Context.get_settings] instead
- */
-ClutterSettings *
-clutter_settings_get_default (void)
-{
-  ClutterContext *context = _clutter_context_get_default ();
-
-  return clutter_context_get_settings (context);
 }
 
 void

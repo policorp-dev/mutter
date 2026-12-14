@@ -17,17 +17,21 @@
 
 #include "config.h"
 
-#include "backends/meta-output.h"
 #include "backends/native/meta-kms-connector.h"
 #include "backends/native/meta-kms-connector-private.h"
 
 #include <errno.h>
 
+#include "backends/meta-connector.h"
 #include "backends/native/meta-kms-crtc.h"
 #include "backends/native/meta-kms-device-private.h"
+#include "backends/native/meta-kms-impl.h"
 #include "backends/native/meta-kms-impl-device.h"
 #include "backends/native/meta-kms-mode-private.h"
+#include "backends/native/meta-kms-private.h"
 #include "backends/native/meta-kms-update-private.h"
+
+#define CONNECTION_CHANGE_TIMEOUT 3 /* in seconds */
 
 /* CTA-861.3 HDR Static Metadata Extension, Table 3,
  * Electro-Optical Transfer Function */
@@ -73,10 +77,10 @@ struct _MetaKmsConnector
   drmModeConnection connection;
   MetaKmsConnectorState *current_state;
 
-  MetaKmsConnectorPropTable prop_table;
+  drmModeConnection pending_connection;
+  GSource *connection_change_timeout;
 
-  uint32_t edid_blob_id;
-  uint32_t tile_blob_id;
+  MetaKmsConnectorPropTable prop_table;
 
   gboolean fd_held;
 };
@@ -1098,6 +1102,109 @@ meta_kms_connector_update_state_changes (MetaKmsConnector       *connector,
     current_state->privacy_screen_state = new_state->privacy_screen_state;
 }
 
+static gpointer
+update_connector_in_impl (MetaThreadImpl  *thread_impl,
+                          gpointer         user_data,
+                          GError         **error)
+{
+  MetaKmsConnector *connector = user_data;
+  MetaKmsDevice *device = meta_kms_connector_get_device (connector);
+  MetaKmsResourceChanges changes;
+
+  changes = meta_kms_device_update_states_in_impl (device, 0, connector->id);
+
+  return GUINT_TO_POINTER (changes);
+}
+
+static MetaKmsResourceChanges
+update_connector (MetaKmsConnector *connector)
+{
+  MetaKmsImpl *impl = meta_kms_impl_device_get_impl (connector->impl_device);
+  MetaKms *kms = meta_kms_impl_get_kms (impl);
+  g_autoptr (MetaKmsConnector) reffed_connector = g_object_ref (connector);
+  gpointer ret;
+
+  meta_assert_not_in_kms_impl (kms);
+
+  ret = meta_kms_run_impl_task_sync (kms, update_connector_in_impl,
+                                     reffed_connector, NULL);
+  return GPOINTER_TO_UINT (ret);
+}
+
+static gboolean
+connection_change_timeout (gpointer user_data)
+{
+  MetaKmsConnector *connector = user_data;
+  MetaKmsImpl *impl = meta_kms_impl_device_get_impl (connector->impl_device);
+  MetaKms *kms = meta_kms_impl_get_kms (impl);
+  g_autoptr (GSource) timeout = NULL;
+  MetaKmsResourceChanges changes;
+
+  timeout = g_steal_pointer (&connector->connection_change_timeout);
+
+  if (meta_is_topic_enabled (META_DEBUG_KMS))
+    {
+      int64_t dispatch_time = g_source_get_time (timeout);
+      int64_t ready_time = g_source_get_ready_time (timeout);
+
+      meta_topic (META_DEBUG_KMS,
+                  "%s: %" G_GINT64_FORMAT " (dispatch time)"
+                  " - %" G_GINT64_FORMAT " (ready time)"
+                  " = %" G_GINT64_FORMAT "µs",
+                  __func__, dispatch_time, ready_time,
+                  dispatch_time - ready_time);
+    }
+
+  changes = update_connector (connector);
+
+  meta_topic (META_DEBUG_KMS, "%s, changes=0x%x", G_STRFUNC, changes);
+
+  if (changes != META_KMS_RESOURCE_CHANGE_NONE)
+    meta_kms_emit_resources_changed (kms, changes);
+
+  return G_SOURCE_REMOVE;
+}
+
+
+static void
+ensure_connection_change_timeout (MetaKmsConnector *connector)
+{
+  MetaKmsImpl *impl = meta_kms_impl_device_get_impl (connector->impl_device);
+  MetaKms *kms = meta_kms_impl_get_kms (impl);
+  g_autoptr (GSource) timeout = NULL;
+
+  if (connector->connection_change_timeout)
+    {
+      int64_t now = g_get_monotonic_time ();
+
+      meta_topic (META_DEBUG_KMS, "%s, renewing previous timeout. Called at %"
+                  G_GINT64_FORMAT, __func__, now);
+
+      g_source_set_ready_time (connector->connection_change_timeout,
+                               now + CONNECTION_CHANGE_TIMEOUT * G_USEC_PER_SEC);
+      return;
+    }
+
+  if (meta_is_topic_enabled (META_DEBUG_KMS))
+    {
+      int64_t now = g_get_monotonic_time ();
+
+      meta_topic (META_DEBUG_KMS, "%s, no previous timeout set. Called at %"
+                  G_GINT64_FORMAT, __func__, now);
+    }
+
+  timeout = g_timeout_source_new_seconds (CONNECTION_CHANGE_TIMEOUT);
+  g_source_set_callback (timeout, connection_change_timeout,
+                         connector, NULL);
+  g_source_set_name (timeout,
+                     "[mutter] MetaKmsConnector connection change timeout");
+
+  meta_thread_attach_source (META_THREAD (kms), NULL, timeout);
+
+  connector->connection_change_timeout = g_steal_pointer (&timeout);
+}
+
+
 static MetaKmsResourceChanges
 meta_kms_connector_read_state (MetaKmsConnector  *connector,
                                MetaKmsImplDevice *impl_device,
@@ -1119,25 +1226,56 @@ meta_kms_connector_read_state (MetaKmsConnector  *connector,
                                           connector->prop_table.props,
                                           META_KMS_CONNECTOR_N_PROPS);
 
-  if (!drm_connector)
-    {
-      if (current_state)
-        changes = META_KMS_RESOURCE_CHANGE_FULL;
-      goto out;
-    }
-
-  if (drm_connector->connection != DRM_MODE_CONNECTED)
+  if (drm_connector->connection == DRM_MODE_DISCONNECTED)
     {
       if (drm_connector->connection != connector->connection)
         {
-          connector->connection = drm_connector->connection;
           meta_topic (META_DEBUG_KMS,
-                      "%s: connector status changed",
-                      __func__);
-          changes |= META_KMS_RESOURCE_CHANGE_FULL;
+                      "%s: connector %u appears to have been disconnected",
+                      G_STRFUNC, connector->id);
+
+          if (drm_connector->connection == connector->pending_connection &&
+              !connector->connection_change_timeout)
+            {
+              meta_topic (META_DEBUG_KMS, "%s: connector %u state has not "
+                          "changed after a timeout, we can call it really "
+                          "disconnected now",
+                          G_STRFUNC, connector->id);
+
+              connector->connection = connector->pending_connection;
+              changes |= META_KMS_RESOURCE_CHANGE_FULL;
+              goto out;
+            }
+
+          connector->pending_connection = drm_connector->connection;
+          ensure_connection_change_timeout (connector);
+
+          /* Let's ignore any change for this connector for now */
+          g_assert (changes == META_KMS_RESOURCE_CHANGE_NONE);
+          connector->current_state = g_steal_pointer (&current_state);
+
+          goto out;
         }
 
       goto out;
+    }
+  else if (drm_connector->connection == DRM_MODE_UNKNOWNCONNECTION)
+    {
+      meta_topic (META_DEBUG_KMS,
+                  "%s: connector %u appears to be in an unknown state",
+                  G_STRFUNC, connector->id);
+    }
+
+  connector->pending_connection = drm_connector->connection;
+
+  if (connector->connection_change_timeout)
+    {
+      meta_topic (META_DEBUG_KMS, "%s: connector %u connection has been "
+                  "restored before the timeout had expired",
+                  G_STRFUNC, connector->id);
+
+      g_source_destroy (connector->connection_change_timeout);
+      g_clear_pointer (&connector->connection_change_timeout, g_source_unref);
     }
 
   state = meta_kms_connector_state_new ();
@@ -1646,35 +1784,21 @@ init_properties (MetaKmsConnector  *connector,
 static char *
 make_connector_name (drmModeConnector *drm_connector)
 {
-  static const char * const connector_type_names[] = {
-    "None",
-    "VGA",
-    "DVI-I",
-    "DVI-D",
-    "DVI-A",
-    "Composite",
-    "SVIDEO",
-    "LVDS",
-    "Component",
-    "DIN",
-    "DP",
-    "HDMI",
-    "HDMI-B",
-    "TV",
-    "eDP",
-    "Virtual",
-    "DSI",
-    "DPI",
-  };
+  const char *connector_name;
 
-  if (drm_connector->connector_type < G_N_ELEMENTS (connector_type_names))
-    return g_strdup_printf ("%s-%d",
-                            connector_type_names[drm_connector->connector_type],
-                            drm_connector->connector_type_id);
+  connector_name = meta_connector_type_get_name (drm_connector->connector_type);
+  if (connector_name)
+    {
+      return g_strdup_printf ("%s-%d",
+                              connector_name,
+                              drm_connector->connector_type_id);
+    }
   else
-    return g_strdup_printf ("Unknown%d-%d",
-                            drm_connector->connector_type,
-                            drm_connector->connector_type_id);
+    {
+      return g_strdup_printf ("Unknown%d-%d",
+                              drm_connector->connector_type,
+                              drm_connector->connector_type_id);
+    }
 }
 
 gboolean
@@ -1724,6 +1848,12 @@ meta_kms_connector_finalize (GObject *object)
   if (connector->fd_held)
     meta_kms_impl_device_unhold_fd (connector->impl_device);
 
+  if (connector->connection_change_timeout)
+    {
+      g_source_destroy (connector->connection_change_timeout);
+      g_clear_pointer (&connector->connection_change_timeout, g_source_unref);
+    }
+
   g_clear_pointer (&connector->current_state, meta_kms_connector_state_free);
   g_free (connector->name);
 
@@ -1733,6 +1863,7 @@ meta_kms_connector_finalize (GObject *object)
 static void
 meta_kms_connector_init (MetaKmsConnector *connector)
 {
+  connector->connection = DRM_MODE_DISCONNECTED;
 }
 
 static void

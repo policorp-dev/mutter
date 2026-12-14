@@ -139,6 +139,11 @@ COGL_EXPORT int
 cogl_pipeline_get_uniform_location (CoglPipeline *pipeline,
                                     const char *uniform_name);
 
+COGL_EXPORT void
+cogl_pipeline_add_capability (CoglPipeline *pipeline,
+                              GQuark        domain,
+                              unsigned int  capability);
+
 COGL_EXPORT gboolean
 cogl_pipeline_has_capability (CoglPipeline *pipeline,
                               GQuark        domain,
@@ -164,5 +169,14 @@ cogl_pipeline_set_static_name  (CoglPipeline *pipeline,
  */
 COGL_EXPORT const char *
 cogl_pipeline_get_name (CoglPipeline *pipeline);
+
+/**
+ * cogl_pipeline_get_context:
+ * @pipeline: a #CoglPipeline
+ *
+ * Returns: (transfer none): the Cogl context
+ */
+COGL_EXPORT CoglContext *
+cogl_pipeline_get_context (CoglPipeline *pipeline);
 
 G_END_DECLS

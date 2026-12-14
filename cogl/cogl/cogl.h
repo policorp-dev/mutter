@@ -48,20 +48,19 @@
 #include "cogl/cogl-bitmap.h"
 #include "cogl/cogl-color.h"
 #include "cogl/cogl-dma-buf-handle.h"
+#include "cogl/cogl-driver.h"
 #include "cogl/cogl-matrix-stack.h"
 #include "cogl/cogl-offscreen.h"
 #include "cogl/cogl-pixel-format.h"
 #include "cogl/cogl-texture.h"
 #include "cogl/cogl-types.h"
 
-
-#include "cogl/deprecated/cogl-shader.h"
-
 #ifdef COGL_ENABLE_MUTTER_API
 #include "cogl/cogl-mutter.h"
 #endif
 
 #include "cogl/cogl-renderer.h"
+#include "cogl/cogl-renderer-egl.h"
 #include "cogl/cogl-display.h"
 #include "cogl/cogl-context.h"
 #include "cogl/cogl-buffer.h"
@@ -86,10 +85,16 @@
 #include "cogl/cogl-framebuffer.h"
 #include "cogl/cogl-onscreen.h"
 #include "cogl/cogl-frame-info.h"
-#include "cogl/cogl-glib-source.h"
 #include "cogl/cogl-trace.h"
 #include "cogl/cogl-scanout.h"
 #include "cogl/cogl-graphene.h"
+
+#include "cogl/cogl-context-egl.h"
+#include "cogl/cogl-driver-gl.h"
+#include "cogl/cogl-display-egl.h"
+#include "cogl/cogl-renderer-egl.h"
+#include "cogl/winsys/cogl-onscreen-egl.h"
+#include "cogl/winsys/cogl-winsys.h"
 
 /* The gobject introspection scanner seems to parse public headers in
  * isolation which means we need to be extra careful about how we

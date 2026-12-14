@@ -445,15 +445,6 @@ meta_monitor_config_manager_assign (MetaMonitorManager *manager,
   return TRUE;
 }
 
-static gboolean
-is_lid_closed (MetaMonitorManager *monitor_manager)
-{
-    MetaBackend *backend;
-
-    backend = meta_monitor_manager_get_backend (monitor_manager);
-    return meta_backend_is_lid_closed (backend);
-}
-
 MetaMonitorsConfigKey *
 meta_create_monitors_config_key_for_current_state (MetaMonitorManager *monitor_manager)
 {
@@ -469,13 +460,11 @@ meta_create_monitors_config_key_for_current_state (MetaMonitorManager *monitor_m
       MetaMonitor *monitor = l->data;
       MetaMonitorSpec *monitor_spec;
 
-      if (meta_monitor_is_laptop_panel (monitor))
-        {
-          laptop_monitor_spec = meta_monitor_get_spec (monitor);
+      if (!meta_monitor_is_available (monitor))
+        continue;
 
-          if (is_lid_closed (monitor_manager))
-            continue;
-        }
+      if (meta_monitor_is_builtin (monitor))
+        laptop_monitor_spec = meta_monitor_get_spec (monitor);
 
       monitor_spec = meta_monitor_spec_clone (meta_monitor_get_spec (monitor));
       monitor_specs = g_list_prepend (monitor_specs, monitor_spec);
@@ -526,7 +515,7 @@ typedef enum _MonitorMatchRule
   MONITOR_MATCH_ALL = 0,
   MONITOR_MATCH_EXTERNAL = (1 << 0),
   MONITOR_MATCH_BUILTIN = (1 << 1),
-  MONITOR_MATCH_VISIBLE = (1 << 2),
+  MONITOR_MATCH_AVAILABLE = (1 << 2),
   MONITOR_MATCH_WITH_SUGGESTED_POSITION = (1 << 3),
   MONITOR_MATCH_PRIMARY = (1 << 4),
   MONITOR_MATCH_ALLOW_FALLBACK = (1 << 5),
@@ -542,19 +531,18 @@ monitor_matches_rule (MetaMonitor        *monitor,
 
   if (match_rule & MONITOR_MATCH_BUILTIN)
     {
-      if (!meta_monitor_is_laptop_panel (monitor))
+      if (!meta_monitor_is_builtin (monitor))
         return FALSE;
     }
   else if (match_rule & MONITOR_MATCH_EXTERNAL)
     {
-      if (meta_monitor_is_laptop_panel (monitor))
+      if (meta_monitor_is_builtin (monitor))
         return FALSE;
     }
 
-  if (match_rule & MONITOR_MATCH_VISIBLE)
+  if (match_rule & MONITOR_MATCH_AVAILABLE)
     {
-      if (meta_monitor_is_laptop_panel (monitor) &&
-          is_lid_closed (monitor_manager))
+      if (!meta_monitor_is_available (monitor))
         return FALSE;
     }
 
@@ -579,6 +567,9 @@ find_monitors (MetaMonitorManager *monitor_manager,
   for (l = g_list_last (monitors); l; l = l->prev)
     {
       MetaMonitor *monitor = l->data;
+
+      if (!meta_monitor_get_modes (monitor))
+        continue;
 
       if (not_this_one && monitor == not_this_one)
         continue;
@@ -641,7 +632,7 @@ find_primary_monitor (MetaMonitorManager *monitor_manager,
   if (monitor_matches_rule (monitor, monitor_manager, match_rule))
     return monitor;
 
-  monitor = meta_monitor_manager_get_laptop_panel (monitor_manager);
+  monitor = meta_monitor_manager_get_builtin_monitor (monitor_manager);
   if (monitor_matches_rule (monitor, monitor_manager, match_rule))
     return monitor;
 
@@ -692,7 +683,7 @@ get_monitor_transform (MetaMonitorManager *monitor_manager,
   MetaOrientation orientation;
   MetaBackend *backend;
 
-  if (!meta_monitor_is_laptop_panel (monitor) ||
+  if (!meta_monitor_is_builtin (monitor) ||
       !meta_monitor_manager_get_panel_orientation_managed (monitor_manager))
     return MTK_MONITOR_TRANSFORM_NORMAL;
 
@@ -772,40 +763,6 @@ create_preferred_logical_monitor_config (MetaMonitorManager           *monitor_m
   return logical_monitor_config;
 }
 
-static MetaLogicalMonitorConfig *
-find_logical_monitor_config (MetaMonitorsConfig *config,
-                             MetaMonitor        *monitor,
-                             MetaMonitorMode    *monitor_mode)
-{
-  int mode_width, mode_height;
-  GList *l;
-
-  meta_monitor_mode_get_resolution (monitor_mode, &mode_width, &mode_height);
-
-  for (l = config->logical_monitor_configs; l; l = l->next)
-    {
-      MetaLogicalMonitorConfig *logical_monitor_config = l->data;
-      GList *l_monitor;
-
-      for (l_monitor = logical_monitor_config->monitor_configs;
-           l_monitor;
-           l_monitor = l_monitor->next)
-        {
-          MetaMonitorConfig *monitor_config = l_monitor->data;
-          MetaMonitorModeSpec *mode_spec =
-            meta_monitor_mode_get_spec (monitor_mode);
-
-          if (meta_monitor_spec_equals (meta_monitor_get_spec (monitor),
-                                        monitor_config->monitor_spec) &&
-              meta_monitor_mode_spec_has_similar_size (mode_spec,
-                                                       monitor_config->mode_spec))
-            return logical_monitor_config;
-        }
-    }
-
-  return NULL;
-}
-
 static MetaMonitorConfig *
 find_monitor_config (MetaMonitorsConfig *config,
                      MetaMonitor        *monitor)
@@ -846,35 +803,6 @@ get_relevant_configs (MetaMonitorConfigManager *config_manager)
   return configs;
 }
 
-static gboolean
-get_last_scale_for_monitor (MetaMonitorConfigManager *config_manager,
-                            MetaMonitor              *monitor,
-                            MetaMonitorMode          *monitor_mode,
-                            float                    *out_scale)
-{
-  g_autoptr (GList) configs = NULL;
-  GList *l;
-
-  configs = get_relevant_configs (config_manager);
-
-  for (l = configs; l; l = l->next)
-    {
-      MetaMonitorsConfig *config = l->data;
-      MetaLogicalMonitorConfig *logical_monitor_config;
-
-      logical_monitor_config = find_logical_monitor_config (config,
-                                                            monitor,
-                                                            monitor_mode);
-      if (logical_monitor_config)
-        {
-          *out_scale = logical_monitor_config->scale;
-          return TRUE;
-        }
-    }
-
-  return FALSE;
-}
-
 static float
 compute_scale_for_monitor (MetaMonitorConfigManager *config_manager,
                            MetaMonitor              *monitor,
@@ -884,7 +812,6 @@ compute_scale_for_monitor (MetaMonitorConfigManager *config_manager,
   MetaMonitor *target_monitor = monitor;
   MetaLogicalMonitorLayoutMode layout_mode;
   MetaMonitorMode *monitor_mode;
-  float scale;
 
   if ((meta_monitor_manager_get_capabilities (monitor_manager) &
        META_MONITOR_MANAGER_CAPABILITY_GLOBAL_SCALE_REQUIRED) &&
@@ -893,11 +820,6 @@ compute_scale_for_monitor (MetaMonitorConfigManager *config_manager,
 
   layout_mode = meta_monitor_manager_get_default_layout_mode (monitor_manager);
   monitor_mode = meta_monitor_get_preferred_mode (target_monitor);
-
-  if (get_last_scale_for_monitor (config_manager,
-                                  target_monitor, monitor_mode,
-                                  &scale))
-    return scale;
 
   return meta_monitor_manager_calculate_monitor_mode_scale (monitor_manager,
                                                             layout_mode,
@@ -994,7 +916,7 @@ create_monitors_config (MetaMonitorConfigManager *config_manager,
   int x, y;
 
   primary_monitor = find_primary_monitor (monitor_manager,
-                                          match_rule | MONITOR_MATCH_VISIBLE);
+                                          match_rule | MONITOR_MATCH_AVAILABLE);
   if (!primary_monitor)
     return NULL;
 
@@ -1013,7 +935,9 @@ create_monitors_config (MetaMonitorConfigManager *config_manager,
     {
       MetaMonitor *monitor = l->data;
       MetaLogicalMonitorConfig *logical_monitor_config;
+#ifndef G_DISABLE_ASSERT
       gboolean has_suggested_position;
+#endif
       MetaColorMode color_mode;
 
       switch (positioning)
@@ -1021,9 +945,11 @@ create_monitors_config (MetaMonitorConfigManager *config_manager,
         case MONITOR_POSITIONING_LINEAR:
           break;
         case MONITOR_POSITIONING_SUGGESTED:
+#ifndef G_DISABLE_ASSERT
           has_suggested_position =
             meta_monitor_get_suggested_position (monitor, &x, &y);
           g_assert (has_suggested_position);
+#endif
           break;
         }
 
@@ -1062,7 +988,7 @@ MetaMonitorsConfig *
 meta_monitor_config_manager_create_linear (MetaMonitorConfigManager *config_manager)
 {
   return create_monitors_config (config_manager,
-                                 MONITOR_MATCH_VISIBLE |
+                                 MONITOR_MATCH_AVAILABLE |
                                  MONITOR_MATCH_ALLOW_FALLBACK,
                                  MONITOR_POSITIONING_LINEAR,
                                  META_MONITORS_CONFIG_FLAG_NONE);
@@ -1093,33 +1019,35 @@ find_logical_config_for_builtin_monitor (MetaMonitorConfigManager *config_manage
 {
   MetaLogicalMonitorConfig *logical_monitor_config;
   MetaMonitorConfig *monitor_config;
-  MetaMonitor *panel;
+  MetaMonitor *monitor;
   GList *l;
 
-  panel = meta_monitor_manager_get_laptop_panel (config_manager->monitor_manager);
-  if (panel)
+  monitor =
+    meta_monitor_manager_get_builtin_monitor (config_manager->monitor_manager);
+
+  if (!monitor)
+    return NULL;
+
+  for (l = logical_monitor_configs; l; l = l->next)
     {
-      for (l = logical_monitor_configs; l; l = l->next)
+      logical_monitor_config = l->data;
+      /*
+       * We only want to return the config for the monitor if it is
+       * configured on its own, so we skip configs which contain clones.
+       */
+      if (g_list_length (logical_monitor_config->monitor_configs) != 1)
+        continue;
+
+      monitor_config = logical_monitor_config->monitor_configs->data;
+      if (meta_monitor_spec_equals (meta_monitor_get_spec (monitor),
+                                    monitor_config->monitor_spec))
         {
-          logical_monitor_config = l->data;
-          /*
-           * We only want to return the config for the panel if it is
-           * configured on its own, so we skip configs which contain clones.
-           */
-          if (g_list_length (logical_monitor_config->monitor_configs) != 1)
-            continue;
+          MetaMonitorMode *mode;
 
-          monitor_config = logical_monitor_config->monitor_configs->data;
-          if (meta_monitor_spec_equals (meta_monitor_get_spec (panel),
-                                        monitor_config->monitor_spec))
-            {
-              MetaMonitorMode *mode;
-
-              mode = meta_monitor_get_mode_from_spec (panel,
-                                                      monitor_config->mode_spec);
-              if (mode)
-                return logical_monitor_config;
-            }
+          mode = meta_monitor_get_mode_from_spec (monitor,
+                                                  monitor_config->mode_spec);
+          if (mode)
+            return logical_monitor_config;
         }
     }
 
@@ -1158,10 +1086,10 @@ create_for_builtin_display_rotation (MetaMonitorConfigManager *config_manager,
        * right thing. Mutter corrects for panel-orientation when applying the
        * transform from a logical-monitor-config, so we must convert here.
        */
-      MetaMonitor *panel =
-        meta_monitor_manager_get_laptop_panel (config_manager->monitor_manager);
+      MetaMonitor *monitor =
+        meta_monitor_manager_get_builtin_monitor (config_manager->monitor_manager);
 
-      transform = meta_monitor_crtc_to_logical_transform (panel, transform);
+      transform = meta_monitor_crtc_to_logical_transform (monitor, transform);
     }
 
   if (current_logical_monitor_config->transform == transform)
@@ -1207,13 +1135,13 @@ meta_monitor_config_manager_create_for_builtin_orientation (MetaMonitorConfigMan
 {
   MetaMonitorManager *monitor_manager = config_manager->monitor_manager;
   MtkMonitorTransform current_transform;
-  MetaMonitor *laptop_panel;
+  MetaMonitor *monitor;
 
   g_return_val_if_fail (
     meta_monitor_manager_get_panel_orientation_managed (monitor_manager), NULL);
 
-  laptop_panel = meta_monitor_manager_get_laptop_panel (monitor_manager);
-  current_transform = get_monitor_transform (monitor_manager, laptop_panel);
+  monitor = meta_monitor_manager_get_builtin_monitor (monitor_manager);
+  current_transform = get_monitor_transform (monitor_manager, monitor);
 
   return create_for_builtin_display_rotation (config_manager, base_config,
                                               FALSE, current_transform);
@@ -1982,7 +1910,7 @@ meta_logical_monitor_configs_have_visible_monitor (MetaMonitorManager *monitor_m
 {
   MetaMonitorSpec *monitor_spec;
 
-  if (!monitor_matches_rule (monitor, monitor_manager, MONITOR_MATCH_VISIBLE))
+  if (!monitor_matches_rule (monitor, monitor_manager, MONITOR_MATCH_AVAILABLE))
     return TRUE;
 
   monitor_spec = meta_monitor_get_spec (monitor);

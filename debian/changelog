@@ -1,8 +1,467 @@
-mutter (48.Policorp-9) unstable; urgency=medium
+mutter (51.0-3) unstable; urgency=medium
 
-  * Upated version to fix bug in print screen Policorp
+  * Release to unstable
 
- -- Edson Juliano Drosdeck <edson@policorp.com.br>  Mon, 30 Jun 2025 10:56:11 +0000
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Tue, 20 Oct 2026 12:00:15 +0200
+
+mutter (51.0-2) experimental; urgency=medium
+
+  * Team upload
+  * Merge packaging from unstable
+  * d/control: Require matching upstream version of mutter-common{,-bin}.
+    The library needs matching GSettings schemas, and in general we
+    should not expect mismatched versions to work as intended.
+
+ -- Simon McVittie <smcv@debian.org>  Sun, 20 Sep 2026 16:13:14 +0100
+
+mutter (51.0-1) experimental; urgency=medium
+
+  [ Jeremy Bícha ]
+  * New upstream release
+  * Break gnome-shell versions lower than 51.0
+  * Update minimum gsettings-desktop-schemas and libwayland
+  * debian/*.symbols: Add new symbols
+
+  [ Daniel van Vugt ]
+  * New upstream release 51.rc
+  * debian/control:
+    - Remove dependency on Glycin per release 51.rc
+    - Bump libinput requirement to 1.31 per release 51.beta
+  * Update symbols for 51.rc:
+    - debian/libmutter-51-0.symbols
+    - debian/libmutter-test-51.symbols
+  * Remove debian/mutter-common.gsettings-override because
+    "experimental-features" doesn't exist anymore since 51.beta,
+    and the features we overrode have not been experimental since 50.0.
+    (LP: #2166433)
+
+  [ Simon McVittie ]
+  * Merge packaging from unstable
+
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Tue, 15 Sep 2026 05:45:07 +0200
+
+mutter (51~beta-1) experimental; urgency=medium
+
+  [ Daniel van Vugt ]
+  * New upstream release 51.alpha
+  * Bump the Mutter API/ABI from 18 to 51.
+  * Update build dependencies:
+    - Drop deprecated libnvidia-egl-wayland support - GBM only now.
+    - Udev is no longer optional.
+    - Bump wayland-protocols requirement to 1.48.
+  * Drop upstreamed patches:
+    - wayland-Drop-semi-temporary-variable.patch
+    - wayland-Only-schedule-a-single-cursor-location-update.patch
+  * Refresh patches:
+    - workarounds/Mark-several-additional-tests-as-flaky.patch
+    - workarounds/tests-Install-stacking-tests-into-a-subdirectory.patch
+    - workarounds/tests-Skip-thread-priority-test.patch
+  * Update symbol versions:
+    - libmutter-51-0.symbols
+    - libmutter-test-51.symbols
+
+  [ Jeremy Bícha ]
+  * New upstream release
+  * Break gnome-shell versions older than 51 beta
+  * debian/libmutter-51-0.symbols: Update
+  * Refresh patches
+  * Update debhelper compat to 14
+  * Update minimum gsettings-desktop-schemas
+
+  [ Simon McVittie ]
+  * Merge packaging from unstable
+
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Mon, 03 Aug 2026 12:07:04 +0200
+
+mutter (50.5-1) unstable; urgency=medium
+
+  * Team upload
+  * New upstream release
+  * d/libmutter-18-0.symbols: Update
+
+ -- Simon McVittie <smcv@debian.org>  Thu, 17 Sep 2026 14:32:51 +0100
+
+mutter (50.4-1) unstable; urgency=medium
+
+  * Team upload
+  * d/watch: Only watch for version 50.x on this branch
+  * New upstream release
+
+ -- Simon McVittie <smcv@debian.org>  Sun, 23 Aug 2026 13:28:16 +0100
+
+mutter (50.3-1) unstable; urgency=medium
+
+  * Team upload
+  * New upstream stable release
+  * d/patches: Refresh
+    - d/p/wayland-Only-schedule-a-single-cursor-location-update.patch,
+      d/p/wayland-Drop-semi-temporary-variable.patch,
+      d/p/clutter-Fix-build-with-pango-master.patch:
+      Drop, applied upstream
+
+ -- Simon McVittie <smcv@debian.org>  Mon, 03 Aug 2026 10:51:53 +0100
+
+mutter (50.2-4) unstable; urgency=medium
+
+  * d/control, d/gbp.conf: Branch for forky.
+    The debian/latest branch now contains GNOME 51 prereleases for
+    experimental.
+  * d/p/wayland-Only-schedule-a-single-cursor-location-update.patch,
+    d/p/wayland-Drop-semi-temporary-variable.patch:
+    Mark patches for #1139266 as released upstream in 51~alpha
+  * d/p/clutter-Fix-build-with-pango-master.patch:
+    Add patch from upstream 51~alpha to fix FTBFS with newer Pango
+    (Closes: #1143340)
+  * d/mutter-common.install: Sort alphabetically
+  * Stop setting udevdir dynamically.
+    Since trixie, we can expect that it will always be /usr/lib/udev.
+  * Use debhelper ${env:...} substitutions for MUTTER_API_VERSION
+    instead of dh-exec
+
+ -- Simon McVittie <smcv@debian.org>  Sun, 02 Aug 2026 17:22:32 +0100
+
+mutter (50.2-3) unstable; urgency=medium
+
+  * Team upload
+  * d/p/wayland-Only-schedule-a-single-cursor-location-update.patch
+    d/p/wayland-Drop-semi-temporary-variable.patch:
+    Add patches proposed upstream to avoid (harmless) log spam in some
+    situations (Closes: #1139266)
+  * d/rules, d/tests: Give up on using the upstream test suite as a QA gate.
+    In the past we've tried to curate the tests and separate them into
+    reliable and flaky, but some of the parts that are unreliable seem
+    to be in common code like setup/teardown.
+    Run the tests anyway, even if their result can't be an automated QA
+    gate: that will hopefully let us distinguish between architectures
+    that mostly work, and architectures (if any) that don't work at all.
+    (Closes: #1121518, #1138999)
+  * d/tests/libmutter-18-dev:
+    Reinstate a superficial autopkgtest for the -dev package.
+    This checks that dependencies are met and pkgconf succeeds. Before
+    GNOME 50, the equivalent test used meta_is_wayland_compositor(), but
+    that no longer exists, so call a different harmless function instead.
+
+ -- Simon McVittie <smcv@debian.org>  Mon, 08 Jun 2026 15:10:29 +0100
+
+mutter (50.2-2) unstable; urgency=medium
+
+  * Team upload
+  * Upload to unstable (transition: #1132301)
+
+ -- Simon McVittie <smcv@debian.org>  Sat, 06 Jun 2026 10:09:30 +0100
+
+mutter (50.2-1) experimental; urgency=medium
+
+  * Team upload
+
+  [ Simon McVittie ]
+  * New upstream stable release
+  * d/copyright: Update
+  * Standards-Version: 4.7.4 (no changes required)
+  * d/*.symbols: Update
+
+  [ Michael R. Crusoe ]
+  * d/control: build-dep on dh_python & dh-sequence-python3 to ensure that
+    "#!/usr/bin/env python3" is rewritten as "#! /usr/bin/python3" as per
+    the Debian Python Policy section 5.1 "Interpreter directive".
+    Tag binary packages mutter-common and mutter-common-bin for the rewrite
+    processing by adding "${python3:Depends}" to their Depends stanzas.
+
+ -- Simon McVittie <smcv@debian.org>  Thu, 04 Jun 2026 09:10:04 +0100
+
+mutter (50.1-1) experimental; urgency=medium
+
+  * Team upload
+
+  [ Daniel van Vugt ]
+  * New stable upstream release 50.1:
+    - Allow setting paint debug flags from environment
+    - Fix applying pango scale attributes to text
+    - Fix moving minimized maximized windows to a different monitor
+    - Configure primary GPU in headless mode if it doesn't support KMS
+    - Use fewer buffers for screencast streams
+    - Only queue clipped redraws when mapped
+    - Fix XReconfigureWMWindow() resizing window when not requested
+    - Fix DND sometimes failing with reused data sources
+    - Fix performance regression with some Nvidia driver versions
+    - Use modifiers for secondary GPU FBOs
+    - Fix freeze with Nvidia driver
+    - Fixed crash
+    - Misc. bug fixes and cleanups
+  * Refresh patches:
+    - workarounds/Mark-several-additional-tests-as-flaky.patch
+    - workarounds/tests-Install-stacking-tests-into-a-subdirectory.patch
+
+  [ Simon McVittie ]
+  * d/control: Add Breaks on gnome-kiosk (<< 50~rc~)
+
+ -- Simon McVittie <smcv@debian.org>  Thu, 16 Apr 2026 10:34:44 +0100
+
+mutter (50.0-1) experimental; urgency=medium
+
+  * Team upload
+
+  [ Daniel van Vugt ]
+  * New upstream release 50.0
+  * Refresh patches:
+    - workarounds/tests-Skip-thread-priority-test.patch
+  * Bump dependencies:
+    - wayland-protocols >= 1.47
+    - pipewire >= 1.6.0
+  * Update symbols files for 50.0
+
+  [ Simon McVittie ]
+  * Merge packaging from unstable
+  * d/control: Bump dependency versions to those recommended by upstream CI
+    - gsettings-desktop-schemas-dev 50~alpha
+    - libgtk-4-dev 4.22.0
+    - libpipewire-0.3-dev 1.6.1
+  * d/copyright: Update
+  * d/watch: Convert to v5 format
+  * Update Lintian overrides
+
+ -- Simon McVittie <smcv@debian.org>  Sat, 28 Mar 2026 20:50:32 +0000
+
+mutter (50~beta-2) experimental; urgency=medium
+
+  * Add loong64 to the list of architectures where sysprof is available
+  * Fix i386 build
+
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Sun, 08 Feb 2026 05:12:10 -0500
+
+mutter (50~beta-1) experimental; urgency=medium
+
+  [ Daniel van Vugt ]
+  * New upstream release 50.beta
+  * Refreshed patches and fixed conflicts:
+    - workarounds/Mark-several-additional-tests-as-flaky.patch
+    - workarounds/tests-Install-stacking-tests-into-a-subdirectory.patch
+    - workarounds/tests-Mark-view-verification-tests-as-incomplete-in-big-e.patch
+  * Removed tests that relied strictly on the X11 backend which itself
+    has been removed in this release.
+  * debian/control: Add new Build-Depends: libxkbregistry-dev
+  * Update debian/*.symbols for 50.beta
+  * debian/control: libmutter now requires mutter-common >= 50~beta
+
+  [ Simon McVittie ]
+  * Revert "d/gbp.conf, d/control, d/watch: Branch for 49.x"
+
+  [ Jeremy Bícha ]
+  * Bump Standards Version to 4.7.3
+
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Fri, 06 Feb 2026 12:17:46 -0500
+
+mutter (49.4-1) unstable; urgency=medium
+
+  * Team upload
+  * New upstream release
+  * d/libmutter-17-0.symbols: Update
+
+ -- Simon McVittie <smcv@debian.org>  Mon, 16 Feb 2026 20:00:36 +0000
+
+mutter (49.3-1) unstable; urgency=medium
+
+  * New upstream release
+  * d/gbp.conf, d/control, d/watch: Branch for 49.x.
+    The debian/latest branch is already in use for early preparations
+    for v50.
+
+ -- Simon McVittie <smcv@debian.org>  Tue, 27 Jan 2026 19:53:34 +0000
+
+mutter (49.2-1) unstable; urgency=medium
+
+  * Team upload
+  * New upstream release (Closes: #1121120)
+  * d/libmutter-17-0.symbols: Don't generate dependencies on prereleases
+  * d/libmutter-17-0.symbols: Update
+
+ -- Simon McVittie <smcv@debian.org>  Mon, 24 Nov 2025 17:28:41 +0000
+
+mutter (49.1.1-2) unstable; urgency=medium
+
+  * Team upload
+  * Release to unstable (starts transition: #1116394)
+
+ -- Simon McVittie <smcv@debian.org>  Fri, 31 Oct 2025 10:42:22 +0000
+
+mutter (49.1.1-1) experimental; urgency=medium
+
+  * New upstream release
+
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Mon, 27 Oct 2025 11:46:03 -0400
+
+mutter (49.1-1) experimental; urgency=medium
+
+  * Team upload
+  * New upstream stable release
+    - d/patches: Drop patches that were applied upstream
+    - d/libmutter-17-0.symbols: Ignore removal of meta_window_resize_frame().
+      This is technically an ABI break, but it was only declared in a
+      private header for use by automated tests.
+    - d/libmutter-test-17.symbols: Update for 49.1
+
+ -- Simon McVittie <smcv@debian.org>  Wed, 15 Oct 2025 12:59:28 +0100
+
+mutter (49.0-3) experimental; urgency=medium
+
+  * Team upload
+  * Merge packaging changes from unstable
+    - No functional changes, changelog entry only
+  * d/p/Use-dbus-debug-topic-for-D-Bus-name-changes.patch,
+    d/p/wayland-xdg-shell-Make-invalid-geometry-warning-more-desc.patch,
+    d/p/tests-wayland-Add-test-case-for-client-with-invalid-geome.patch,
+    d/p/wayland-surface-Make-state-applied-logs-more-informative.patch,
+    d/p/wayland-shell-surface-Assume-geometry-empty-if-no-buffer-.patch,
+    d/p/wayland-xdg-shell-Ensure-applied-window-geometry-is-alway.patch,
+    d/p/tests-wayland-Add-test-for-invalid-geometry-with-subsurfa.patch:
+    Add proposed patches from upstream MR mutter!4648 to fix a crash
+    with sdl2-compat and ioquake3
+
+ -- Simon McVittie <smcv@debian.org>  Fri, 26 Sep 2025 18:35:28 +0100
+
+mutter (49.0-2) experimental; urgency=medium
+
+  * debian/libmutter-17-0.symbols: Restore architecture restrictions
+    for cogl_trace*
+
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Tue, 16 Sep 2025 09:36:06 -0400
+
+mutter (49.0-1) experimental; urgency=medium
+
+  [ Jeremy Bícha ]
+  * New upstream release
+  * debian/libmutter-17-0.symbols: Add new symbol
+  * Bump Standards Version to 4.7.2
+  * Remove obsolete Rules-Requires-Root: no field
+
+  [ Marco Trevisan (Treviño) ]
+  * debian/control: Break on gnome-shell versions prior to 49~rc only
+  * debian/control: Set version on libglycin-2-dev dependency
+  * debian/control: Add libglycin-2-dev dependency to libmutter-17-dev
+
+  [ Alessandro Astone ]
+  * debian/control: Improve the description of the mutter-dev-bin package
+
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Tue, 16 Sep 2025 07:59:17 -0400
+
+mutter (49~rc-1) experimental; urgency=medium
+
+  [ Daniel van Vugt ]
+  * New upstream release
+  * Drop patch: clutter-Repick-actors-when-touches-emulate-button-clicks.patch
+    because it is Xorg-specific and 48-specific. But Xorg sessions are
+    being retired so updating it to 49 is not required.
+  * Refresh patches:
+    - Mark-several-additional-tests-as-flaky.patch
+    - tests-Do-not-run-screencast-tests.patch
+    - tests-Install-stacking-tests-into-a-subdirectory.patch
+    - tests-Mark-view-verification-tests-as-incomplete-in-big-e.patch
+  * Added new binary package 'mutter-dev-bin' for the missing 'mutter-devkit'
+    binary. Four years late.
+  * Added new script 'gnome-service-client' to 'mutter-common'.
+  * debian/control: mutter-common breaks older versions of libmutter
+  * debian/control: Bump dependencies on wayland 1.24, wayland-protocols 1.45
+  * debian/control: libmutter-17-0 now breaks gnome-shell<<49~rc due to
+    some clutter symbols being removed.
+
+  [ Marco Trevisan (Treviño) ]
+  * debian/control: Bump dependencies
+  * d/p: Run screen-cast test
+  * d/p/workarounds: Add mtk-time-utils to flaky tests
+  * d/source/lintian-overrides: Drop unhandled and outdated line
+
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Tue, 02 Sep 2025 11:17:38 -0400
+
+mutter (48.5-1) unstable; urgency=medium
+
+  * Team upload
+  * New upstream stable release
+    - Fix X11 drag-and-drop with a graphics tablet stylus, which would
+      previously freeze the application
+      (mutter#3914 upstream)
+    - Fix a file descriptor leak that would cause a crash after a long
+      screencast
+      (mutter#4251 upstream)
+    - Fix crash with an assertion failure when screencasting from an
+      Apple aarch64 system
+      (mutter#4224 upstream)
+    - Fix detection of the "Privacy Screen" feature on hardware that
+      supports it
+      (mutter#4259 upstream)
+    - Update the EIS viewport used for input capture when a virtual monitor
+      stream is resized
+      (mutter!4622 upstream)
+    - Fix a crash when combining the screen time limit's greyscale effect,
+      the screen magnifier and the screenshot tool
+      (mutter#8634 upstream)
+    - Fix a crash when unplugging a docking station with two monitors
+      (mutter#4262 upstream)
+    - Translation update: th
+  * d/gbp/conf, d/control: Switch packaging branch for forky
+
+ -- Simon McVittie <smcv@debian.org>  Thu, 18 Sep 2025 10:16:31 +0100
+
+mutter (48.4-2) unstable; urgency=medium
+
+  * Team upload
+  * d/gbp.conf, d/control: Switch packaging branch for trixie
+  * Expand previous changelog entry to document all upstream changes
+  * Upload to unstable
+
+ -- Simon McVittie <smcv@debian.org>  Sun, 13 Jul 2025 12:27:01 +0100
+
+mutter (48.4-1) experimental; urgency=medium
+
+  [ Jeremy Bícha ]
+  * New upstream bugfix release
+    - Unlink outputs from unused connectors in update_outputs, avoiding a
+      use-after-free when a monitor is disconnected
+      (mutter!4474 upstream)
+    - Fix a crash caused by a use-after-free when clearing many
+      accumulated notifications
+      (mutter#3970 upstream, LP: #2102063)
+    - Fix a non-reproducible crash caused by a use-after-free when dragging
+      an epiphany-browser tab to create a new window
+      (mutter#4157 upstream)
+    - Fix the logic for when to disable the --no-x11 option
+      (mutter!4485 upstream, not relevant to how we configure it in Debian)
+    - Rate-limit visual alerts to 2 per second, to comply with the European
+      Accessibility Act and avoid potentially triggering photosensitive
+      seizures
+      (mutter!4487 upstream)
+    - Fix a rare crash with a NULL pointer dereference
+      (mutter#4147 upstream, LP: #2100243)
+    - Avoid reopening an inactive Nvidia GPU when not needed
+      (mutter#3550 upstream)
+    - Fix a NULL dereference in the tests
+      (mutter!4495 upstream)
+    - Fix stacking order for windows that get activated before mapped
+      (mutter!4462 upstream)
+    - Fix incorrect cursor over Xwayland clients
+      (mutter#4033 upstream, LP: #2111502)
+    - Improve Wayland spec compliance by sending Wayland seat name before
+      its capabilities
+      (mutter#4119 upstream)
+    - Improve X11 compatibility (especially in Wine) by moving the X11 focus
+      to a shared dummy window when the Wayland focus is really on any
+      non-X11 window
+      (mutter!4447 upstream)
+    - Wait longer for hotplugged monitors to detect their input sources,
+      improving compatibility with e.g. MSI PRO MP275Q
+      (mutter!4442 upstream)
+    - Make sure the cursor is updated after modesetting, even if there is no
+      application window to redraw
+      (mutter!4452 upstream)
+    - Fix high resolution scroll events getting converted to discrete events
+      that intermittently switch direction
+      (mutter#4128 upstream)
+    - Documentation updates
+
+  [ Simon McVittie ]
+  * d/gbp.conf: Use upstream/48.x branch for trixie
+  * d/watch: Only watch for 48.x releases
+
+ -- Jeremy Bícha <jbicha@ubuntu.com>  Thu, 03 Jul 2025 08:48:17 -0400
 
 mutter (48.3.1-2) unstable; urgency=medium
 

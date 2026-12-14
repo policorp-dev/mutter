@@ -30,7 +30,7 @@
 
 #include "core/stack.h"
 
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "cogl/cogl.h"
 #include "core/meta-workspace-manager-private.h"
 #include "core/window-private.h"
@@ -38,7 +38,7 @@
 #include "meta/prefs.h"
 #include "meta/workspace.h"
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
 #include "meta/meta-x11-group.h"
 #include "x11/meta-x11-display-private.h"
 #include "x11/window-x11.h"
@@ -156,7 +156,7 @@ meta_stack_class_init (MetaStackClass *klass)
   pspecs[PROP_DISPLAY] =
     g_param_spec_object ("display", NULL, NULL,
                          META_TYPE_DISPLAY,
-                         G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY);
+                         G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_NAME);
 
   g_object_class_install_properties (object_class, N_PROPS, pspecs);
 }
@@ -489,7 +489,7 @@ create_constraints (Constraint **constraints,
           continue;
         }
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
       if (WINDOW_TRANSIENT_FOR_WHOLE_GROUP (w))
         {
           GSList *group_windows;

@@ -49,20 +49,7 @@
 #include "cogl/cogl-renderer-private.h"
 #include "cogl/cogl-private.h"
 #include "cogl/cogl-offscreen.h"
-#include "cogl/winsys/cogl-winsys-private.h"
 #include "cogl/cogl-mutter.h"
-
-gboolean
-_cogl_check_extension (const char *name, char * const *ext)
-{
-  while (*ext)
-    if (!strcmp (name, *ext))
-      return TRUE;
-    else
-      ext++;
-
-  return FALSE;
-}
 
 uint32_t
 _cogl_driver_error_quark (void)

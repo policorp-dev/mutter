@@ -22,6 +22,8 @@
 
 #include "backends/edid.h"
 #include "backends/meta-backend-types.h"
+#include "backends/meta-backlight-private.h"
+#include "backends/meta-connector.h"
 #include "backends/meta-gpu.h"
 #include "core/util-private.h"
 
@@ -44,6 +46,7 @@ enum _MetaColorMode
 {
   META_COLOR_MODE_DEFAULT = 0,
   META_COLOR_MODE_BT2100 = 1,
+  META_COLOR_MODE_SDR_NATIVE = 2,
 };
 
 typedef enum _MetaOutputRGBRange
@@ -94,35 +97,6 @@ struct _MetaTileInfo
   uint32_t tile_h;
 };
 
-/* The first 17 matches the values in drm_mode.h, the ones starting with
- * 1000 do not. */
-typedef enum
-{
-  META_CONNECTOR_TYPE_Unknown = 0,
-  META_CONNECTOR_TYPE_VGA = 1,
-  META_CONNECTOR_TYPE_DVII = 2,
-  META_CONNECTOR_TYPE_DVID = 3,
-  META_CONNECTOR_TYPE_DVIA = 4,
-  META_CONNECTOR_TYPE_Composite = 5,
-  META_CONNECTOR_TYPE_SVIDEO = 6,
-  META_CONNECTOR_TYPE_LVDS = 7,
-  META_CONNECTOR_TYPE_Component = 8,
-  META_CONNECTOR_TYPE_9PinDIN = 9,
-  META_CONNECTOR_TYPE_DisplayPort = 10,
-  META_CONNECTOR_TYPE_HDMIA = 11,
-  META_CONNECTOR_TYPE_HDMIB = 12,
-  META_CONNECTOR_TYPE_TV = 13,
-  META_CONNECTOR_TYPE_eDP = 14,
-  META_CONNECTOR_TYPE_VIRTUAL = 15,
-  META_CONNECTOR_TYPE_DSI = 16,
-  META_CONNECTOR_TYPE_DPI = 17,
-  META_CONNECTOR_TYPE_WRITEBACK = 18,
-  META_CONNECTOR_TYPE_SPI = 19,
-  META_CONNECTOR_TYPE_USB = 20,
-
-  META_CONNECTOR_TYPE_META = 1000,
-} MetaConnectorType;
-
 typedef enum
 {
   META_PRIVACY_SCREEN_UNAVAILABLE = 0,
@@ -162,9 +136,6 @@ typedef struct _MetaOutputInfo
   MetaOutput **possible_clones;
   unsigned int n_possible_clones;
 
-  int backlight_min;
-  int backlight_max;
-
   gboolean supports_underscanning;
   gboolean supports_color_transform;
   gboolean supports_privacy_screen;
@@ -197,8 +168,6 @@ META_EXPORT_TEST
 gboolean meta_output_hdr_metadata_equal (MetaOutputHdrMetadata *metadata,
                                          MetaOutputHdrMetadata *other_metadata);
 
-const char * meta_output_colorspace_get_name (MetaOutputColorspace color_space);
-
 #define META_TYPE_OUTPUT_INFO (meta_output_info_get_type ())
 META_EXPORT_TEST
 GType meta_output_info_get_type (void);
@@ -219,6 +188,8 @@ void meta_output_info_parse_edid (MetaOutputInfo *output_info,
 gboolean meta_output_info_get_min_refresh_rate (const MetaOutputInfo *output_info,
                                                 int                  *min_refresh_rate);
 
+gboolean meta_output_info_is_builtin (const MetaOutputInfo *output_info);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (MetaOutputInfo, meta_output_info_unref)
 
 #define META_TYPE_OUTPUT (meta_output_get_type ())
@@ -230,9 +201,9 @@ struct _MetaOutputClass
   GObjectClass parent_class;
 
   MetaPrivacyScreenState (* get_privacy_screen_state) (MetaOutput *output);
-  gboolean (* set_privacy_screen_enabled) (MetaOutput  *output,
-                                           gboolean     enabled,
-                                           GError     **error);
+
+  MetaBacklight * (* create_backlight) (MetaOutput  *output,
+                                        GError     **error);
 };
 
 META_EXPORT_TEST
@@ -249,6 +220,7 @@ void meta_output_set_monitor (MetaOutput  *output,
 
 void meta_output_unset_monitor (MetaOutput *output);
 
+META_EXPORT_TEST
 const char * meta_output_get_name (MetaOutput *output);
 
 META_EXPORT_TEST
@@ -265,11 +237,8 @@ gboolean meta_output_get_max_bpc (MetaOutput   *output,
                                   unsigned int *max_bpc);
 
 META_EXPORT_TEST
-void meta_output_set_backlight (MetaOutput *output,
-                                int         backlight);
-
-META_EXPORT_TEST
-int meta_output_get_backlight (MetaOutput *output);
+MetaBacklight * meta_output_create_backlight (MetaOutput  *output,
+                                              GError     **error);
 
 MetaPrivacyScreenState meta_output_get_privacy_screen_state (MetaOutput *output);
 
@@ -317,3 +286,6 @@ void meta_output_update_modes (MetaOutput    *output,
                                MetaCrtcMode  *preferred_mode,
                                MetaCrtcMode **modes,
                                int            n_modes);
+
+gboolean meta_output_matches (MetaOutput *output,
+                              MetaOutput *other_output);

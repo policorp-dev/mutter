@@ -44,13 +44,14 @@
 #include "backends/meta-cursor-tracker-private.h"
 #include "backends/meta-idle-manager.h"
 #include "backends/meta-keymap-utils.h"
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "backends/meta-monitor-manager-private.h"
 #include "backends/meta-pointer-constraint.h"
 #include "backends/meta-settings-private.h"
 #include "backends/meta-stage-private.h"
 #include "backends/native/meta-clutter-backend-native.h"
 #include "backends/native/meta-device-pool-private.h"
+#include "backends/native/meta-drm-lease.h"
 #include "backends/native/meta-kms.h"
 #include "backends/native/meta-kms-device.h"
 #include "backends/native/meta-monitor-manager-native.h"
@@ -62,10 +63,6 @@
 #include "core/meta-border.h"
 #include "meta/main.h"
 #include "meta-dbus-rtkit1.h"
-
-#ifdef HAVE_EGL_DEVICE
-#include "backends/native/meta-render-device-egl-stream.h"
-#endif
 
 #include "meta-private-enum-types.h"
 
@@ -91,9 +88,7 @@ typedef struct _MetaBackendNativePrivate
 
   MetaBackendNativeMode mode;
 
-#ifdef HAVE_EGL_DEVICE
-  MetaRenderDeviceEglStream *render_device_egl_stream;
-#endif
+  MetaDrmLeaseManager *drm_lease_manager;
 } MetaBackendNativePrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (MetaBackendNative,
@@ -204,6 +199,7 @@ meta_backend_native_init_post (MetaBackend  *backend,
   MetaMonitorManager *monitor_manager =
     meta_backend_get_monitor_manager (backend);
   MetaA11yManager *a11y_manager = meta_backend_get_a11y_manager (backend);
+  ClutterSeat *seat;
 
   g_clear_pointer (&priv->startup_render_devices,
                    g_hash_table_unref);
@@ -217,6 +213,15 @@ meta_backend_native_init_post (MetaBackend  *backend,
                            G_CALLBACK (on_a11y_modifiers_changed),
                            backend,
                            G_CONNECT_DEFAULT);
+
+  priv->drm_lease_manager = g_object_new (META_TYPE_DRM_LEASE_MANAGER,
+                                          "backend", backend,
+                                          NULL);
+
+  seat = meta_backend_get_default_seat (backend);
+  g_signal_connect_swapped (seat, "keymap-changed",
+                            G_CALLBACK (meta_backend_notify_keymap_changed),
+                            backend);
 
   return TRUE;
 }
@@ -257,14 +262,14 @@ meta_backend_native_create_color_manager (MetaBackend *backend)
 }
 
 static MetaCursorRenderer *
-meta_backend_native_get_cursor_renderer (MetaBackend        *backend,
-                                         ClutterInputDevice *device)
+meta_backend_native_get_cursor_renderer (MetaBackend   *backend,
+                                         ClutterSprite *sprite)
 {
   ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
   MetaSeatNative *seat_native =
     META_SEAT_NATIVE (clutter_backend_get_default_seat (clutter_backend));
 
-  return meta_seat_native_maybe_ensure_cursor_renderer (seat_native, device);
+  return meta_seat_native_maybe_ensure_cursor_renderer (seat_native, sprite);
 }
 
 static MetaRenderer *
@@ -305,30 +310,60 @@ meta_backend_native_get_current_logical_monitor (MetaBackend *backend)
 }
 
 static void
-meta_backend_native_set_keymap (MetaBackend *backend,
-                                const char  *layouts,
-                                const char  *variants,
-                                const char  *options,
-                                const char  *model)
+set_keymap_cb (GObject      *source_object,
+               GAsyncResult *result,
+               gpointer      user_data)
+{
+  MetaSeatNative *seat_native = META_SEAT_NATIVE (source_object);
+  g_autoptr (GTask) task = G_TASK (user_data);
+  g_autoptr (GError) error = NULL;
+
+  if (!meta_seat_native_set_keymap_finish (seat_native, result, &error))
+    {
+      g_task_return_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  g_task_return_boolean (task, TRUE);
+}
+
+static void
+meta_backend_native_set_keymap_async (MetaBackend           *backend,
+                                      MetaKeymapDescription *description,
+                                      xkb_layout_index_t     layout_index,
+                                      GTask                 *task)
 {
   ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
   ClutterSeat *seat;
 
   seat = clutter_backend_get_default_seat (clutter_backend);
-  meta_seat_native_set_keyboard_map (META_SEAT_NATIVE (seat),
-                                     layouts, variants, options, model);
+  meta_seat_native_set_keymap_async (META_SEAT_NATIVE (seat),
+                                     description,
+                                     layout_index,
+                                     g_task_get_cancellable (task),
+                                     set_keymap_cb,
+                                     task);
 
-  meta_backend_notify_keymap_changed (backend);
 }
 
 static struct xkb_keymap *
-meta_backend_native_get_keymap (MetaBackend *backend)
+meta_backend_native_get_xkb_keymap (MetaBackend *backend)
 {
   ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
   ClutterSeat *seat;
 
   seat = clutter_backend_get_default_seat (clutter_backend);
-  return meta_seat_native_get_keyboard_map (META_SEAT_NATIVE (seat));
+  return meta_seat_native_get_xkb_keymap (META_SEAT_NATIVE (seat));
+}
+
+static MetaKeymapDescription *
+meta_backend_native_get_keymap_description (MetaBackend *backend)
+{
+  ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
+  ClutterSeat *seat;
+
+  seat = clutter_backend_get_default_seat (clutter_backend);
+  return meta_seat_native_get_keymap_description (META_SEAT_NATIVE (seat));
 }
 
 static xkb_layout_index_t
@@ -339,23 +374,6 @@ meta_backend_native_get_keymap_layout_group (MetaBackend *backend)
 
   seat = clutter_backend_get_default_seat (clutter_backend);
   return meta_seat_native_get_keyboard_layout_index (META_SEAT_NATIVE (seat));
-}
-
-static void
-meta_backend_native_lock_layout_group (MetaBackend *backend,
-                                       guint        idx)
-{
-  ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
-  xkb_layout_index_t old_idx;
-  ClutterSeat *seat;
-
-  old_idx = meta_backend_native_get_keymap_layout_group (backend);
-  if (old_idx == idx)
-    return;
-
-  seat = clutter_backend_get_default_seat (clutter_backend);
-  meta_seat_native_set_keyboard_layout_index (META_SEAT_NATIVE (seat), idx);
-  meta_backend_notify_keymap_layout_group_changed (backend, idx);
 }
 
 static gboolean
@@ -375,7 +393,7 @@ meta_backend_native_set_pointer_constraint (MetaBackend           *backend,
 {
   ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
   ClutterSeat *seat = clutter_backend_get_default_seat (clutter_backend);
-  MetaPointerConstraintImpl *constraint_impl = NULL;
+  g_autoptr (MetaPointerConstraintImpl) constraint_impl = NULL;
   MtkRegion *region;
 
   if (constraint)
@@ -387,6 +405,7 @@ meta_backend_native_set_pointer_constraint (MetaBackend           *backend,
       min_edge_distance =
         meta_pointer_constraint_get_min_edge_distance (constraint);
       constraint_impl = meta_pointer_constraint_impl_native_new (constraint,
+                                                                 seat,
                                                                  region,
                                                                  origin,
                                                                  min_edge_distance);
@@ -422,11 +441,6 @@ create_render_device (MetaBackendNative  *backend_native,
   MetaDeviceFileFlags device_file_flags;
   g_autoptr (MetaRenderDeviceGbm) render_device_gbm = NULL;
   g_autoptr (GError) gbm_error = NULL;
-#ifdef HAVE_EGL_DEVICE
-  MetaBackendNativePrivate *priv =
-    meta_backend_native_get_instance_private (backend_native);
-  g_autoptr (GError) egl_stream_error = NULL;
-#endif
 
   if (meta_backend_is_headless (backend))
     device_file_flags = META_DEVICE_FILE_FLAG_NONE;
@@ -440,52 +454,16 @@ create_render_device (MetaBackendNative  *backend_native,
   if (!device_file)
     return NULL;
 
-#ifdef HAVE_EGL_DEVICE
-  if (g_strcmp0 (getenv ("MUTTER_DEBUG_FORCE_EGL_STREAM"), "1") != 0)
-#endif
+  render_device_gbm = meta_render_device_gbm_new (backend, device_file,
+                                                  &gbm_error);
+  if (render_device_gbm)
     {
-      render_device_gbm = meta_render_device_gbm_new (backend, device_file,
-                                                      &gbm_error);
-      if (render_device_gbm)
-        {
-          MetaRenderDevice *render_device =
-            META_RENDER_DEVICE (render_device_gbm);
+      MetaRenderDevice *render_device =
+        META_RENDER_DEVICE (render_device_gbm);
 
-          if (meta_render_device_is_hardware_accelerated (render_device))
-            return META_RENDER_DEVICE (g_steal_pointer (&render_device_gbm));
-        }
+      if (meta_render_device_is_hardware_accelerated (render_device))
+        return META_RENDER_DEVICE (g_steal_pointer (&render_device_gbm));
     }
-#ifdef HAVE_EGL_DEVICE
-  else
-    {
-      g_set_error (&gbm_error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "GBM backend was disabled using env var");
-    }
-#endif
-
-#ifdef HAVE_EGL_DEVICE
-  if (!priv->render_device_egl_stream)
-    {
-      MetaRenderDeviceEglStream *device;
-
-      device = meta_render_device_egl_stream_new (backend,
-                                                  device_file,
-                                                  &egl_stream_error);
-      if (device)
-        {
-          g_object_add_weak_pointer (G_OBJECT (device),
-                                     (gpointer *) &priv->render_device_egl_stream);
-          return META_RENDER_DEVICE (device);
-        }
-    }
-  else if (!render_device_gbm)
-    {
-      g_set_error (&egl_stream_error,
-                   G_IO_ERROR,
-                   G_IO_ERROR_FAILED,
-                   "it's not GBM-compatible and one EGLDevice was already found");
-    }
-#endif
 
   if (render_device_gbm)
     return META_RENDER_DEVICE (g_steal_pointer (&render_device_gbm));
@@ -493,16 +471,7 @@ create_render_device (MetaBackendNative  *backend_native,
   g_set_error (error, G_IO_ERROR,
                G_IO_ERROR_FAILED,
                "Failed to initialize render device for %s: "
-               "%s"
-#ifdef HAVE_EGL_DEVICE
-               ", %s"
-#endif
-               , device_path
-               , gbm_error->message
-#ifdef HAVE_EGL_DEVICE
-               , egl_stream_error->message
-#endif
-               );
+               "%s", device_path, gbm_error->message);
 
   return NULL;
 }
@@ -529,9 +498,6 @@ add_drm_device (MetaBackendNative  *backend_native,
   if (meta_is_udev_device_disable_modifiers (device))
     flags |= META_KMS_DEVICE_FLAG_DISABLE_MODIFIERS;
 
-  if (meta_is_udev_device_disable_vrr (device))
-    flags |= META_KMS_DEVICE_FLAG_DISABLE_VRR;
-
   if (meta_is_udev_device_preferred_primary (device))
     flags |= META_KMS_DEVICE_FLAG_PREFERRED_PRIMARY;
 
@@ -540,11 +506,6 @@ add_drm_device (MetaBackendNative  *backend_native,
   render_device = create_render_device (backend_native, device_path, error);
   if (!render_device)
     return FALSE;
-
-#ifdef HAVE_EGL_DEVICE
-  if (META_IS_RENDER_DEVICE_EGL_STREAM (render_device))
-    flags |= META_KMS_DEVICE_FLAG_FORCE_LEGACY;
-#endif
 
   kms_device = meta_kms_create_device (priv->kms, device_path, flags,
                                        error);
@@ -746,26 +707,47 @@ meta_backend_native_create_launcher (MetaBackend   *backend,
   MetaBackendNativePrivate *priv =
     meta_backend_native_get_instance_private (native);
   g_autoptr (MetaLauncher) launcher = NULL;
+  g_autoptr (GError) local_error = NULL;
 
-  *launcher_out = NULL;
+  /* We don't want to track the session the headless mode got started on. */
+  if (priv->mode == META_BACKEND_NATIVE_MODE_HEADLESS)
+    {
+      *launcher_out = NULL;
+      return TRUE;
+    }
 
-  if (priv->mode == META_BACKEND_NATIVE_MODE_HEADLESS ||
-      priv->mode == META_BACKEND_NATIVE_MODE_TEST_HEADLESS)
-    return TRUE;
+  launcher = meta_launcher_new (backend, &local_error);
 
-  launcher = meta_launcher_new (backend, META_LAUNCHER_FLAG_TAKE_CONTROL, error);
+  /* Headless test is allowed to run with and without a launcher */
+  if (!launcher && priv->mode == META_BACKEND_NATIVE_MODE_TEST_HEADLESS)
+    {
+      *launcher_out = NULL;
+      return TRUE;
+    }
+
+  /* For everything else we do need a launcher */
   if (!launcher)
-    return FALSE;
+    {
+      g_propagate_error (error, g_steal_pointer (&local_error));
+      return FALSE;
+    }
 
-  if (!meta_launcher_get_seat_id (launcher))
+  /* If we have no seat, go headless without launcher */
+  if (!meta_launcher_get_seat_id (launcher) &&
+      priv->mode == META_BACKEND_NATIVE_MODE_DEFAULT)
     {
       priv->mode = META_BACKEND_NATIVE_MODE_HEADLESS;
       g_message ("No seat assigned, running headlessly");
+
+      *launcher_out = NULL;
+      return TRUE;
     }
-  else if (!meta_launcher_is_session_controller (launcher))
+
+  /* When there is a head (default or vkms modes), we need to take control */
+  if (!meta_launcher_take_control (launcher, error) &&
+      priv->mode != META_BACKEND_NATIVE_MODE_TEST_HEADLESS)
     {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "Native backend mode needs to be session controller");
+      g_prefix_error_literal (error, "Failed to take control of the session: ");
       return FALSE;
     }
 
@@ -854,10 +836,10 @@ meta_backend_native_class_init (MetaBackendNativeClass *klass)
 
   backend_class->get_current_logical_monitor = meta_backend_native_get_current_logical_monitor;
 
-  backend_class->set_keymap = meta_backend_native_set_keymap;
-  backend_class->get_keymap = meta_backend_native_get_keymap;
+  backend_class->set_keymap_async = meta_backend_native_set_keymap_async;
+  backend_class->get_xkb_keymap = meta_backend_native_get_xkb_keymap;
+  backend_class->get_keymap_description = meta_backend_native_get_keymap_description;
   backend_class->get_keymap_layout_group = meta_backend_native_get_keymap_layout_group;
-  backend_class->lock_layout_group = meta_backend_native_lock_layout_group;
   backend_class->update_stage = meta_backend_native_update_stage;
 
   backend_class->set_pointer_constraint = meta_backend_native_set_pointer_constraint;
@@ -900,6 +882,15 @@ meta_backend_native_get_kms (MetaBackendNative *backend_native)
   return priv->kms;
 }
 
+MetaDrmLeaseManager *
+meta_backend_native_get_drm_lease_manager (MetaBackendNative *backend_native)
+{
+  MetaBackendNativePrivate *priv =
+    meta_backend_native_get_instance_private (backend_native);
+
+  return priv->drm_lease_manager;
+}
+
 gboolean
 meta_backend_native_activate_vt (MetaBackendNative  *backend_native,
                                  int                 vt,
@@ -928,6 +919,9 @@ meta_backend_native_activate_vt (MetaBackendNative  *backend_native,
 static void
 meta_backend_native_pause (MetaBackend *backend)
 {
+  MetaBackendNative *backend_native = META_BACKEND_NATIVE (backend);
+  MetaBackendNativePrivate *priv =
+    meta_backend_native_get_instance_private (backend_native);
   MetaMonitorManager *monitor_manager =
     meta_backend_get_monitor_manager (backend);
   MetaMonitorManagerNative *monitor_manager_native =
@@ -938,6 +932,7 @@ meta_backend_native_pause (MetaBackend *backend)
 
   meta_seat_native_release_devices (seat);
   meta_monitor_manager_native_pause (monitor_manager_native);
+  meta_drm_lease_manager_pause (priv->drm_lease_manager);
 
   META_BACKEND_CLASS (meta_backend_native_parent_class)->pause (backend);
 }
@@ -962,6 +957,7 @@ meta_backend_native_resume (MetaBackend *backend)
 
   meta_monitor_manager_native_resume (monitor_manager_native);
   meta_kms_resume (priv->kms);
+  meta_drm_lease_manager_resume (priv->drm_lease_manager);
 
   meta_seat_native_reclaim_devices (seat);
 
@@ -973,21 +969,18 @@ meta_backend_native_resume (MetaBackend *backend)
   clutter_seat_ensure_a11y_state (CLUTTER_SEAT (seat));
 }
 
-static MetaRenderDevice *
-meta_backend_native_create_render_device (MetaBackendNative  *backend_native,
-                                          const char         *device_path,
-                                          GError            **error)
-{
-  g_autoptr (MetaRenderDevice) render_device = NULL;
-
-  render_device = create_render_device (backend_native, device_path, error);
-  return g_steal_pointer (&render_device);
-}
-
+/**
+ * meta_backend_native_get_render_device:
+ * @backend_native: A #MetaBackendNative
+ * @device_path: a file path to a device
+ * @error: a pointer to a #GError
+ *
+ * Returns: (transfer full): A render device, or %NULL if error.
+ */
 MetaRenderDevice *
-meta_backend_native_take_render_device (MetaBackendNative  *backend_native,
-                                        const char         *device_path,
-                                        GError            **error)
+meta_backend_native_get_render_device (MetaBackendNative  *backend_native,
+                                       const char         *device_path,
+                                       GError            **error)
 {
   MetaBackendNativePrivate *priv =
     meta_backend_native_get_instance_private (backend_native);
@@ -1004,7 +997,6 @@ meta_backend_native_take_render_device (MetaBackendNative  *backend_native,
     }
   else
     {
-      return meta_backend_native_create_render_device (backend_native,
-                                                       device_path, error);
+      return create_render_device (backend_native, device_path, error);
     }
 }

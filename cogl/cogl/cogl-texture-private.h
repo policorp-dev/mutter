@@ -36,6 +36,10 @@
 #include "cogl/cogl-meta-texture.h"
 #include "cogl/cogl-framebuffer.h"
 #include "cogl/cogl-texture-2d.h"
+#include "cogl/cogl-texture-driver.h"
+
+typedef void (* CoglLeafTextureCallback) (CoglTexture2D *leaf_texture,
+                                          void          *user_data);
 
 
 /* Encodes three possibiloities result of transforming a quad */
@@ -65,7 +69,6 @@ typedef enum _CoglTextureSourceType {
   COGL_TEXTURE_SOURCE_TYPE_SIZE = 1,
   COGL_TEXTURE_SOURCE_TYPE_BITMAP,
   COGL_TEXTURE_SOURCE_TYPE_EGL_IMAGE,
-  COGL_TEXTURE_SOURCE_TYPE_EGL_IMAGE_EXTERNAL
 } CoglTextureSourceType;
 
 typedef struct _CoglTextureLoader
@@ -75,13 +78,11 @@ typedef struct _CoglTextureLoader
     struct {
       int width;
       int height;
-      int depth; /* for 3d textures */
       CoglPixelFormat format;
     } sized;
     struct {
       CoglBitmap *bitmap;
       int height; /* for 3d textures */
-      int depth; /* for 3d textures */
     } bitmap;
 #if defined (HAVE_EGL) && defined (EGL_KHR_image_base)
     struct {
@@ -92,18 +93,9 @@ typedef struct _CoglTextureLoader
       CoglEglImageFlags flags;
     } egl_image;
 #endif
-#if defined (HAVE_EGL)
     struct {
       int width;
       int height;
-      CoglTexture2DEGLImageExternalAlloc alloc;
-      CoglPixelFormat format;
-    } egl_image_external;
-#endif
-    struct {
-      int width;
-      int height;
-      unsigned int gl_handle;
       CoglPixelFormat format;
     } gl_foreign;
   } src;
@@ -132,11 +124,9 @@ struct _CoglTextureClass
                            CoglBitmap  *bitmap,
                            GError     **error);
 
-  gboolean (* is_get_data_supported) (CoglTexture *texture);
-
   /* This should copy the image data of the texture into @data. The
      requested format will have been first passed through
-     ctx->texture_driver->find_best_gl_get_data_format so it should
+     TextureDriverClass.find_best_gl_get_data_format so it should
      always be a format that is valid for GL (ie, no conversion should
      be necessary). */
   gboolean (* get_data) (CoglTexture    *tex,
@@ -152,37 +142,32 @@ struct _CoglTextureClass
                                           CoglTextureForeachCallback  callback,
                                           void                       *user_data);
 
-  gboolean (* is_sliced) (CoglTexture *tex);
-
   gboolean (* can_hardware_repeat) (CoglTexture *tex);
 
-  void (* transform_coords_to_gl) (CoglTexture *tex,
-                                   float       *s,
-                                   float       *t);
-  CoglTransformResult (* transform_quad_coords_to_gl) (CoglTexture *tex,
-                                                       float       *coords);
-
-  gboolean (* get_gl_texture) (CoglTexture *tex,
-                               GLuint      *out_gl_handle,
-                               GLenum      *out_gl_target);
-
-  /* OpenGL driver specific virtual function */
-  void (* gl_flush_legacy_texobj_filters) (CoglTexture *tex,
-                                           GLenum       min_filter,
-                                           GLenum       mag_filter);
+  void (* transform_coords) (CoglTexture *tex,
+                             float       *s,
+                             float       *t);
+  CoglTransformResult (* transform_quad_coords) (CoglTexture *tex,
+                                                 float       *coords);
 
   void (* pre_paint) (CoglTexture             *tex,
                       CoglTexturePrePaintFlags flags);
   void (* ensure_non_quad_rendering) (CoglTexture *tex);
 
-  /* OpenGL driver specific virtual function */
-  void (* gl_flush_legacy_texobj_wrap_modes) (CoglTexture *tex,
-                                              GLenum       wrap_mode_s,
-                                              GLenum       wrap_mode_t);
-
   CoglPixelFormat (* get_format) (CoglTexture *tex);
-  GLenum (* get_gl_format) (CoglTexture *tex);
+
+  void (* foreach_leaf_texture) (CoglTexture             *texture,
+                                 CoglLeafTextureCallback  callback,
+                                 void                    *user_data);
 };
+
+void
+cogl_texture_foreach_leaf (CoglTexture             *texture,
+                           CoglLeafTextureCallback  callback,
+                           void                    *user_data);
+
+CoglTexture2D *
+cogl_texture_get_first_leaf (CoglTexture *texture);
 
 gboolean
 _cogl_texture_can_hardware_repeat (CoglTexture *texture);
@@ -313,3 +298,5 @@ cogl_texture_set_max_level_set (CoglTexture *texture,
                                 int          max_level_set);
 
 gboolean cogl_texture_is_allocated (CoglTexture *texture);
+
+CoglTextureDriver * cogl_texture_get_driver (CoglTexture *texture);

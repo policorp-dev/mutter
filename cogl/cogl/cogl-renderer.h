@@ -34,17 +34,12 @@
 
 #include "cogl/cogl-types.h"
 #include "cogl/cogl-pixel-format.h"
+#include "cogl/cogl-driver.h"
+#include "cogl/winsys/cogl-winsys.h"
 
 #include <glib-object.h>
 
 G_BEGIN_DECLS
-
-typedef enum _CoglDrmModifierFilter
-{
-  COGL_DRM_MODIFIER_FILTER_NONE = 0,
-  COGL_DRM_MODIFIER_FILTER_SINGLE_PLANE = 1 << 0,
-  COGL_DRM_MODIFIER_FILTER_NOT_EXTERNAL_ONLY = 1 << 1,
-} CoglDrmModifierFilter;
 
 /**
  * CoglRenderer:
@@ -52,14 +47,9 @@ typedef enum _CoglDrmModifierFilter
  * Choosing a means to render
  *
  * A #CoglRenderer represents a means to render. It encapsulates the
- * selection of an underlying driver, such as OpenGL or OpenGL-ES and
- * a selection of a window system binding API such as GLX or EGL.
+ * selection of an underlying driver, such as OpenGL or OpenGL-ES.
  *
- * A #CoglRenderer has two states, "unconnected" and "connected". When
- * a renderer is first instantiated using cogl_renderer_new() it is
- * unconnected so that it can be configured and constraints can be
- * specified for how the backend driver and window system should be
- * chosen.
+ * A #CoglRenderer has two states, "unconnected" and "connected".
  *
  * After configuration a #CoglRenderer can (optionally) be explicitly
  * connected using cogl_renderer_connect() which allows for the
@@ -67,9 +57,6 @@ typedef enum _CoglDrmModifierFilter
  * be tried if necessary. Applications that don't support any
  * fallbacks though can skip using cogl_renderer_connect() and leave
  * Cogl to automatically connect the renderer.
- *
- * Once you have a configured #CoglRenderer it can be used to create a
- * #CoglDisplay object using cogl_display_new().
  */
 
 
@@ -82,101 +69,6 @@ typedef enum _CoglDrmModifierFilter
 
 COGL_EXPORT uint32_t
 cogl_renderer_error_quark (void);
-
-#define COGL_TYPE_RENDERER (cogl_renderer_get_type ())
-
-COGL_EXPORT
-G_DECLARE_FINAL_TYPE (CoglRenderer,
-                      cogl_renderer,
-                      COGL,
-                      RENDERER,
-                      GObject)
-
-
-/**
- * cogl_renderer_new:
- *
- * Instantiates a new (unconnected) #CoglRenderer object. A
- * #CoglRenderer represents a means to render. It encapsulates the
- * selection of an underlying driver, such as OpenGL or OpenGL-ES and
- * a selection of a window system binding API such as GLX or EGL.
- *
- * There are also some platform specific configuration apis such
- * as cogl_xlib_renderer_set_foreign_display() that may also be
- * used while the renderer is unconnected.
- *
- * Once the renderer has been configured, then it may (optionally) be
- * explicitly connected using cogl_renderer_connect() which allows
- * errors to be handled gracefully and potentially fallback
- * configurations can be tried out if there are initial failures.
- *
- * If a renderer is not explicitly connected then cogl_display_new()
- * will automatically connect the renderer for you. If you don't
- * have any code to deal with error/fallback situations then its fine
- * to just let Cogl do the connection for you.
- *
- * Once you have setup your renderer then the next step is to create a
- * #CoglDisplay using cogl_display_new().
- *
- * Return value: (transfer full): A newly created #CoglRenderer.
- */
-COGL_EXPORT CoglRenderer *
-cogl_renderer_new (void);
-
-/* optional configuration APIs */
-
-/**
- * CoglWinsysID:
- * @COGL_WINSYS_ID_ANY: Implies no preference for which backend is used
- * @COGL_WINSYS_ID_STUB: Use the no-op stub backend
- * @COGL_WINSYS_ID_GLX: Use the GLX window system binding API
- * @COGL_WINSYS_ID_EGL_XLIB: Use EGL with the X window system via XLib
- *
- * Identifies specific window system backends that Cogl supports.
- *
- * These can be used to query what backend Cogl is using or to try and
- * explicitly select a backend to use.
- */
-typedef enum
-{
-  COGL_WINSYS_ID_ANY,
-  COGL_WINSYS_ID_STUB,
-  COGL_WINSYS_ID_GLX,
-  COGL_WINSYS_ID_EGL_XLIB,
-  COGL_WINSYS_ID_CUSTOM,
-} CoglWinsysID;
-
-/**
- * cogl_renderer_get_winsys_id:
- * @renderer: A #CoglRenderer
- *
- * Queries which window system backend Cogl has chosen to use.
- *
- * This may only be called on a connected #CoglRenderer.
- *
- * Returns: The #CoglWinsysID corresponding to the chosen window
- *          system backend.
- */
-COGL_EXPORT CoglWinsysID
-cogl_renderer_get_winsys_id (CoglRenderer *renderer);
-
-/* Final connection API */
-
-/**
- * cogl_renderer_connect:
- * @renderer: An unconnected #CoglRenderer
- * @error: a pointer to a #GError for reporting exceptions
- *
- * Connects the configured @renderer. Renderer connection isn't a
- * very active process, it basically just means validating that
- * any given constraint criteria can be satisfied and that a
- * usable driver and window system backend can be found.
- *
- * Return value: %TRUE if there was no error while connecting the
- *               given @renderer. %FALSE if there was an error.
- */
-COGL_EXPORT gboolean
-cogl_renderer_connect (CoglRenderer *renderer, GError **error);
 
 /**
  * CoglDriverId:
@@ -196,23 +88,86 @@ typedef enum
   COGL_DRIVER_ID_GLES2,
 } CoglDriverId;
 
+
+#define COGL_TYPE_RENDERER (cogl_renderer_get_type ())
+
+struct _CoglRendererClass
+{
+  GObjectClass parent_class;
+
+  void (* bind_api) (CoglRenderer *renderer);
+
+  gboolean (* load_driver) (CoglRenderer  *renderer,
+                            CoglDriverId   driver_id,
+                            GError       **error);
+
+  GCallback (* get_proc_address) (CoglRenderer *renderer,
+                                  const char   *name);
+
+  gboolean (* connect) (CoglRenderer  *renderer,
+                        GError       **error);
+
+  GArray * (* query_drm_modifiers) (CoglRenderer           *renderer,
+                                    CoglPixelFormat         format,
+                                    CoglDrmModifierFilter   filter,
+                                    GError                **error);
+
+  uint64_t (* get_implicit_drm_modifier) (CoglRenderer *renderer);
+
+  CoglDmaBufHandle * (* create_dma_buf) (CoglRenderer     *renderer,
+                                         CoglPixelFormat   format,
+                                         uint64_t         *modifiers,
+                                         int               n_modifiers,
+                                         int               width,
+                                         int               height,
+                                         GError          **error);
+
+  gboolean (* is_dma_buf_supported) (CoglRenderer *renderer);
+
+  CoglFramebuffer * (* create_dma_buf_framebuffer) (CoglRenderer     *renderer,
+                                                    CoglContext      *context,
+                                                    uint32_t          width,
+                                                    uint32_t          height,
+                                                    uint32_t          drm_format,
+                                                    CoglPixelFormat   cogl_format,
+                                                    int               n_planes,
+                                                    const int        *fds,
+                                                    const uint32_t   *strides,
+                                                    const uint32_t   *offsets,
+                                                    const uint64_t   *modifiers,
+                                                    GError          **error);
+
+  gboolean (* is_hardware_accelerated) (CoglRenderer *renderer);
+
+  void (* update_sync) (CoglRenderer *renderer);
+
+  int (* get_sync_fd) (CoglRenderer *renderer);
+};
+
+COGL_EXPORT
+G_DECLARE_DERIVABLE_TYPE (CoglRenderer,
+                          cogl_renderer,
+                          COGL,
+                          RENDERER,
+                          GObject)
+
+/* Final connection API */
+
 /**
- * cogl_renderer_set_driver:
+ * cogl_renderer_connect:
  * @renderer: An unconnected #CoglRenderer
+ * @error: a pointer to a #GError for reporting exceptions
  *
- * Requests that Cogl should try to use a specific underlying driver
- * for rendering.
+ * Connects the configured @renderer. Renderer connection isn't a
+ * very active process, it basically just means validating that
+ * any given constraint criteria can be satisfied and that a
+ * usable driver and window system backend can be found.
  *
- * If you select an unsupported driver then cogl_renderer_connect()
- * will fail and report an error. Most applications should not
- * explicitly select a driver and should rely on Cogl automatically
- * choosing the driver.
- *
- * This may only be called on an un-connected #CoglRenderer.
+ * Return value: %TRUE if there was no error while connecting the
+ *               given @renderer. %FALSE if there was an error.
  */
-COGL_EXPORT void
-cogl_renderer_set_driver (CoglRenderer *renderer,
-                          CoglDriverId  driver);
+COGL_EXPORT gboolean
+cogl_renderer_connect (CoglRenderer *renderer, GError **error);
 
 /**
  * cogl_renderer_get_driver_id:
@@ -285,6 +240,32 @@ COGL_EXPORT gboolean
 cogl_renderer_is_dma_buf_supported (CoglRenderer *renderer);
 
 /**
+ * cogl_renderer_create_dma_buf_framebuffer: (skip)
+ */
+COGL_EXPORT CoglFramebuffer *
+cogl_renderer_create_dma_buf_framebuffer (CoglRenderer     *renderer,
+                                          CoglContext      *context,
+                                          uint32_t          width,
+                                          uint32_t          height,
+                                          uint32_t          drm_format,
+                                          CoglPixelFormat   cogl_format,
+                                          int               n_planes,
+                                          const int        *fds,
+                                          const uint32_t   *strides,
+                                          const uint32_t   *offsets,
+                                          const uint64_t   *modifiers,
+                                          GError          **error);
+
+/**
+ * cogl_renderer_is_hardware_accelerated:
+ * @renderer: A connected #CoglRenderer
+ *
+ * Returns: %TRUE if the renderer is backed by hardware acceleration
+ */
+COGL_EXPORT gboolean
+cogl_renderer_is_hardware_accelerated (CoglRenderer *renderer);
+
+/**
  * cogl_renderer_bind_api:
  */
 COGL_EXPORT void
@@ -311,20 +292,17 @@ cogl_renderer_get_proc_address (CoglRenderer *renderer,
                                 const char   *name);
 
 /**
- * cogl_renderer_handle_event: (skip)
+ * cogl_renderer_get_latest_sync_fd
  * @renderer: a #CoglRenderer
- * @event: pointer to an event structure
  *
- * Processes a single event.
+ * This function is used to get support for waiting on previous
+ * GPU work through sync fds. It will return a sync fd which will
+ * signal when the previous work has completed.
  *
- * Return value: #CoglFilterReturn. %COGL_FILTER_REMOVE indicates that
- * Cogl has internally handled the event and the caller should do no
- * further processing. %COGL_FILTER_CONTINUE indicates that Cogl is
- * either not interested in the event, or has used the event to update
- * internal state without taking any exclusive action.
+ * Return value: sync fd for latest GPU submission if available,
+ * returns -1 if not.
  */
-COGL_EXPORT CoglFilterReturn
-cogl_renderer_handle_event (CoglRenderer *renderer,
-                            void         *event);
+COGL_EXPORT
+int cogl_renderer_get_latest_sync_fd (CoglRenderer *renderer);
 
 G_END_DECLS

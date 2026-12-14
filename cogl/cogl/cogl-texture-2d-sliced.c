@@ -47,7 +47,6 @@
 #include "cogl/cogl-context-private.h"
 #include "cogl/cogl-spans.h"
 #include "cogl/cogl-journal-private.h"
-#include "cogl/driver/gl/cogl-texture-gl-private.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -157,8 +156,10 @@ setup_spans (CoglContext *ctx,
              CoglPixelFormat internal_format,
              GError **error)
 {
-  CoglTextureDriverClass *tex_driver =
-    COGL_TEXTURE_DRIVER_GET_CLASS (ctx->texture_driver);
+  CoglTextureDriver *tex_driver =
+    cogl_texture_get_driver (COGL_TEXTURE (tex_2ds));
+  CoglTextureDriverClass *tex_driver_class =
+    COGL_TEXTURE_DRIVER_GET_CLASS (tex_driver);
   int max_width;
   int max_height;
   int n_x_slices;
@@ -177,11 +178,11 @@ setup_spans (CoglContext *ctx,
       CoglSpan span;
 
       /* Check if size supported else bail out */
-      if (!tex_driver->texture_2d_can_create (ctx->texture_driver,
-                                              ctx,
-                                              max_width,
-                                              max_height,
-                                              internal_format))
+      if (!tex_driver_class->texture_2d_can_create (tex_driver,
+                                                    ctx,
+                                                    max_width,
+                                                    max_height,
+                                                    internal_format))
         {
           g_set_error (error, COGL_TEXTURE_ERROR, COGL_TEXTURE_ERROR_SIZE,
                        "Sliced texture size of %d x %d not possible "
@@ -216,11 +217,11 @@ setup_spans (CoglContext *ctx,
   else
     {
       /* Decrease the size of largest slice until supported by GL */
-      while (!tex_driver->texture_2d_can_create (ctx->texture_driver,
-                                                 ctx,
-                                                 max_width,
-                                                 max_height,
-                                                 internal_format))
+      while (!tex_driver_class->texture_2d_can_create (tex_driver,
+                                                       ctx,
+                                                       max_width,
+                                                       max_height,
+                                                       internal_format))
         {
           /* Alternate between width and height */
           if (max_width > max_height)
@@ -448,7 +449,7 @@ _cogl_texture_2d_sliced_set_waste (CoglTexture2DSliced *tex_2ds,
       if (cogl_pixel_format_get_n_planes (source_format) == 1)
         return FALSE;
 
-      bmp_data = _cogl_bitmap_map (source_bmp, COGL_BUFFER_ACCESS_READ, 0, error);
+      bmp_data = cogl_bitmap_map (source_bmp, COGL_BUFFER_ACCESS_READ, 0, error);
       if (bmp_data == NULL)
         return FALSE;
 
@@ -499,7 +500,7 @@ _cogl_texture_2d_sliced_set_waste (CoglTexture2DSliced *tex_2ds,
                                                      error))
             {
               g_object_unref (waste_bmp);
-              _cogl_bitmap_unmap (source_bmp);
+              cogl_bitmap_unmap (source_bmp);
               return FALSE;
             }
 
@@ -559,14 +560,14 @@ _cogl_texture_2d_sliced_set_waste (CoglTexture2DSliced *tex_2ds,
                                                      error))
             {
               g_object_unref (waste_bmp);
-              _cogl_bitmap_unmap (source_bmp);
+              cogl_bitmap_unmap (source_bmp);
               return FALSE;
             }
 
           g_object_unref (waste_bmp);
         }
 
-      _cogl_bitmap_unmap (source_bmp);
+      cogl_bitmap_unmap (source_bmp);
     }
 
   return TRUE;
@@ -581,7 +582,7 @@ _cogl_texture_2d_sliced_upload_bitmap (CoglTexture2DSliced *tex_2ds,
   CoglSpan *y_span;
   CoglTexture2D *slice_tex;
   int x, y;
-  uint8_t *waste_buf;
+  g_autofree uint8_t *waste_buf = NULL;
   CoglPixelFormat bmp_format;
 
   bmp_format = cogl_bitmap_get_format (bmp);
@@ -618,11 +619,7 @@ _cogl_texture_2d_sliced_upload_bitmap (CoglTexture2DSliced *tex_2ds,
                                                      0, /* dst y */
                                                      0, /* level */
                                                      error))
-            {
-              if (waste_buf)
-                g_free (waste_buf);
-              return FALSE;
-            }
+            return FALSE;
 
           /* Set up a fake iterator that covers the whole slice */
           x_iter.intersect_start = x_span->start;
@@ -648,16 +645,9 @@ _cogl_texture_2d_sliced_upload_bitmap (CoglTexture2DSliced *tex_2ds,
                                                   0, /* dst_x */
                                                   0,
                                                   error)) /* dst_y */
-            {
-              if (waste_buf)
-                g_free (waste_buf);
-              return FALSE;
-            }
+            return FALSE;
         }
     }
-
-  if (waste_buf)
-    g_free (waste_buf);
 
   return TRUE;
 }
@@ -736,23 +726,6 @@ _cogl_texture_2d_sliced_allocate (CoglTexture *tex,
 }
 
 static gboolean
-_cogl_texture_2d_sliced_is_sliced (CoglTexture *tex)
-{
-  CoglTexture2DSliced *tex_2ds = COGL_TEXTURE_2D_SLICED (tex);
-
-  /* It's only after allocating a sliced texture that we will know
-   * whether it really needed to be sliced... */
-  if (!cogl_texture_is_allocated (tex))
-    cogl_texture_allocate (tex, NULL);
-
-  if (tex_2ds->slice_x_spans->len != 1 ||
-      tex_2ds->slice_y_spans->len != 1)
-    return TRUE;
-  else
-    return FALSE;
-}
-
-static gboolean
 _cogl_texture_2d_sliced_can_hardware_repeat (CoglTexture *tex)
 {
   CoglTexture2DSliced *tex_2ds = COGL_TEXTURE_2D_SLICED (tex);
@@ -776,16 +749,16 @@ _cogl_texture_2d_sliced_can_hardware_repeat (CoglTexture *tex)
 }
 
 static void
-_cogl_texture_2d_sliced_transform_coords_to_gl (CoglTexture *tex,
-                                                float *s,
-                                                float *t)
+_cogl_texture_2d_sliced_transform_coords (CoglTexture *tex,
+                                          float       *s,
+                                          float       *t)
 {
   CoglTexture2DSliced *tex_2ds = COGL_TEXTURE_2D_SLICED (tex);
   CoglSpan *x_span;
   CoglSpan *y_span;
   CoglTexture2D *slice_tex;
 
-  g_assert (!_cogl_texture_2d_sliced_is_sliced (tex));
+  g_assert (!cogl_texture_is_sliced (tex));
 
   /* Don't include the waste in the texture coordinates */
   x_span = &g_array_index (tex_2ds->slice_x_spans, CoglSpan, 0);
@@ -797,12 +770,12 @@ _cogl_texture_2d_sliced_transform_coords_to_gl (CoglTexture *tex,
   /* Let the child texture further transform the coords */
   slice_tex = g_array_index (tex_2ds->slice_textures, CoglTexture2D *, 0);
 
-  COGL_TEXTURE_GET_CLASS (slice_tex)->transform_coords_to_gl (COGL_TEXTURE (slice_tex), s, t);
+  COGL_TEXTURE_GET_CLASS (slice_tex)->transform_coords (COGL_TEXTURE (slice_tex), s, t);
 }
 
 static CoglTransformResult
-_cogl_texture_2d_sliced_transform_quad_coords_to_gl (CoglTexture *tex,
-                                                     float *coords)
+_cogl_texture_2d_sliced_transform_quad_coords (CoglTexture *tex,
+                                               float       *coords)
 {
   gboolean need_repeat = FALSE;
   int i;
@@ -812,7 +785,7 @@ _cogl_texture_2d_sliced_transform_quad_coords_to_gl (CoglTexture *tex,
    * could likely lead to visual inconsistency if the fallback involves
    * dropping layers, so this might be the right thing to do anyways.
    */
-  if (_cogl_texture_2d_sliced_is_sliced (tex))
+  if (cogl_texture_is_sliced (tex))
     return COGL_TRANSFORM_SOFTWARE_REPEAT;
 
   for (i = 0; i < 4; i++)
@@ -822,123 +795,11 @@ _cogl_texture_2d_sliced_transform_quad_coords_to_gl (CoglTexture *tex,
   if (need_repeat && !_cogl_texture_2d_sliced_can_hardware_repeat (tex))
     return COGL_TRANSFORM_SOFTWARE_REPEAT;
 
-  _cogl_texture_2d_sliced_transform_coords_to_gl (tex, coords + 0, coords + 1);
-  _cogl_texture_2d_sliced_transform_coords_to_gl (tex, coords + 2, coords + 3);
+  _cogl_texture_2d_sliced_transform_coords (tex, coords + 0, coords + 1);
+  _cogl_texture_2d_sliced_transform_coords (tex, coords + 2, coords + 3);
 
   return (need_repeat
           ? COGL_TRANSFORM_HARDWARE_REPEAT : COGL_TRANSFORM_NO_REPEAT);
-}
-
-static gboolean
-_cogl_texture_2d_sliced_get_gl_texture (CoglTexture *tex,
-                                        GLuint *out_gl_handle,
-                                        GLenum *out_gl_target)
-{
-  CoglTexture2DSliced *tex_2ds = COGL_TEXTURE_2D_SLICED (tex);
-  CoglTexture2D *slice_tex;
-
-  if (tex_2ds->slice_textures == NULL)
-    return FALSE;
-
-  if (tex_2ds->slice_textures->len < 1)
-    return FALSE;
-
-  slice_tex = g_array_index (tex_2ds->slice_textures, CoglTexture2D *, 0);
-
-  return cogl_texture_get_gl_texture (COGL_TEXTURE (slice_tex),
-                                      out_gl_handle, out_gl_target);
-}
-
-static void
-_cogl_texture_2d_sliced_gl_flush_legacy_texobj_filters (CoglTexture *tex,
-                                                        GLenum min_filter,
-                                                        GLenum mag_filter)
-{
-  CoglTexture2DSliced *tex_2ds = COGL_TEXTURE_2D_SLICED (tex);
-  CoglTexture2D *slice_tex;
-  int i;
-
-  g_return_if_fail (tex_2ds->slice_textures != NULL);
-
-  /* Apply new filters to every slice. The slice texture itself should
-     cache the value and avoid resubmitting the same filter value to
-     GL */
-  for (i = 0; i < tex_2ds->slice_textures->len; i++)
-    {
-      slice_tex = g_array_index (tex_2ds->slice_textures, CoglTexture2D *, i);
-      _cogl_texture_gl_flush_legacy_texobj_filters (COGL_TEXTURE (slice_tex),
-                                                    min_filter, mag_filter);
-    }
-}
-
-static void
-_cogl_texture_2d_sliced_pre_paint (CoglTexture *tex,
-                                   CoglTexturePrePaintFlags flags)
-{
-  CoglTexture2DSliced *tex_2ds = COGL_TEXTURE_2D_SLICED (tex);
-  int i;
-
-  g_return_if_fail (tex_2ds->slice_textures != NULL);
-
-  /* Pass the pre-paint on to every slice */
-  for (i = 0; i < tex_2ds->slice_textures->len; i++)
-    {
-      CoglTexture2D *slice_tex = g_array_index (tex_2ds->slice_textures,
-                                                CoglTexture2D *, i);
-      _cogl_texture_pre_paint (COGL_TEXTURE (slice_tex), flags);
-    }
-}
-
-static void
-_cogl_texture_2d_sliced_ensure_non_quad_rendering (CoglTexture *tex)
-{
-  CoglTexture2DSliced *tex_2ds = COGL_TEXTURE_2D_SLICED (tex);
-  int i;
-
-  g_return_if_fail (tex_2ds->slice_textures != NULL);
-
-  /* Pass the call on to every slice */
-  for (i = 0; i < tex_2ds->slice_textures->len; i++)
-    {
-      CoglTexture2D *slice_tex = g_array_index (tex_2ds->slice_textures,
-                                                CoglTexture2D *, i);
-      COGL_TEXTURE_GET_CLASS (slice_tex)->ensure_non_quad_rendering (COGL_TEXTURE (slice_tex));
-    }
-}
-
-static void
-_cogl_texture_2d_sliced_gl_flush_legacy_texobj_wrap_modes (CoglTexture *tex,
-                                                           GLenum wrap_mode_s,
-                                                           GLenum wrap_mode_t)
-{
-  CoglTexture2DSliced *tex_2ds = COGL_TEXTURE_2D_SLICED (tex);
-  int i;
-
-  /* Pass the set wrap mode on to all of the child textures */
-  for (i = 0; i < tex_2ds->slice_textures->len; i++)
-    {
-      CoglTexture2D *slice_tex = g_array_index (tex_2ds->slice_textures,
-                                                CoglTexture2D *,
-                                                i);
-
-      _cogl_texture_gl_flush_legacy_texobj_wrap_modes (COGL_TEXTURE (slice_tex),
-                                                       wrap_mode_s,
-                                                       wrap_mode_t);
-    }
-}
-
-static GLenum
-_cogl_texture_2d_sliced_get_gl_format (CoglTexture *tex)
-{
-  CoglTexture2DSliced *tex_2ds = COGL_TEXTURE_2D_SLICED (tex);
-  CoglTexture2D *slice_tex;
-
-  /* Assert that we've allocated our slices at this point */
-  cogl_texture_allocate (tex, NULL); /* (abort on error) */
-
-  /* Pass the call on to the first slice */
-  slice_tex = g_array_index (tex_2ds->slice_textures, CoglTexture2D *, 0);
-  return _cogl_texture_gl_get_format (COGL_TEXTURE (slice_tex));
 }
 
 static gboolean
@@ -961,7 +822,7 @@ _cogl_texture_2d_sliced_upload_subregion (CoglTexture2DSliced *tex_2ds,
   int source_x = 0, source_y = 0;
   int inter_w = 0, inter_h = 0;
   int local_x = 0, local_y = 0;
-  uint8_t *waste_buf;
+  g_autofree uint8_t *waste_buf = NULL;
   CoglPixelFormat source_format;
 
   source_format = cogl_bitmap_get_format (source_bmp);
@@ -1031,11 +892,7 @@ _cogl_texture_2d_sliced_upload_subregion (CoglTexture2DSliced *tex_2ds,
                                                      local_y, /* dst y */
                                                      0, /* level */
                                                      error))
-            {
-              if (waste_buf)
-                g_free (waste_buf);
-              return FALSE;
-            }
+            return FALSE;
 
           if (!_cogl_texture_2d_sliced_set_waste (tex_2ds,
                                                   source_bmp,
@@ -1046,16 +903,9 @@ _cogl_texture_2d_sliced_upload_subregion (CoglTexture2DSliced *tex_2ds,
                                                   src_x, src_y,
                                                   dst_x, dst_y,
                                                   error))
-            {
-              if (waste_buf)
-                g_free (waste_buf);
-              return FALSE;
-            }
+            return FALSE;
         }
     }
-
-  if (waste_buf)
-    g_free (waste_buf);
 
   return TRUE;
 }
@@ -1174,6 +1024,22 @@ _cogl_texture_2d_sliced_get_format (CoglTexture *tex)
 }
 
 static void
+_cogl_texture_2d_sliced_foreach_leaf (CoglTexture             *tex,
+                                      CoglLeafTextureCallback  callback,
+                                      void                    *user_data)
+{
+  CoglTexture2DSliced *tex_2ds = COGL_TEXTURE_2D_SLICED (tex);
+  int i;
+
+  for (i = 0; i < tex_2ds->slice_textures->len; i++)
+    {
+      CoglTexture2D *slice =
+        g_array_index (tex_2ds->slice_textures, CoglTexture2D *, i);
+      callback (slice, user_data);
+    }
+}
+
+static void
 cogl_texture_2d_sliced_class_init (CoglTexture2DSlicedClass *klass)
 {
   GObjectClass *gobject_class = G_OBJECT_CLASS (klass);
@@ -1184,17 +1050,11 @@ cogl_texture_2d_sliced_class_init (CoglTexture2DSlicedClass *klass)
   texture_class->allocate = _cogl_texture_2d_sliced_allocate;
   texture_class->set_region = _cogl_texture_2d_sliced_set_region;
   texture_class->foreach_sub_texture_in_region = _cogl_texture_2d_sliced_foreach_sub_texture_in_region;
-  texture_class->is_sliced = _cogl_texture_2d_sliced_is_sliced;
   texture_class->can_hardware_repeat = _cogl_texture_2d_sliced_can_hardware_repeat;
-  texture_class->transform_coords_to_gl = _cogl_texture_2d_sliced_transform_coords_to_gl;
-  texture_class->transform_quad_coords_to_gl = _cogl_texture_2d_sliced_transform_quad_coords_to_gl;
-  texture_class->get_gl_texture = _cogl_texture_2d_sliced_get_gl_texture;
-  texture_class->gl_flush_legacy_texobj_filters = _cogl_texture_2d_sliced_gl_flush_legacy_texobj_filters;
-  texture_class->pre_paint = _cogl_texture_2d_sliced_pre_paint;
-  texture_class->ensure_non_quad_rendering = _cogl_texture_2d_sliced_ensure_non_quad_rendering;
-  texture_class->gl_flush_legacy_texobj_wrap_modes = _cogl_texture_2d_sliced_gl_flush_legacy_texobj_wrap_modes;
+  texture_class->transform_coords = _cogl_texture_2d_sliced_transform_coords;
+  texture_class->transform_quad_coords = _cogl_texture_2d_sliced_transform_quad_coords;
   texture_class->get_format = _cogl_texture_2d_sliced_get_format;
-  texture_class->get_gl_format = _cogl_texture_2d_sliced_get_gl_format;
+  texture_class->foreach_leaf_texture = _cogl_texture_2d_sliced_foreach_leaf;
 }
 
 static void
@@ -1210,8 +1070,11 @@ _cogl_texture_2d_sliced_create_base (CoglContext *ctx,
                                      CoglPixelFormat internal_format,
                                      CoglTextureLoader *loader)
 {
+  CoglDriver *driver = cogl_context_get_driver (ctx);
+
   CoglTexture2DSliced *tex_2ds = g_object_new (COGL_TYPE_TEXTURE_2D_SLICED,
                                                "context", ctx,
+                                               "texture-driver", cogl_driver_create_texture_driver (driver),
                                                "width", width,
                                                "height", height,
                                                "loader", loader,

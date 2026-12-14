@@ -35,6 +35,8 @@
 #include "cogl/cogl-pixel-format.h"
 #include "cogl/cogl-types.h"
 
+typedef struct _CoglDriver CoglDriver;
+
 G_DECLARE_DERIVABLE_TYPE (CoglTextureDriver,
                           cogl_texture_driver,
                           COGL,
@@ -47,15 +49,8 @@ struct _CoglTextureDriverClass
 {
   GObjectClass parent_class;
 
-  gboolean (* format_supports_upload) (CoglTextureDriver *driver,
-                                       CoglContext       *ctx,
-                                       CoglPixelFormat    format);
-
-
-  /* Destroys any driver specific resources associated with the given
-  * 2D texture. */
-  void (* texture_2d_free) (CoglTextureDriver *driver,
-                            CoglTexture2D     *tex_2d);
+  /* Returns the GType of the driver-specific CoglTexture2D subclass */
+  GType (* texture_2d_get_type) (CoglTextureDriver *driver);
 
   /* Returns TRUE if the driver can support creating a 2D texture with
   * the given geometry and specified internal format.
@@ -66,75 +61,12 @@ struct _CoglTextureDriverClass
                                       int                height,
                                       CoglPixelFormat    internal_format);
 
-  /* Initializes driver private state before allocating any specific
-  * storage for a 2D texture, where base texture and texture 2D
-  * members will already be initialized before passing control to
-  * the driver.
-  */
-  void (* texture_2d_init) (CoglTextureDriver *driver,
-                            CoglTexture2D     *tex_2d);
-
-  /* Allocates (uninitialized) storage for the given texture according
-  * to the configured size and format of the texture */
-  gboolean (* texture_2d_allocate) (CoglTextureDriver *driver,
-                                    CoglTexture       *tex,
-                                    GError           **error);
-
-  /* Initialize the specified region of storage of the given texture
-  * with the contents of the specified framebuffer region
-  */
-  void (* texture_2d_copy_from_framebuffer) (CoglTextureDriver *driver,
-                                             CoglTexture2D     *tex_2d,
-                                             int                src_x,
-                                             int                src_y,
-                                             int                width,
-                                             int                height,
-                                             CoglFramebuffer   *src_fb,
-                                             int                dst_x,
-                                             int                dst_y,
-                                             int                level);
-
-  /* If the given texture has a corresponding OpenGL texture handle
-  * then return that.
-  *
-  * This is optional
-  */
-  unsigned int (* texture_2d_get_gl_handle) (CoglTextureDriver *driver,
-                                             CoglTexture2D     *tex_2d);
-
-  /* Update all mipmap levels > 0 */
-  void (* texture_2d_generate_mipmap) (CoglTextureDriver *driver,
-                                       CoglTexture2D     *tex_2d);
-
-  /* Initialize the specified region of storage of the given texture
-  * with the contents of the specified bitmap region
-  *
-  * Since this may need to create the underlying storage first
-  * it may throw a NO_MEMORY error.
-  */
-  gboolean (* texture_2d_copy_from_bitmap) (CoglTextureDriver *driver,
-                                            CoglTexture2D     *tex_2d,
-                                            int                src_x,
-                                            int                src_y,
-                                            int                width,
-                                            int                height,
-                                            CoglBitmap        *bitmap,
-                                            int                dst_x,
-                                            int                dst_y,
-                                            int                level,
-                                            GError           **error);
-
-  gboolean (* texture_2d_is_get_data_supported) (CoglTextureDriver *driver,
-                                                 CoglTexture2D     *tex_2d);
-
-  /* Reads back the full contents of the given texture and write it to
-  * @data in the given @format and with the given @rowstride.
-  *
-  * This is optional
-  */
-  void (* texture_2d_get_data) (CoglTextureDriver *driver,
-                                CoglTexture2D     *tex_2d,
-                                CoglPixelFormat    format,
-                                int                rowstride,
-                                uint8_t           *data);
+  /* The driver may impose constraints on what formats can be used to store
+   * texture data read from textures.
+   */
+  CoglPixelFormat (* find_best_get_data_format) (CoglTextureDriver *driver,
+                                                 CoglContext       *context,
+                                                 CoglPixelFormat    format);
 };
+
+CoglDriver * cogl_texture_driver_get_driver (CoglTextureDriver *tex_driver);

@@ -48,7 +48,7 @@ static GParamSpec *obj_props[N_PROPS];
 
 typedef struct _MetaThreadImplSource
 {
-  GSource base;
+  GSource parent;
   MetaThreadImpl *thread_impl;
 } MetaThreadImplSource;
 
@@ -167,10 +167,12 @@ impl_source_dispatch (GSource     *source,
 {
   MetaThreadImplSource *impl_source = (MetaThreadImplSource *) source;
   MetaThreadImpl *thread_impl = impl_source->thread_impl;
+#ifndef G_DISABLE_ASSERT
   MetaThreadImplPrivate *priv =
     meta_thread_impl_get_instance_private (thread_impl);
 
   g_assert (g_source_get_context (source) == priv->thread_context);
+#endif
 
   meta_thread_impl_dispatch (thread_impl);
 
@@ -226,7 +228,6 @@ meta_thread_impl_finalize (GObject *object)
   MetaThreadImplPrivate *priv =
     meta_thread_impl_get_instance_private (thread_impl);
 
-  g_clear_pointer (&priv->loop, g_main_loop_unref);
   g_clear_pointer (&priv->impl_source, g_source_destroy);
   g_clear_pointer (&priv->task_queue, g_async_queue_unref);
 
@@ -426,7 +427,7 @@ meta_thread_impl_fd_source_dispatch (GSource     *source,
   MetaThreadImplFdSource *impl_fd_source = (MetaThreadImplFdSource *) source;
   MetaThreadImpl *thread_impl = impl_fd_source->thread_impl;
   gpointer retval;
-  GError *error = NULL;
+  g_autoptr (GError) error = NULL;
 
   retval = dispatch_task_func (thread_impl,
                                impl_fd_source->dispatch,
@@ -434,10 +435,7 @@ meta_thread_impl_fd_source_dispatch (GSource     *source,
                                &error);
 
   if (!GPOINTER_TO_INT (retval))
-    {
-      g_warning ("Failed to dispatch fd source: %s", error->message);
-      g_error_free (error);
-    }
+    g_warning ("Failed to dispatch fd source: %s", error->message);
 
   return G_SOURCE_CONTINUE;
 }
@@ -589,6 +587,7 @@ meta_thread_impl_run (MetaThreadImpl         *thread_impl,
   priv->loop = g_main_loop_new (priv->thread_context, FALSE);
   priv->scheduling_priority = scheduling_priority;
   g_main_loop_run (priv->loop);
+  g_clear_pointer (&priv->loop, g_main_loop_unref);
 }
 
 void

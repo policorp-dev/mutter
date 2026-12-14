@@ -37,6 +37,7 @@
 #include "cogl/cogl-feature-private.h"
 #include "cogl/cogl-renderer-private.h"
 #include "cogl/cogl-private.h"
+#include "cogl/driver/gl/cogl-driver-gl-private.h"
 
 gboolean
 _cogl_feature_check (CoglRenderer *renderer,
@@ -113,8 +114,8 @@ _cogl_feature_check (CoglRenderer *renderer,
                                    namespace, namespace_len);
               g_string_append_c (full_extension_name, '_');
               g_string_append (full_extension_name, extension);
-              if (_cogl_check_extension (full_extension_name->str,
-                                         extensions))
+              if (cogl_check_extension (full_extension_name->str,
+                                        extensions))
                 break;
             }
 
@@ -176,7 +177,7 @@ error:
                        namespaces, extension_names)                     \
   static const CoglFeatureFunction cogl_ext_ ## name ## _funcs[] = {
 #define COGL_EXT_FUNCTION(ret, name, args)                          \
-  { G_STRINGIFY (name), G_STRUCT_OFFSET (CoglContext, name) },
+  { G_STRINGIFY (name), G_STRUCT_OFFSET (CoglDriverGLPrivate, name) },
 #define COGL_EXT_END()                      \
   { NULL, 0 },                                  \
   };
@@ -203,17 +204,21 @@ cogl_feature_ext_functions_data[] =
   };
 
 void
-_cogl_feature_check_ext_functions (CoglContext *context,
-                                   int gl_major,
-                                   int gl_minor,
+_cogl_feature_check_ext_functions (CoglDriver   *driver,
+                                   CoglRenderer *renderer,
+                                   int           gl_major,
+                                   int           gl_minor,
                                    char * const *gl_extensions)
 {
+  CoglDriverGL *driver_gl = COGL_DRIVER_GL (driver);
+  CoglDriverGLPrivate *priv_gl = cogl_driver_gl_get_private (driver_gl);
   int i;
 
   for (i = 0; i < G_N_ELEMENTS (cogl_feature_ext_functions_data); i++)
-    _cogl_feature_check (context->display->renderer,
+    _cogl_feature_check (renderer,
                          "GL", cogl_feature_ext_functions_data + i,
-                         gl_major, gl_minor, context->driver_id,
+                         gl_major, gl_minor,
+                         cogl_renderer_get_driver_id (renderer),
                          gl_extensions,
-                         context);
+                         priv_gl);
 }

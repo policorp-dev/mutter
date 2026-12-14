@@ -25,7 +25,6 @@
 #include <stdlib.h>
 #include <glib/gi18n-lib.h>
 
-#include "clutter/clutter-accessibility-private.h"
 #include "clutter/clutter-actor-private.h"
 #include "clutter/clutter-backend-private.h"
 #include "clutter/clutter-context-private.h"
@@ -52,6 +51,8 @@ static ClutterContext *ClutterCntx       = NULL;
 guint clutter_debug_flags       = 0;
 guint clutter_paint_debug_flags = 0;
 guint clutter_pick_debug_flags  = 0;
+
+static GLogLevelFlags clutter_log_level = G_LOG_LEVEL_MESSAGE;
 
 /* A constant added to heuristic max render time to account for variations
  * in the estimates.
@@ -84,6 +85,10 @@ clutter_create_context (ClutterBackendConstructor   backend_constructor,
     return NULL;
 
   g_object_add_weak_pointer (G_OBJECT (ClutterCntx), (gpointer *) &ClutterCntx);
+
+  if (g_test_initialized ())
+    clutter_log_level = G_LOG_LEVEL_DEBUG;
+
   return ClutterCntx;
 }
 
@@ -115,64 +120,6 @@ _clutter_boolean_continue_accumulator (GSignalInvocationHint *ihint,
   g_value_set_boolean (return_accu, continue_emission);
 
   return continue_emission;
-}
-
-/*
- * Emits a pointer event after having prepared the event for delivery (setting
- * source, generating enter/leave etc.).
- */
-
-static inline void
-emit_event (ClutterStage *stage,
-            ClutterEvent *event)
-{
-  ClutterEventType event_type;
-
-  event_type = clutter_event_type (event);
-
-  if (event_type == CLUTTER_KEY_PRESS ||
-      event_type == CLUTTER_KEY_RELEASE)
-    clutter_accessibility_snoop_key_event (stage, (ClutterKeyEvent *) event);
-
-  clutter_stage_emit_event (stage, event);
-}
-
-static void
-maybe_remove_device_for_event (ClutterStage *stage,
-                               ClutterEvent *event,
-                               gboolean      emit_crossing)
-{
-  ClutterInputDevice *device = clutter_event_get_device (event);
-  ClutterEventSequence *sequence = clutter_event_get_event_sequence (event);
-  graphene_point_t point;
-  uint32_t time;
-
-  if (clutter_event_type (event) == CLUTTER_DEVICE_REMOVED)
-    {
-      ClutterInputDeviceType device_type =
-        clutter_input_device_get_device_type (device);
-
-      if (device_type != CLUTTER_POINTER_DEVICE &&
-          device_type != CLUTTER_TABLET_DEVICE &&
-          device_type != CLUTTER_PEN_DEVICE &&
-          device_type != CLUTTER_ERASER_DEVICE &&
-          device_type != CLUTTER_CURSOR_DEVICE)
-        return;
-    }
-
-  clutter_event_get_coords (event, &point.x, &point.y);
-  time = clutter_event_get_time (event);
-
-  clutter_stage_update_device (stage,
-                               device, sequence,
-                               NULL,
-                               point,
-                               time,
-                               NULL,
-                               NULL,
-                               TRUE);
-
-  clutter_stage_remove_device_entry (stage, device, sequence);
 }
 
 /**
@@ -248,10 +195,11 @@ clutter_stage_handle_event (ClutterStage *stage,
           event_type == CLUTTER_TOUCH_END ||
           event_type == CLUTTER_TOUCH_CANCEL)
         {
-          ClutterInputDevice *device = clutter_event_get_device (event);
-          ClutterEventSequence *sequence = clutter_event_get_event_sequence (event);
+          ClutterBackend *backend = clutter_context_get_backend (context);
+          ClutterSprite *sprite =
+            clutter_backend_get_sprite (backend, stage, event);
 
-          clutter_stage_maybe_lost_implicit_grab (stage, device, sequence);
+          clutter_stage_maybe_lost_implicit_grab (stage, sprite);
         }
     }
   else
@@ -261,10 +209,11 @@ clutter_stage_handle_event (ClutterStage *stage,
 
   if (event_type == CLUTTER_TOUCH_END ||
       event_type == CLUTTER_TOUCH_CANCEL ||
+      event_type == CLUTTER_PROXIMITY_OUT ||
       event_type == CLUTTER_DEVICE_REMOVED)
     {
       _clutter_stage_process_queued_events (stage);
-      maybe_remove_device_for_event (stage, event, TRUE);
+      clutter_stage_update_device_for_event (stage, event);
     }
 }
 
@@ -280,10 +229,12 @@ _clutter_process_event_details (ClutterActor    *stage,
 
       case CLUTTER_KEY_PRESS:
       case CLUTTER_KEY_RELEASE:
+      case CLUTTER_KEY_STATE:
       case CLUTTER_PAD_BUTTON_PRESS:
       case CLUTTER_PAD_BUTTON_RELEASE:
       case CLUTTER_PAD_STRIP:
       case CLUTTER_PAD_RING:
+      case CLUTTER_PAD_DIAL:
       case CLUTTER_IM_COMMIT:
       case CLUTTER_IM_DELETE:
       case CLUTTER_IM_PREEDIT:
@@ -302,7 +253,7 @@ _clutter_process_event_details (ClutterActor    *stage,
       case CLUTTER_TOUCH_END:
       case CLUTTER_PROXIMITY_IN:
       case CLUTTER_PROXIMITY_OUT:
-        emit_event (CLUTTER_STAGE (stage), event);
+        clutter_stage_emit_event (CLUTTER_STAGE (stage), event);
         break;
 
       case CLUTTER_DEVICE_REMOVED:
@@ -475,8 +426,7 @@ _clutter_run_repaint_functions (ClutterRepaintFlags flags)
     return;
 
   /* steal the list */
-  invoke_list = context->repaint_funcs;
-  context->repaint_funcs = NULL;
+  invoke_list = g_steal_pointer (&context->repaint_funcs);
 
   reinvoke_list = NULL;
 
@@ -555,8 +505,7 @@ _clutter_clear_events_queue (void)
   while ((event = g_async_queue_try_pop_unlocked (context->events_queue)))
     clutter_event_free (event);
 
-  events_queue = context->events_queue;
-  context->events_queue = NULL;
+  events_queue = g_steal_pointer (&context->events_queue);
 
   g_async_queue_unlock (events_queue);
   g_async_queue_unref (events_queue);
@@ -648,7 +597,7 @@ _clutter_debug_messagev (const char *format,
   fmt = g_strconcat (stamp, ":", format, NULL);
   g_free (stamp);
 
-  g_logv (G_LOG_DOMAIN, G_LOG_LEVEL_MESSAGE, fmt, var_args);
+  g_logv (G_LOG_DOMAIN, clutter_log_level, fmt, var_args);
 
   g_free (fmt);
 }

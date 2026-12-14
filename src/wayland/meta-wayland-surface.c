@@ -37,6 +37,8 @@
 #include "core/window-private.h"
 #include "wayland/meta-wayland-actor-surface.h"
 #include "wayland/meta-wayland-buffer.h"
+#include "wayland/meta-wayland-client-private.h"
+#include "wayland/meta-wayland-color-representation.h"
 #include "wayland/meta-wayland-fractional-scale.h"
 #include "wayland/meta-wayland-gtk-shell.h"
 #include "wayland/meta-wayland-outputs.h"
@@ -52,6 +54,7 @@
 #include "wayland/meta-wayland-linux-drm-syncobj.h"
 
 #ifdef HAVE_XWAYLAND
+#include "wayland/meta-window-xwayland.h"
 #include "wayland/meta-xwayland-private.h"
 #endif
 
@@ -414,14 +417,14 @@ pending_buffer_resource_destroyed (MetaWaylandBuffer       *buffer,
                                    MetaWaylandSurfaceState *pending)
 {
   g_clear_signal_handler (&pending->buffer_destroy_handler_id, buffer);
-  pending->buffer = NULL;
+  g_clear_object (&pending->buffer);
 }
 
 static void
 meta_wayland_surface_state_set_default (MetaWaylandSurfaceState *state)
 {
   state->newly_attached = FALSE;
-  state->buffer = NULL;
+  g_clear_object (&state->buffer);
   state->texture = NULL;
   state->buffer_destroy_handler_id = 0;
   state->dx = 0;
@@ -432,6 +435,8 @@ meta_wayland_surface_state_set_default (MetaWaylandSurfaceState *state)
   state->input_region_set = FALSE;
   state->opaque_region = NULL;
   state->opaque_region_set = FALSE;
+  state->background_blur_region = NULL;
+  state->background_blur_region_set = FALSE;
 
   state->surface_damage = mtk_region_create ();
   state->buffer_damage = mtk_region_create ();
@@ -447,6 +452,10 @@ meta_wayland_surface_state_set_default (MetaWaylandSurfaceState *state)
   state->has_new_viewport_dst_size = FALSE;
 
   state->subsurface_placement_ops = NULL;
+
+  state->has_new_premult = FALSE;
+  state->has_new_coeffs = FALSE;
+  state->has_new_chroma_loc = FALSE;
 
   wl_list_init (&state->presentation_feedback_list);
 
@@ -488,17 +497,11 @@ meta_wayland_surface_state_clear (MetaWaylandSurfaceState *state)
   g_clear_pointer (&state->buffer_damage, mtk_region_unref);
   g_clear_pointer (&state->input_region, mtk_region_unref);
   g_clear_pointer (&state->opaque_region, mtk_region_unref);
+  g_clear_pointer (&state->background_blur_region, mtk_region_unref);
   g_clear_pointer (&state->xdg_positioner, g_free);
 
-  if (state->buffer_destroy_handler_id)
-    {
-      g_clear_signal_handler (&state->buffer_destroy_handler_id, state->buffer);
-      state->buffer = NULL;
-    }
-  else
-    {
-      g_clear_object (&state->buffer);
-    }
+  g_clear_signal_handler (&state->buffer_destroy_handler_id, state->buffer);
+  g_clear_object (&state->buffer);
 
   wl_list_for_each_safe (cb, next, &state->frame_callback_list, link)
     wl_resource_destroy (cb->resource);
@@ -564,6 +567,16 @@ meta_wayland_surface_state_merge_into (MetaWaylandSurfaceState *from,
         to->opaque_region = mtk_region_ref (from->opaque_region);
 
       to->opaque_region_set = TRUE;
+    }
+
+  if (from->background_blur_region_set)
+    {
+      g_clear_pointer (&to->background_blur_region, mtk_region_unref);
+      if (from->background_blur_region)
+        to->background_blur_region =
+          mtk_region_ref (from->background_blur_region);
+
+      to->background_blur_region_set = TRUE;
     }
 
   if (from->has_new_geometry)
@@ -638,6 +651,24 @@ meta_wayland_surface_state_merge_into (MetaWaylandSurfaceState *from,
 
   if (from->fifo_barrier)
     to->fifo_barrier = TRUE;
+
+  if (from->has_new_premult)
+    {
+      to->premult = from->premult;
+      to->has_new_premult = TRUE;
+    }
+
+  if (from->has_new_coeffs)
+    {
+      to->coeffs = from->coeffs;
+      to->has_new_coeffs = TRUE;
+    }
+
+  if (from->has_new_chroma_loc)
+    {
+      to->chroma_loc = from->chroma_loc;
+      to->has_new_chroma_loc = TRUE;
+    }
 
   /*
    * A new commit indicates a new content update, so any previous
@@ -760,6 +791,100 @@ meta_wayland_surface_apply_placement_ops (MetaWaylandSurface      *parent,
     }
 }
 
+static void
+meta_wayland_surface_apply_viewport (MetaWaylandSurface      *surface,
+                                     MetaWaylandSurfaceState *state)
+{
+#ifdef HAVE_XWAYLAND
+  MtkRectangle buffer_rect, client_rect, unconstrained_rect;
+  MtkRectangle config_rect = { 0 };
+  gboolean update_xwayland = FALSE;
+  MetaWindowX11 *window_x11;
+  MetaWindow *window;
+
+  window = meta_wayland_surface_get_window (surface);
+  if (window && meta_wayland_surface_is_xwayland (surface))
+    {
+      gboolean has_dst_size = state->viewport_dst_width > 0;
+      int scale = surface->applied_state.scale;
+
+      /* Compensate for rootless Xwayland always calculating viewport based on
+       * buffer scale 1
+       */
+      state->viewport_src_rect.origin.x /= scale;
+      state->viewport_src_rect.origin.y /= scale;
+      state->viewport_src_rect.size.width /= scale;
+      state->viewport_src_rect.size.height /= scale;
+      state->viewport_dst_width /= scale;
+      state->viewport_dst_height /= scale;
+
+      if (has_dst_size != surface->viewport.has_dst_size ||
+          (has_dst_size &&
+           (state->viewport_dst_width != surface->viewport.dst_width ||
+            state->viewport_dst_height != surface->viewport.dst_height)))
+        update_xwayland = TRUE;
+    }
+
+  if (update_xwayland)
+    {
+      meta_window_stage_to_protocol_rect (window, &window->buffer_rect,
+                                          &buffer_rect);
+      meta_window_stage_to_protocol_rect (window, &window->unconstrained_rect,
+                                          &unconstrained_rect);
+      meta_window_config_get_size (window->config, &config_rect.width,
+                                   &config_rect.height);
+      meta_window_stage_to_protocol_rect (window, &config_rect,
+                                          &config_rect);
+
+      window_x11 = META_WINDOW_X11 (window);
+      if (window_x11)
+        {
+          client_rect = meta_window_x11_get_client_rect (window_x11);
+          meta_window_stage_to_protocol_rect (window, &client_rect,
+                                              &client_rect);
+        }
+    }
+#endif
+
+  if (state->has_new_viewport_src_rect)
+    {
+      surface->viewport.src_rect.origin.x = state->viewport_src_rect.origin.x;
+      surface->viewport.src_rect.origin.y = state->viewport_src_rect.origin.y;
+      surface->viewport.src_rect.size.width = state->viewport_src_rect.size.width;
+      surface->viewport.src_rect.size.height = state->viewport_src_rect.size.height;
+      surface->viewport.has_src_rect = surface->viewport.src_rect.size.width > 0;
+    }
+
+  if (state->has_new_viewport_dst_size)
+    {
+      surface->viewport.dst_width = state->viewport_dst_width;
+      surface->viewport.dst_height = state->viewport_dst_height;
+      surface->viewport.has_dst_size = surface->viewport.dst_width > 0;
+    }
+
+#ifdef HAVE_XWAYLAND
+  if (update_xwayland)
+    {
+      if (window_x11)
+        {
+          meta_window_protocol_to_stage_rect (window, &client_rect,
+                                              &client_rect);
+          meta_window_x11_set_client_rect (window_x11, &client_rect);
+        }
+
+      meta_window_protocol_to_stage_rect (window, &buffer_rect,
+                                          &window->buffer_rect);
+      meta_window_protocol_to_stage_rect (window, &unconstrained_rect,
+                                          &window->unconstrained_rect);
+      meta_window_protocol_to_stage_rect (window, &config_rect,
+                                          &config_rect);
+      meta_window_config_set_size (window->config, config_rect.width,
+                                   config_rect.height);
+      meta_window_xwayland_viewport_changed (window);
+    }
+#endif
+}
+
 void
 meta_wayland_surface_apply_state (MetaWaylandSurface      *surface,
                                   MetaWaylandSurfaceState *state)
@@ -819,24 +944,17 @@ meta_wayland_surface_apply_state (MetaWaylandSurface      *surface,
                                                    surface);
     }
 
+  if (state->has_new_premult)
+    surface->applied_state.premult = state->premult;
+
+  if (state->has_new_coeffs)
+    surface->applied_state.coeffs = state->coeffs;
+
+  if (state->has_new_chroma_loc)
+    surface->applied_state.chroma_loc = state->chroma_loc;
+
   if (state->has_new_buffer_transform)
     surface->buffer_transform = state->buffer_transform;
-
-  if (state->has_new_viewport_src_rect)
-    {
-      surface->viewport.src_rect.origin.x = state->viewport_src_rect.origin.x;
-      surface->viewport.src_rect.origin.y = state->viewport_src_rect.origin.y;
-      surface->viewport.src_rect.size.width = state->viewport_src_rect.size.width;
-      surface->viewport.src_rect.size.height = state->viewport_src_rect.size.height;
-      surface->viewport.has_src_rect = surface->viewport.src_rect.size.width > 0;
-    }
-
-  if (state->has_new_viewport_dst_size)
-    {
-      surface->viewport.dst_width = state->viewport_dst_width;
-      surface->viewport.dst_height = state->viewport_dst_height;
-      surface->viewport.has_dst_size = surface->viewport.dst_width > 0;
-    }
 
   if (meta_wayland_surface_is_xwayland (surface))
     {
@@ -844,20 +962,31 @@ meta_wayland_surface_apply_state (MetaWaylandSurface      *surface,
       MetaXWaylandManager *xwayland_manager =
         &surface->compositor->xwayland_manager;
 
-      if (surface->viewport.has_dst_size)
-        {
-          surface->applied_state.scale = 1;
-        }
-      else
-        {
-          surface->applied_state.scale =
-            meta_xwayland_get_effective_scale (xwayland_manager);
-        }
+      surface->applied_state.scale =
+        meta_xwayland_get_effective_scale (xwayland_manager);
 #endif
     }
   else if (state->scale > 0)
     {
       surface->applied_state.scale = state->scale;
+    }
+
+  if (state->has_new_viewport_src_rect ||
+      state->has_new_viewport_dst_size)
+    meta_wayland_surface_apply_viewport (surface, state);
+
+  if (surface->resource)
+    {
+      meta_topic (META_DEBUG_WAYLAND,
+                  "Applying wl_surface#%u state, size=%dx%d, type=%s",
+                  wl_resource_get_id (surface->resource),
+                  meta_wayland_surface_get_width (surface),
+                  meta_wayland_surface_get_height (surface),
+                  g_type_name_from_instance ((GTypeInstance *) surface->role));
+    }
+  else
+    {
+      meta_topic (META_DEBUG_WAYLAND, "Applying state of orphaned surface");
     }
 
   state->derived.surface_size_changed =
@@ -883,11 +1012,35 @@ meta_wayland_surface_apply_state (MetaWaylandSurface      *surface,
         surface->opaque_region = mtk_region_ref (state->opaque_region);
     }
 
+  if (state->background_blur_region_set)
+    {
+      g_clear_pointer (&surface->background_blur_region, mtk_region_unref);
+      if (state->background_blur_region)
+        surface->background_blur_region =
+          mtk_region_ref (state->background_blur_region);
+    }
+
   if (state->input_region_set)
     {
       g_clear_pointer (&surface->input_region, mtk_region_unref);
+
       if (state->input_region)
-        surface->input_region = mtk_region_ref (state->input_region);
+        {
+          if (meta_wayland_surface_is_xwayland (surface) &&
+              surface->applied_state.scale > 1)
+            {
+              /* Compensate for rootless Xwayland always calculating region based
+               * on buffer scale 1
+               */
+              surface->input_region =
+                mtk_region_downscale (state->input_region,
+                                      surface->applied_state.scale);
+            }
+          else
+            {
+              surface->input_region = mtk_region_ref (state->input_region);
+            }
+        }
     }
 
   if (state->has_new_color_state)
@@ -1026,7 +1179,6 @@ meta_wayland_surface_commit (MetaWaylandSurface *surface)
       if (release_point)
         g_ptr_array_add (buffer->release_points, g_object_ref (release_point));
 
-      g_object_ref (buffer);
       meta_wayland_buffer_inc_use_count (buffer);
     }
   else if (pending->newly_attached)
@@ -1071,6 +1223,18 @@ meta_wayland_surface_commit (MetaWaylandSurface *surface)
             }
         }
     }
+
+  if (pending->has_new_premult)
+    surface->committed_state.premult = pending->premult;
+
+  if (pending->has_new_coeffs)
+    surface->committed_state.coeffs = pending->coeffs;
+
+  if (pending->has_new_chroma_loc)
+    surface->committed_state.chroma_loc = pending->chroma_loc;
+
+  if (!meta_wayland_color_representation_commit_check (surface))
+    return;
 
   if (meta_wayland_surface_is_synchronized (surface))
     {
@@ -1157,7 +1321,7 @@ wl_surface_attach (struct wl_client   *client,
     }
 
   pending->newly_attached = TRUE;
-  pending->buffer = buffer;
+  g_set_object (&pending->buffer, buffer);
 
   if (buffer)
     {
@@ -1600,6 +1764,7 @@ meta_wayland_surface_dispose (GObject *object)
 
   g_clear_pointer (&surface->opaque_region, mtk_region_unref);
   g_clear_pointer (&surface->input_region, mtk_region_unref);
+  g_clear_pointer (&surface->background_blur_region, mtk_region_unref);
 
   meta_wayland_compositor_remove_frame_callback_surface (compositor, surface);
   meta_wayland_compositor_remove_presentation_feedback_surface (compositor,
@@ -1636,6 +1801,9 @@ meta_wayland_surface_dispose (GObject *object)
                            surface);
       surface->main_monitor = NULL;
     }
+
+  g_clear_object (&surface->client);
+  g_clear_object (&surface->color_state);
 
   G_OBJECT_CLASS (meta_wayland_surface_parent_class)->dispose (object);
 }
@@ -1680,6 +1848,7 @@ meta_wayland_surface_create (MetaWaylandCompositor *compositor,
   MetaWaylandSurface *surface = g_object_new (META_TYPE_WAYLAND_SURFACE, NULL);
   int surface_version;
 
+  g_set_object (&surface->client, meta_get_wayland_client (client));
   surface->compositor = compositor;
   surface->applied_state.scale = 1;
   surface->committed_state.scale = 1;
@@ -1712,12 +1881,12 @@ gboolean
 meta_wayland_surface_begin_grab_op (MetaWaylandSurface   *surface,
                                     MetaWaylandSeat      *seat,
                                     MetaGrabOp            grab_op,
-                                    ClutterInputDevice   *device,
-                                    ClutterEventSequence *sequence,
+                                    ClutterSprite        *sprite,
                                     gfloat                x,
                                     gfloat                y)
 {
   MetaWindow *window = meta_wayland_surface_get_window (surface);
+  MetaDisplay *display = meta_window_get_display (window);
 
   if (grab_op == META_GRAB_OP_NONE)
     return FALSE;
@@ -1727,8 +1896,8 @@ meta_wayland_surface_begin_grab_op (MetaWaylandSurface   *surface,
      being moved/resized via a SSD event. */
   return meta_window_begin_grab_op (window,
                                     grab_op,
-                                    device, sequence,
-                                    meta_display_get_current_time_roundtrip (window->display),
+                                    sprite,
+                                    meta_display_get_current_time_roundtrip (display),
                                     &GRAPHENE_POINT_INIT (x, y));
 }
 
@@ -2335,6 +2504,9 @@ meta_wayland_surface_notify_geometry_changed (MetaWaylandSurface *surface)
 int
 meta_wayland_surface_get_width (MetaWaylandSurface *surface)
 {
+  if (!surface->buffer)
+    return 0;
+
   if (surface->viewport.has_dst_size)
     {
       return surface->viewport.dst_width;
@@ -2359,6 +2531,9 @@ meta_wayland_surface_get_width (MetaWaylandSurface *surface)
 int
 meta_wayland_surface_get_height (MetaWaylandSurface *surface)
 {
+  if (!surface->buffer)
+    return 0;
+
   if (surface->viewport.has_dst_size)
     {
       return surface->viewport.dst_height;
@@ -2467,7 +2642,16 @@ meta_wayland_surface_try_acquire_scanout (MetaWaylandSurface *surface,
 
   if (surface->viewport.has_src_rect)
     {
+      int buffer_scale = surface->applied_state.scale;
+
       src_rect = surface->viewport.src_rect;
+
+      /* Convert to buffer coordinates */
+      src_rect.origin.x *= buffer_scale;
+      src_rect.origin.y *= buffer_scale;
+      src_rect.size.width *= buffer_scale;
+      src_rect.size.height *= buffer_scale;
+
       src_rect_ptr = &src_rect;
     }
 
@@ -2676,4 +2860,27 @@ gboolean
 meta_wayland_surface_has_initial_commit (MetaWaylandSurface *surface)
 {
   return surface->committed_state.is_valid;
+}
+
+MetaWaylandClient *
+meta_wayland_surface_get_client (MetaWaylandSurface *surface)
+{
+  return surface->client;
+}
+
+void
+meta_wayland_surface_queue_flush_frame_callbacks (MetaWaylandSurface *surface)
+{
+  surface->flush_frame_callbacks = TRUE;
+}
+
+gboolean
+meta_wayland_surface_flush_frame_callbacks (MetaWaylandSurface *surface)
+{
+  gboolean flush_frame_callbacks;
+
+  flush_frame_callbacks = surface->flush_frame_callbacks;
+  surface->flush_frame_callbacks = FALSE;
+
+  return flush_frame_callbacks;
 }

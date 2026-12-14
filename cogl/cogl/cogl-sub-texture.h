@@ -59,7 +59,7 @@ typedef struct _CoglSubTextureClass CoglSubTextureClass;
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (CoglSubTexture, g_object_unref)
 
 COGL_EXPORT
-GType               cogl_sub_texture_get_type       (void) G_GNUC_CONST;
+GType               cogl_sub_texture_get_type       (void);
 /**
  * cogl_sub_texture_new:
  * @ctx: A #CoglContext pointer
@@ -95,19 +95,5 @@ cogl_sub_texture_new (CoglContext *ctx,
                       int sub_y,
                       int sub_width,
                       int sub_height);
-
-/**
- * cogl_sub_texture_get_parent:
- * @sub_texture: A pointer to a #CoglSubTexture
- *
- * Retrieves the parent texture that @sub_texture derives its content
- * from.  This is the texture that was passed to
- * cogl_sub_texture_new() as the parent_texture argument.
- *
- * Return value: (transfer none): The parent texture that @sub_texture
- *               derives its content from.
- */
-COGL_EXPORT CoglTexture *
-cogl_sub_texture_get_parent (CoglSubTexture *sub_texture);
 
 G_END_DECLS

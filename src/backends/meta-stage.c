@@ -36,17 +36,24 @@ struct _MetaStageWatch
   gpointer user_data;
 };
 
+struct _MetaStageRedrawClipFilter
+{
+  MetaStage *stage;
+  MetaStageRedrawClipFilterFunc filter_func;
+  gpointer user_data;
+  GDestroyNotify destroy_notify;
+};
+
 typedef struct _MetaOverlayViewState
 {
   graphene_rect_t painted_rect;
   gboolean has_painted_rect;
+  gboolean is_visible;
 } MetaOverlayViewState;
 
 struct _MetaOverlay
 {
   MetaStage *stage;
-
-  gboolean is_visible;
 
   CoglPipeline *pipeline;
   CoglTexture *texture;
@@ -64,6 +71,8 @@ struct _MetaStage
   MetaBackend *backend;
 
   GPtrArray *watchers[META_N_WATCH_MODES];
+
+  GList *redraw_clip_filters;
 
   GList *overlays;
 };
@@ -94,6 +103,15 @@ meta_overlay_free (MetaOverlay *overlay)
   g_hash_table_unref (overlay->view_states);
 
   g_free (overlay);
+}
+
+static void
+meta_stage_redraw_clip_filter_free (MetaStageRedrawClipFilter *filter)
+{
+  if (filter->destroy_notify)
+    filter->destroy_notify (filter->user_data);
+
+  g_free (filter);
 }
 
 static void
@@ -158,15 +176,28 @@ meta_overlay_paint (MetaOverlay         *overlay,
   ClutterStageView *view;
   MetaOverlayViewState *view_state = NULL;
   CoglFramebuffer *framebuffer;
+  gboolean should_paint_any, should_paint;
 
   view = clutter_paint_context_get_stage_view (paint_context);
   if (view)
     view_state = ensure_view_state (overlay, view);
 
-  if ((!overlay->texture ||
-       !overlay->is_visible) &&
-      !(clutter_paint_context_get_paint_flags (paint_context) &
-        CLUTTER_PAINT_FLAG_FORCE_CURSORS))
+  should_paint_any =
+    !(clutter_paint_context_get_paint_flags (paint_context) &
+      CLUTTER_PAINT_FLAG_NO_CURSORS);
+  if (should_paint_any)
+    {
+      should_paint =
+        (overlay->texture && view_state && view_state->is_visible) ||
+        (clutter_paint_context_get_paint_flags (paint_context) &
+         CLUTTER_PAINT_FLAG_FORCE_CURSORS);
+    }
+  else
+    {
+      should_paint = FALSE;
+    }
+
+  if (!should_paint)
     {
       if (view_state)
         view_state->has_painted_rect = FALSE;
@@ -206,6 +237,9 @@ meta_stage_finalize (GObject *object)
 
   for (i = 0; i < META_N_WATCH_MODES; i++)
     g_clear_pointer (&stage->watchers[i], g_ptr_array_unref);
+
+  g_clear_list (&stage->redraw_clip_filters,
+                (GDestroyNotify) meta_stage_redraw_clip_filter_free);
 
   G_OBJECT_CLASS (meta_stage_parent_class)->finalize (object);
 }
@@ -250,8 +284,10 @@ meta_stage_skipped_paint (ClutterStage     *stage,
                           ClutterFrame     *frame)
 {
   MetaStage *meta_stage = META_STAGE (stage);
+  g_autoptr (MtkRegion) redraw_clip = NULL;
 
-  notify_watchers_for_mode (meta_stage, view, NULL, frame,
+  redraw_clip = mtk_region_create ();
+  notify_watchers_for_mode (meta_stage, view, redraw_clip, frame,
                             META_STAGE_WATCH_SKIPPED_PAINT);
 }
 
@@ -275,27 +311,7 @@ meta_stage_paint (ClutterActor        *actor,
                                 META_STAGE_WATCH_AFTER_ACTOR_PAINT);
     }
 
-  if ((clutter_paint_context_get_paint_flags (paint_context) &
-       CLUTTER_PAINT_FLAG_FORCE_CURSORS))
-    {
-      MetaCursorTracker *cursor_tracker =
-        meta_backend_get_cursor_tracker (stage->backend);
-
-      meta_cursor_tracker_track_position (cursor_tracker);
-    }
-
-  if (!(clutter_paint_context_get_paint_flags (paint_context) &
-        CLUTTER_PAINT_FLAG_NO_CURSORS))
-    g_list_foreach (stage->overlays, (GFunc) meta_overlay_paint, paint_context);
-
-  if ((clutter_paint_context_get_paint_flags (paint_context) &
-       CLUTTER_PAINT_FLAG_FORCE_CURSORS))
-    {
-      MetaCursorTracker *cursor_tracker =
-        meta_backend_get_cursor_tracker (stage->backend);
-
-      meta_cursor_tracker_untrack_position (cursor_tracker);
-    }
+  g_list_foreach (stage->overlays, (GFunc) meta_overlay_paint, paint_context);
 
   if (view)
     {
@@ -364,12 +380,9 @@ meta_stage_init (MetaStage *stage)
   for (i = 0; i < META_N_WATCH_MODES; i++)
     stage->watchers[i] = g_ptr_array_new_with_free_func (g_free);
 
-  if (meta_is_wayland_compositor ())
-    {
-      g_signal_connect (stage,
-                        "notify::key-focus",
-                        G_CALLBACK (key_focus_actor_changed), NULL);
-    }
+  g_signal_connect (stage,
+                    "notify::key-focus",
+                    G_CALLBACK (key_focus_actor_changed), NULL);
 }
 
 ClutterActor *
@@ -444,7 +457,7 @@ queue_redraw_for_cursor_overlay (MetaStage   *stage,
           intersect_and_queue_redraw (view, &clip);
         }
 
-      if (overlay->is_visible &&
+      if (view_state->is_visible &&
           overlay->texture &&
           !(clutter_stage_view_get_default_paint_flags (view) &
             CLUTTER_PAINT_FLAG_NO_CURSORS) &&
@@ -494,15 +507,33 @@ meta_stage_update_cursor_overlay (MetaStage               *stage,
   queue_redraw_for_cursor_overlay (stage, overlay);
 }
 
+/**
+ * meta_overlay_set_view_visible:
+ *
+ * Sets whether the overlay is visible on @view. Queuing the redraw is left to
+ * the caller, so that a transition affecting several views costs one sweep
+ * over the stage rather than one per view.
+ */
 void
-meta_overlay_set_visible (MetaOverlay *overlay,
-                          gboolean     is_visible)
+meta_overlay_set_view_visible (MetaOverlay      *overlay,
+                               ClutterStageView *view,
+                               gboolean          is_visible)
 {
-  if (overlay->is_visible == is_visible)
-    return;
+  MetaOverlayViewState *view_state;
 
-  overlay->is_visible = is_visible;
-  queue_redraw_for_cursor_overlay (overlay->stage, overlay);
+  view_state = ensure_view_state (overlay, view);
+  view_state->is_visible = is_visible;
+}
+
+gboolean
+meta_overlay_get_view_visible (MetaOverlay      *overlay,
+                               ClutterStageView *view)
+{
+  MetaOverlayViewState *view_state;
+
+  view_state = get_view_state (overlay, view);
+
+  return view_state && view_state->is_visible;
 }
 
 MetaStageWatch *
@@ -544,6 +575,75 @@ meta_stage_remove_watch (MetaStage      *stage,
     }
 
   g_assert (removed);
+}
+
+MetaStageRedrawClipFilter *
+meta_stage_add_redraw_clip_filter (MetaStage                     *stage,
+                                   MetaStageRedrawClipFilterFunc  filter_func,
+                                   gpointer                       user_data,
+                                   GDestroyNotify                 destroy_notify)
+{
+  MetaStageRedrawClipFilter *filter;
+
+  g_return_val_if_fail (META_IS_STAGE (stage), NULL);
+  g_return_val_if_fail (filter_func != NULL, NULL);
+
+  filter = g_new0 (MetaStageRedrawClipFilter, 1);
+  filter->stage = stage;
+  filter->filter_func = filter_func;
+  filter->user_data = user_data;
+  filter->destroy_notify = destroy_notify;
+
+  stage->redraw_clip_filters = g_list_prepend (stage->redraw_clip_filters,
+                                               filter);
+
+  return filter;
+}
+
+void
+meta_stage_remove_redraw_clip_filter (MetaStageRedrawClipFilter *filter)
+{
+  MetaStage *stage;
+  GList *link;
+
+  stage = filter->stage;
+  link = g_list_find (stage->redraw_clip_filters, filter);
+  g_return_if_fail (link != NULL);
+
+  stage->redraw_clip_filters =
+    g_list_delete_link (stage->redraw_clip_filters, link);
+
+  meta_stage_redraw_clip_filter_free (filter);
+}
+
+void
+meta_stage_apply_redraw_clip_filters (MetaStage        *stage,
+                                      ClutterStageView *stage_view,
+                                      MtkRegion        *redraw_clip)
+{
+  gboolean changed;
+
+  g_return_if_fail (META_IS_STAGE (stage));
+  g_return_if_fail (CLUTTER_IS_STAGE_VIEW (stage_view));
+
+  if (!stage->redraw_clip_filters)
+    return;
+
+  do
+    {
+      changed = FALSE;
+
+      for (GList *l = stage->redraw_clip_filters; l; l = l->next)
+        {
+          MetaStageRedrawClipFilter *filter = l->data;
+
+          changed |= filter->filter_func (stage,
+                                          stage_view,
+                                          redraw_clip,
+                                          filter->user_data);
+        }
+    }
+  while (changed);
 }
 
 void

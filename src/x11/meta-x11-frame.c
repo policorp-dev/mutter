@@ -23,13 +23,11 @@
 
 #include "config.h"
 
-#include "backends/x11/meta-backend-x11.h"
 #include "compositor/compositor-private.h"
 #include "core/bell.h"
 #include "mtk/mtk-x11.h"
 #include "x11/meta-x11-display-private.h"
 #include "x11/meta-x11-frame.h"
-#include "x11/meta-x11-keybindings-private.h"
 #include "x11/window-props.h"
 #include "x11/window-x11-private.h"
 
@@ -199,9 +197,6 @@ meta_window_x11_set_frame_xwindow (MetaWindow *window,
   XMapWindow (x11_display->xdisplay, priv->frame->xwindow);
   mtk_x11_error_trap_pop (x11_display->xdisplay);
 
-  /* Move keybindings to frame instead of window */
-  meta_window_grab_keys (window);
-
   /* Even though the property was already set, notify
    * on it so other bits of the machinery catch up
    * on the new frame.
@@ -290,9 +285,6 @@ meta_window_destroy_frame (MetaWindow *window)
 
   meta_x11_display_unregister_x_window (x11_display, frame->xwindow);
 
-  /* Move keybindings to window instead of frame */
-  meta_window_grab_keys (window);
-
   /* Put our state back where it should be */
   if (!window->unmanaging)
     meta_compositor_sync_updates_frozen (window->display->compositor, window);
@@ -340,18 +332,16 @@ meta_frame_query_borders (MetaFrame        *frame,
     {
       int left, right, top, bottom;
 
-      meta_window_protocol_to_stage_point (window,
-                                           ((long *) data)[0],
-                                           ((long *) data)[1],
-                                           &left,
-                                           &right,
-                                           MTK_ROUNDING_STRATEGY_GROW);
-      meta_window_protocol_to_stage_point (window,
-                                           ((long *) data)[2],
-                                           ((long *) data)[3],
-                                           &top,
-                                           &bottom,
-                                           MTK_ROUNDING_STRATEGY_GROW);
+      meta_window_protocol_to_stage_size (window,
+                                          ((long *) data)[0],
+                                          ((long *) data)[1],
+                                          &left,
+                                          &right);
+      meta_window_protocol_to_stage_size (window,
+                                          ((long *) data)[2],
+                                          ((long *) data)[3],
+                                          &top,
+                                          &bottom);
 
       borders->invisible.left = left;
       borders->invisible.right = right;
@@ -381,18 +371,16 @@ meta_frame_query_borders (MetaFrame        *frame,
     {
       int left, right, top, bottom;
 
-      meta_window_protocol_to_stage_point (window,
-                                           ((long *) data)[0],
-                                           ((long *) data)[1],
-                                           &left,
-                                           &right,
-                                           MTK_ROUNDING_STRATEGY_GROW);
-      meta_window_protocol_to_stage_point (window,
-                                           ((long *) data)[2],
-                                           ((long *) data)[3],
-                                           &top,
-                                           &bottom,
-                                           MTK_ROUNDING_STRATEGY_GROW);
+      meta_window_protocol_to_stage_size (window,
+                                          ((long *) data)[0],
+                                          ((long *) data)[1],
+                                          &left,
+                                          &right);
+      meta_window_protocol_to_stage_size (window,
+                                          ((long *) data)[2],
+                                          ((long *) data)[3],
+                                          &top,
+                                          &bottom);
       borders->visible.left = left;
       borders->visible.right = right;
       borders->visible.top = top;

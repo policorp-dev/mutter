@@ -23,12 +23,13 @@
 
 #include "compositor/compositor-private.h"
 #include "compositor/edge-resistance.h"
+#include "core/meta-window-config-private.h"
 #include "core/window-private.h"
 #include "meta/meta-enum-types.h"
+#include "mtk/mtk.h"
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
 #include "x11/meta-x11-frame.h"
-#include "x11/meta-x11-keybindings-private.h"
 #include "x11/window-x11.h"
 #endif
 
@@ -55,17 +56,16 @@ struct _MetaWindowDrag {
   MetaWindow *effective_grab_window;
   MetaGrabOp grab_op;
   ClutterGrab *grab;
+  gboolean is_ending;
 
   graphene_point_t pos_hint;
 
-  ClutterInputDevice *leading_device;
-  ClutterEventSequence *leading_touch_sequence;
+  ClutterSprite *leading_sprite;
   double anchor_rel_x;
   double anchor_rel_y;
   int anchor_root_x;
   int anchor_root_y;
-  MetaTileMode tile_mode;
-  int tile_monitor_number;
+  MetaWindowConfig *initial_window_config;
   int latest_motion_x;
   int latest_motion_y;
   MtkRectangle initial_window_pos;
@@ -75,13 +75,16 @@ struct _MetaWindowDrag {
   unsigned int move_resize_later_id;
   /* if TRUE, window was maximized at start of current grab op */
   gboolean shaken_loose;
+  int target_monitor_number;
+
+  MtkRectangle drag_rect;
 
   gulong unmanaged_id;
   gulong size_changed_id;
 
   guint tile_preview_timeout_id;
-  guint preview_tile_mode : 2;
-  guint pos_hint_set : 1;
+  MetaTileMode preview_tile_mode;
+  gboolean pos_hint_set;
 };
 
 G_DEFINE_FINAL_TYPE (MetaWindowDrag, meta_window_drag, G_TYPE_OBJECT)
@@ -147,15 +150,15 @@ update_tile_preview (MetaWindowDrag *window_drag,
         return;
 
       window_drag->tile_preview_timeout_id =
-        g_timeout_add (TILE_PREVIEW_TIMEOUT_MS,
-                       (GSourceFunc) update_tile_preview_timeout,
-                       window_drag);
-      g_source_set_name_by_id (window_drag->tile_preview_timeout_id,
-                               "[mutter] meta_display_update_tile_preview_timeout");
+        mtk_timeout_add (TILE_PREVIEW_TIMEOUT_MS,
+                         (GSourceFunc) update_tile_preview_timeout,
+                         window_drag);
+      mtk_source_set_name_by_id (window_drag->tile_preview_timeout_id,
+                                 "[mutter] meta_display_update_tile_preview_timeout");
     }
   else
     {
-      g_clear_handle_id (&window_drag->tile_preview_timeout_id, g_source_remove);
+      g_clear_handle_id (&window_drag->tile_preview_timeout_id, mtk_source_remove);
 
       update_tile_preview_timeout ((gpointer) window_drag);
     }
@@ -166,7 +169,7 @@ hide_tile_preview (MetaWindowDrag *window_drag)
 {
   MetaWindow *window;
 
-  g_clear_handle_id (&window_drag->tile_preview_timeout_id, g_source_remove);
+  g_clear_handle_id (&window_drag->tile_preview_timeout_id, mtk_source_remove);
 
   window_drag->preview_tile_mode = META_TILE_NONE;
   window = meta_window_drag_get_window (window_drag);
@@ -175,13 +178,23 @@ hide_tile_preview (MetaWindowDrag *window_drag)
 }
 
 static void
-meta_window_drag_finalize (GObject *object)
+meta_window_drag_dispose (GObject *object)
 {
   MetaWindowDrag *window_drag = META_WINDOW_DRAG (object);
 
   hide_tile_preview (window_drag);
   if (window_drag->grab)
     g_clear_object (&window_drag->grab);
+  g_clear_object (&window_drag->initial_window_config);
+
+  G_OBJECT_CLASS (meta_window_drag_parent_class)->dispose (object);
+}
+
+static void
+meta_window_drag_finalize (GObject *object)
+{
+  MetaWindowDrag *window_drag = META_WINDOW_DRAG (object);
+
   g_clear_object (&window_drag->effective_grab_window);
 
   G_OBJECT_CLASS (meta_window_drag_parent_class)->finalize (object);
@@ -236,6 +249,7 @@ meta_window_drag_class_init (MetaWindowDragClass *klass)
 {
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
 
+  object_class->dispose = meta_window_drag_dispose;
   object_class->finalize = meta_window_drag_finalize;
   object_class->set_property = meta_window_drag_set_property;
   object_class->get_property = meta_window_drag_get_property;
@@ -265,6 +279,7 @@ meta_window_drag_class_init (MetaWindowDragClass *klass)
 static void
 meta_window_drag_init (MetaWindowDrag *window_drag)
 {
+  window_drag->target_monitor_number = -1;
 }
 
 MetaWindowDrag *
@@ -294,7 +309,7 @@ clear_move_resize_later (MetaWindowDrag *window_drag)
     }
 }
 
-static MetaCursor
+static ClutterCursorType
 meta_cursor_for_grab_op (MetaGrabOp op)
 {
   op &= ~(META_GRAB_OP_WINDOW_FLAG_UNCONSTRAINED);
@@ -303,60 +318,67 @@ meta_cursor_for_grab_op (MetaGrabOp op)
     {
     case META_GRAB_OP_RESIZING_SE:
     case META_GRAB_OP_KEYBOARD_RESIZING_SE:
-      return META_CURSOR_SE_RESIZE;
+      return CLUTTER_CURSOR_SE_RESIZE;
       break;
     case META_GRAB_OP_RESIZING_S:
     case META_GRAB_OP_KEYBOARD_RESIZING_S:
-      return META_CURSOR_S_RESIZE;
+      return CLUTTER_CURSOR_S_RESIZE;
       break;
     case META_GRAB_OP_RESIZING_SW:
     case META_GRAB_OP_KEYBOARD_RESIZING_SW:
-      return META_CURSOR_SW_RESIZE;
+      return CLUTTER_CURSOR_SW_RESIZE;
       break;
     case META_GRAB_OP_RESIZING_N:
     case META_GRAB_OP_KEYBOARD_RESIZING_N:
-      return META_CURSOR_N_RESIZE;
+      return CLUTTER_CURSOR_N_RESIZE;
       break;
     case META_GRAB_OP_RESIZING_NE:
     case META_GRAB_OP_KEYBOARD_RESIZING_NE:
-      return META_CURSOR_NE_RESIZE;
+      return CLUTTER_CURSOR_NE_RESIZE;
       break;
     case META_GRAB_OP_RESIZING_NW:
     case META_GRAB_OP_KEYBOARD_RESIZING_NW:
-      return META_CURSOR_NW_RESIZE;
+      return CLUTTER_CURSOR_NW_RESIZE;
       break;
     case META_GRAB_OP_RESIZING_W:
     case META_GRAB_OP_KEYBOARD_RESIZING_W:
-      return META_CURSOR_W_RESIZE;
+      return CLUTTER_CURSOR_W_RESIZE;
       break;
     case META_GRAB_OP_RESIZING_E:
     case META_GRAB_OP_KEYBOARD_RESIZING_E:
-      return META_CURSOR_E_RESIZE;
+      return CLUTTER_CURSOR_E_RESIZE;
       break;
     case META_GRAB_OP_MOVING:
-      return META_CURSOR_DEFAULT;
+      return CLUTTER_CURSOR_DEFAULT;
       break;
     case META_GRAB_OP_KEYBOARD_MOVING:
     case META_GRAB_OP_KEYBOARD_RESIZING_UNKNOWN:
-      return META_CURSOR_MOVE;
+      return CLUTTER_CURSOR_MOVE;
       break;
     default:
       break;
     }
 
-  return META_CURSOR_DEFAULT;
+  return CLUTTER_CURSOR_DEFAULT;
 }
 
 static void
 meta_window_drag_update_cursor (MetaWindowDrag *window_drag)
 {
-  MetaDisplay *display;
-  MetaCursor cursor;
+  MetaDisplay *display =
+    meta_window_get_display (window_drag->effective_grab_window);
+  MetaContext *context = meta_display_get_context (display);
+  MetaBackend *backend = meta_context_get_backend (context);
+  ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+  ClutterCursorType cursor;
+  ClutterActor *grab_actor;
 
   display = meta_window_get_display (window_drag->effective_grab_window);
 
   cursor = meta_cursor_for_grab_op (window_drag->grab_op);
-  meta_display_set_cursor (display, cursor);
+  grab_actor = clutter_stage_get_grab_actor (stage);
+  clutter_actor_set_cursor_type (grab_actor, cursor);
+  clutter_sprite_invalidate_cursor (window_drag->leading_sprite);
 }
 
 void
@@ -370,6 +392,8 @@ meta_window_drag_end (MetaWindowDrag *window_drag)
               "Ending grab op %u", grab_op);
 
   g_assert (grab_window != NULL);
+
+  window_drag->is_ending = TRUE;
 
   /* Clear out the edge cache */
   meta_window_drag_update_edges (window_drag);
@@ -391,14 +415,6 @@ meta_window_drag_end (MetaWindowDrag *window_drag)
 
   g_clear_signal_handler (&window_drag->unmanaged_id, grab_window);
   g_clear_signal_handler (&window_drag->size_changed_id, grab_window);
-
-  meta_topic (META_DEBUG_WINDOW_OPS,
-              "Restoring passive key grabs on %s", grab_window->desc);
-#ifdef HAVE_X11
-  meta_window_grab_keys (grab_window);
-#endif
-
-  meta_display_set_cursor (display, META_CURSOR_DEFAULT);
 
   clear_move_resize_later (window_drag);
 
@@ -436,7 +452,7 @@ warp_grab_pointer (MetaWindowDrag *window_drag,
                    int            *x,
                    int            *y)
 {
-  MtkRectangle rect;
+  MtkRectangle rect = window_drag->drag_rect;
   MtkRectangle display_rect = { 0 };
   MetaDisplay *display = window->display;
   MetaCompositor *compositor = meta_display_get_compositor (display);
@@ -451,8 +467,6 @@ warp_grab_pointer (MetaWindowDrag *window_drag,
 
   /* We may not have done begin_grab_op yet, i.e. may not be in a grab
    */
-
-  meta_window_get_frame_rect (window, &rect);
 
   if (grab_op & META_GRAB_OP_WINDOW_DIR_WEST)
     *x = 0;
@@ -556,26 +570,34 @@ process_mouse_move_resize_grab (MetaWindowDrag  *window_drag,
 
   if (clutter_event_get_key_symbol ((ClutterEvent *) event) == CLUTTER_KEY_Escape)
     {
-      MetaTileMode tile_mode;
+      MetaWindowConfig *initial_window_config =
+        window_drag->initial_window_config;
+      MetaTileMode initial_tile_mode;
+      int tile_monitor_number;
 
       /* Hide the tiling preview if necessary */
       if (window_drag->preview_tile_mode != META_TILE_NONE)
         hide_tile_preview (window_drag);
 
       /* Restore the original tile mode */
-      tile_mode = window_drag->tile_mode;
-      window->tile_monitor_number = window_drag->tile_monitor_number;
+      initial_tile_mode = meta_window_config_get_tile_mode (initial_window_config);
+      tile_monitor_number =
+        meta_window_config_get_tile_monitor_number (initial_window_config);
+      meta_window_config_set_tile_monitor_number (window->config,
+                                                  tile_monitor_number);
 
       /* End move or resize and restore to original state.  If the
        * window was a maximized window that had been "shaken loose" we
        * need to remaximize it.  In normal cases, we need to do a
        * moveresize now to get the position back to the original.
        */
-      if (window_drag->shaken_loose || tile_mode == META_TILE_MAXIMIZED)
-        meta_window_maximize (window, META_MAXIMIZE_BOTH);
-      else if (tile_mode != META_TILE_NONE)
+      if (window_drag->shaken_loose ||
+          meta_window_config_is_maximized (initial_window_config) ||
+          initial_tile_mode == META_TILE_MAXIMIZED)
+        meta_window_maximize (window);
+      else if (initial_tile_mode != META_TILE_NONE)
         meta_window_restore_tile (window,
-                                  tile_mode,
+                                  initial_tile_mode,
                                   window_drag->initial_window_pos.width,
                                   window_drag->initial_window_pos.height);
       else
@@ -640,20 +662,27 @@ process_keyboard_move_grab (MetaWindowDrag  *window_drag,
 
   if (keyval == CLUTTER_KEY_Escape)
     {
+      meta_topic (META_DEBUG_KEYBINDINGS, "Cancelling keyboard resize drag");
+
       /* End move and restore to original state.  If the window was a
        * maximized window that had been "shaken loose" we need to
        * remaximize it.  In normal cases, we need to do a moveresize
        * now to get the position back to the original.
        */
       if (window_drag->shaken_loose)
-        meta_window_maximize (window, META_MAXIMIZE_BOTH);
+        {
+          meta_window_maximize (window);
+        }
       else
-        meta_window_move_resize_frame (window_drag->effective_grab_window,
-                                       TRUE,
-                                       window_drag->initial_window_pos.x,
-                                       window_drag->initial_window_pos.y,
-                                       window_drag->initial_window_pos.width,
-                                       window_drag->initial_window_pos.height);
+        {
+          meta_window_move_resize_frame (window_drag->effective_grab_window,
+                                         TRUE,
+                                         window_drag->initial_window_pos.x,
+                                         window_drag->initial_window_pos.y,
+                                         window_drag->initial_window_pos.width,
+                                         window_drag->initial_window_pos.height);
+          window_drag->drag_rect = window_drag->initial_window_pos;
+        }
     }
 
   /* When moving by increments, we still snap to edges if the move
@@ -712,6 +741,9 @@ process_keyboard_move_grab (MetaWindowDrag  *window_drag,
                                                  flags);
 
       meta_window_move_frame (window, TRUE, x, y);
+      window_drag->drag_rect.x = x;
+      window_drag->drag_rect.y = y;
+
       update_keyboard_move (window_drag);
     }
 
@@ -847,6 +879,57 @@ process_keyboard_resize_grab_op_change (MetaWindowDrag  *window_drag,
   return FALSE;
 }
 
+static void
+adjust_size_for_tile_match (MetaWindow *window,
+                            int        *new_width,
+                            int        *new_height)
+{
+  MtkRectangle work_area, rect;
+  MetaWindow *tile_match = meta_window_config_get_tile_match (window->config);
+  int tile_monitor_number;
+
+  if (!meta_window_is_tiled_side_by_side (window) || !tile_match)
+    return;
+
+  tile_monitor_number =
+    meta_window_config_get_tile_monitor_number (window->config);
+  meta_window_get_work_area_for_monitor (window, tile_monitor_number,
+                                         &work_area);
+
+  /* Make sure the resize does not break minimum sizes */
+  rect = work_area;
+  rect.width = *new_width;
+
+  meta_window_frame_rect_to_client_rect (window, &rect, &rect);
+  *new_width += MAX (0, window->size_hints.min_width - rect.width);
+
+  /* Make sure we're not resizing the tile match below its min width */
+  rect = work_area;
+  rect.width = work_area.width - *new_width;
+
+  meta_window_frame_rect_to_client_rect (tile_match, &rect, &rect);
+  *new_width -= MAX (0, tile_match->size_hints.min_width - rect.width);
+}
+
+static void
+resize_window_frame (MetaWindowDrag *window_drag,
+                     MetaWindow     *window,
+                     int             width,
+                     int             height)
+{
+  MtkRectangle rect = MTK_RECTANGLE_INIT (0, 0, width, height);
+
+  adjust_size_for_tile_match (window, &rect.width, &rect.height);
+  meta_window_update_tile_fraction (window, rect.width, rect.height);
+  meta_window_move_resize_internal (window,
+                                    (META_MOVE_RESIZE_USER_ACTION |
+                                     META_MOVE_RESIZE_RESIZE_ACTION |
+                                     META_MOVE_RESIZE_CONSTRAIN),
+                                    META_PLACE_FLAG_NONE,
+                                    rect,
+                                    &window_drag->drag_rect);
+}
+
 static gboolean
 process_keyboard_resize_grab (MetaWindowDrag  *window_drag,
                               MetaWindow      *window,
@@ -884,6 +967,7 @@ process_keyboard_resize_grab (MetaWindowDrag  *window_drag,
                                      window_drag->initial_window_pos.y,
                                      window_drag->initial_window_pos.width,
                                      window_drag->initial_window_pos.height);
+      window_drag->drag_rect = window_drag->initial_window_pos;
 
       return FALSE;
     }
@@ -1078,10 +1162,7 @@ process_keyboard_resize_grab (MetaWindowDrag  *window_drag,
                                                    gravity,
                                                    flags);
 
-      meta_window_resize_frame (window,
-				TRUE,
-				width,
-				height);
+      resize_window_frame (window_drag, window, width, height);
 
       update_keyboard_resize (window_drag, FALSE);
     }
@@ -1181,7 +1262,65 @@ update_move_maybe_tile (MetaWindowDrag *window_drag,
     window_drag->preview_tile_mode = META_TILE_NONE;
 
   if (window_drag->preview_tile_mode != META_TILE_NONE)
-    window->tile_monitor_number = logical_monitor->number;
+    {
+      meta_window_config_set_tile_monitor_number (window->config,
+                                                  logical_monitor->number);
+    }
+}
+
+static void
+calculate_window_position (MetaWindowDrag          *window_drag,
+                           MetaEdgeResistanceFlags  flags,
+                           int                      window_width,
+                           int                      window_height,
+                           int                      motion_x,
+                           int                      motion_y,
+                           int                     *out_x,
+                           int                     *out_y)
+{
+  MetaWindow *window;
+  MtkRectangle frame_rect;
+  int new_x, new_y;
+
+  window = window_drag->effective_grab_window;
+  g_assert (window);
+
+  meta_window_get_frame_rect (window, &frame_rect);
+  new_x = (int) (motion_x - (window_width * window_drag->anchor_rel_x));
+  new_y = (int) (motion_y - (window_height * window_drag->anchor_rel_y));
+
+  /* Don't allow movement in the maximized directions or while tiled */
+  if (meta_window_config_is_maximized_horizontally (window->config) ||
+      meta_window_is_tiled_side_by_side (window))
+    new_x = frame_rect.x;
+  if (meta_window_config_is_maximized_vertically (window->config))
+    new_y = frame_rect.y;
+
+  /* Do any edge resistance/snapping */
+  meta_window_drag_edge_resistance_for_move (window_drag,
+                                             &new_x,
+                                             &new_y,
+                                             flags);
+
+  *out_x = new_x;
+  *out_y = new_y;
+}
+
+void
+meta_window_drag_calculate_window_position (MetaWindowDrag *window_drag,
+                                            int             window_width,
+                                            int             window_height,
+                                            int            *out_x,
+                                            int            *out_y)
+{
+  calculate_window_position (window_drag,
+                             window_drag->last_edge_resistance_flags,
+                             window_width,
+                             window_height,
+                             window_drag->latest_motion_x,
+                             window_drag->latest_motion_y,
+                             out_x,
+                             out_y);
 }
 
 static void
@@ -1193,7 +1332,7 @@ update_move (MetaWindowDrag          *window_drag,
   MetaWindow *window;
   int dx, dy;
   int new_x, new_y;
-  MtkRectangle old, frame_rect;
+  MtkRectangle frame_rect;
   int shake_threshold;
 
   window = window_drag->effective_grab_window;
@@ -1209,8 +1348,12 @@ update_move (MetaWindowDrag          *window_drag,
   dy = y - window_drag->anchor_root_y;
 
   meta_window_get_frame_rect (window, &frame_rect);
-  new_x = (int) (x - (frame_rect.width * window_drag->anchor_rel_x));
-  new_y = (int) (y - (frame_rect.height * window_drag->anchor_rel_y));
+  calculate_window_position (window_drag,
+                             flags,
+                             frame_rect.width,
+                             frame_rect.height,
+                             x, y,
+                             &new_x, &new_y);
 
   meta_topic (META_DEBUG_RENDER,
               "x,y = %d,%d anchor ptr %d,%d rel anchor pos %f,%f dx,dy %d,%d",
@@ -1241,7 +1384,7 @@ update_move (MetaWindowDrag          *window_drag,
       /* We don't want to tile while snapping. Also, clear any previous tile
          request. */
       window_drag->preview_tile_mode = META_TILE_NONE;
-      window->tile_monitor_number = -1;
+      meta_window_config_set_tile_monitor_number (window->config, -1);
     }
   else if (meta_prefs_get_edge_tiling () &&
            !meta_window_is_maximized (window) &&
@@ -1266,7 +1409,7 @@ update_move (MetaWindowDrag          *window_drag,
        * is enabled, as top edge tiling can be used in that case
        */
       window_drag->shaken_loose = !meta_prefs_get_edge_tiling ();
-      window->tile_mode = META_TILE_NONE;
+      meta_window_config_set_tile_mode (window->config, META_TILE_NONE);
 
       /* move the unmaximized window to the cursor */
       prop =
@@ -1282,10 +1425,7 @@ update_move (MetaWindowDrag          *window_drag,
       if (window_drag->anchor_root_y < window_drag->initial_window_pos.y)
         window_drag->anchor_root_y = window_drag->initial_window_pos.y + META_WINDOW_TITLEBAR_HEIGHT / 2;
 
-      window->saved_rect.x = window_drag->initial_window_pos.x;
-      window->saved_rect.y = window_drag->initial_window_pos.y;
-
-      meta_window_unmaximize (window, META_MAXIMIZE_BOTH);
+      meta_window_unmaximize (window);
       return;
     }
 
@@ -1293,7 +1433,8 @@ update_move (MetaWindowDrag          *window_drag,
    * loose or it is still maximized (then move straight)
    */
   else if ((window_drag->shaken_loose || meta_window_is_maximized (window)) &&
-           window->tile_mode != META_TILE_LEFT && window->tile_mode != META_TILE_RIGHT)
+           meta_window_config_get_tile_mode (window->config) != META_TILE_LEFT &&
+           meta_window_config_get_tile_mode (window->config) != META_TILE_RIGHT)
     {
       MetaDisplay *display = meta_window_get_display (window);
       MetaContext *context = meta_display_get_context (display);
@@ -1304,11 +1445,8 @@ update_move (MetaWindowDrag          *window_drag,
       const MetaLogicalMonitor *wmonitor;
       MtkRectangle work_area;
       int monitor;
-#ifdef HAVE_X11_CLIENT
-      MetaFrame *frame;
-#endif
 
-      window->tile_mode = META_TILE_NONE;
+      meta_window_config_set_tile_mode (window->config, META_TILE_NONE);
       wmonitor = window->monitor;
       n_logical_monitors =
         meta_monitor_manager_get_num_logical_monitors (monitor_manager);
@@ -1326,30 +1464,44 @@ update_move (MetaWindowDrag          *window_drag,
               /* move the saved rect if window will become maximized on an
                * other monitor so user isn't surprised on a later unmaximize
                */
-              if (wmonitor->number != monitor)
+              if (wmonitor->number != monitor &&
+                  monitor != window_drag->target_monitor_number)
                 {
                   window->saved_rect.x = work_area.x;
                   window->saved_rect.y = work_area.y;
 
-#ifdef HAVE_X11_CLIENT
-                  frame = META_IS_WINDOW_X11 (window) ? meta_window_x11_get_frame (window) : NULL;
-                  if (frame)
+#ifdef HAVE_XXWAYLAND
+                  if (META_IS_WINDOW_X11 (window))
                     {
-                      window->saved_rect.x += frame->child_x;
-                      window->saved_rect.y += frame->child_y;
+                      MetaFrame *frame;
+
+                      frame = meta_window_x11_get_frame (window);
+                      if (frame)
+                        {
+                          window->saved_rect.x += frame->child_x;
+                          window->saved_rect.y += frame->child_y;
+                        }
                     }
 #endif
-                  window->unconstrained_rect.x = window->saved_rect.x;
-                  window->unconstrained_rect.y = window->saved_rect.y;
-
-                  meta_window_unmaximize (window, META_MAXIMIZE_BOTH);
 
                   window_drag->initial_window_pos = work_area;
                   window_drag->anchor_root_x = x;
                   window_drag->anchor_root_y = y;
                   window_drag->shaken_loose = FALSE;
 
-                  meta_window_maximize (window, META_MAXIMIZE_BOTH);
+                  if (meta_window_is_maximized (window))
+                    {
+                      meta_window_move_to_monitor_internal (window,
+                                                            META_MOVE_RESIZE_USER_ACTION,
+                                                            monitor);
+                    }
+                  else
+                    {
+                      meta_window_set_target_monitor_from_number (window, monitor);
+                      meta_window_maximize (window);
+                    }
+
+                  window_drag->target_monitor_number = monitor;
                 }
 
               return;
@@ -1357,30 +1509,23 @@ update_move (MetaWindowDrag          *window_drag,
         }
     }
 
-  /* Delay showing the tile preview slightly to make it more unlikely to
-   * trigger it unwittingly, e.g. when shaking loose the window or moving
-   * it to another monitor.
-   */
-  update_tile_preview (window_drag, window->tile_mode != META_TILE_NONE);
+  if (meta_window_config_is_floating (window->config))
+    {
+      /* Delay showing the tile preview slightly to make it more unlikely to
+       * trigger it unwittingly, e.g. when shaking loose the window or moving
+       * it to another monitor.
+       */
+      update_tile_preview (window_drag,
+                           meta_window_config_get_tile_mode (window->config) !=
+                           META_TILE_NONE);
 
-  meta_window_get_frame_rect (window, &old);
+      window_drag->last_edge_resistance_flags =
+        flags & ~META_EDGE_RESISTANCE_KEYBOARD_OP;
 
-  /* Don't allow movement in the maximized directions or while tiled */
-  if (window->maximized_horizontally || meta_window_is_tiled_side_by_side (window))
-    new_x = old.x;
-  if (window->maximized_vertically)
-    new_y = old.y;
-
-  window_drag->last_edge_resistance_flags =
-    flags & ~META_EDGE_RESISTANCE_KEYBOARD_OP;
-
-  /* Do any edge resistance/snapping */
-  meta_window_drag_edge_resistance_for_move (window_drag,
-                                             &new_x,
-                                             &new_y,
-                                             flags);
-
-  meta_window_move_frame (window, TRUE, new_x, new_y);
+      meta_window_move_frame (window, TRUE, new_x, new_y);
+      window_drag->drag_rect.x = new_x;
+      window_drag->drag_rect.y = new_y;
+    }
 }
 
 static gboolean
@@ -1428,15 +1573,71 @@ queue_update_move (MetaWindowDrag          *window_drag,
 }
 
 static void
+calculate_window_size (MetaWindowDrag          *window_drag,
+                       MetaEdgeResistanceFlags  flags,
+                       int                     *out_width,
+                       int                     *out_height)
+{
+  MetaWindow *window = window_drag->effective_grab_window;
+  int dx, dy;
+  MetaGravity gravity;
+  MtkRectangle old_rect;
+  MtkRectangle new_rect = {};
+
+  meta_window_get_frame_rect (window, &old_rect);
+
+  new_rect.width = window_drag->initial_window_pos.width;
+  new_rect.height = window_drag->initial_window_pos.height;
+
+  dx = window_drag->latest_motion_x - window_drag->anchor_root_x;
+  dy = window_drag->latest_motion_y - window_drag->anchor_root_y;
+
+  if (window_drag->grab_op & META_GRAB_OP_WINDOW_DIR_EAST)
+    new_rect.width += dx;
+  else if (window_drag->grab_op & META_GRAB_OP_WINDOW_DIR_WEST)
+    new_rect.width -= dx;
+
+  if (window_drag->grab_op & META_GRAB_OP_WINDOW_DIR_SOUTH)
+    new_rect.height += dy;
+  else if (window_drag->grab_op & META_GRAB_OP_WINDOW_DIR_NORTH)
+    new_rect.height -= dy;
+
+  meta_window_maybe_apply_size_hints (window, &new_rect);
+
+  /* One sided resizing ought to actually be one-sided, despite the fact that
+   * aspect ratio windows don't interact nicely with the above stuff.  So,
+   * to avoid some nasty flicker, we enforce that.
+   */
+
+  if (!(window_drag->grab_op & (META_GRAB_OP_WINDOW_DIR_WEST |
+                                META_GRAB_OP_WINDOW_DIR_EAST)))
+    new_rect.width = old_rect.width;
+
+  if (!(window_drag->grab_op & (META_GRAB_OP_WINDOW_DIR_NORTH |
+                                META_GRAB_OP_WINDOW_DIR_SOUTH)))
+    new_rect.height = old_rect.height;
+
+  gravity = meta_resize_gravity_from_grab_op (window_drag->grab_op);
+  g_assert (gravity >= 0);
+
+  meta_window_drag_edge_resistance_for_resize (window_drag,
+                                               &new_rect.width,
+                                               &new_rect.height,
+                                               gravity,
+                                               flags);
+
+  *out_width = new_rect.width;
+  *out_height = new_rect.height;
+}
+
+static void
 update_resize (MetaWindowDrag          *window_drag,
                MetaEdgeResistanceFlags  flags,
                int                      x,
                int                      y)
 {
   int dx, dy;
-  MetaGravity gravity;
-  MtkRectangle new_rect;
-  MtkRectangle old_rect;
+  int new_width, new_height;
   MetaWindow *window;
 
   window = window_drag->effective_grab_window;
@@ -1461,15 +1662,14 @@ update_resize (MetaWindowDrag          *window_drag,
       dy *= 2;
     }
 
-  new_rect.width = window_drag->initial_window_pos.width;
-  new_rect.height = window_drag->initial_window_pos.height;
-
   /* Don't bother doing anything if no move has been specified.  (This
    * happens often, even in keyboard resizing, due to the warping of the
    * pointer.
    */
   if (dx == 0 && dy == 0)
     return;
+
+  calculate_window_size (window_drag, flags, &new_width, &new_height);
 
   if ((window_drag->grab_op & META_GRAB_OP_KEYBOARD_RESIZING_UNKNOWN) ==
       META_GRAB_OP_KEYBOARD_RESIZING_UNKNOWN)
@@ -1493,57 +1693,20 @@ update_resize (MetaWindowDrag          *window_drag,
       update_keyboard_resize (window_drag, TRUE);
     }
 
-  if (window_drag->grab_op & META_GRAB_OP_WINDOW_DIR_EAST)
-    new_rect.width += dx;
-  else if (window_drag->grab_op & META_GRAB_OP_WINDOW_DIR_WEST)
-    new_rect.width -= dx;
-
-  if (window_drag->grab_op & META_GRAB_OP_WINDOW_DIR_SOUTH)
-    new_rect.height += dy;
-  else if (window_drag->grab_op & META_GRAB_OP_WINDOW_DIR_NORTH)
-    new_rect.height -= dy;
-
-  meta_window_maybe_apply_size_hints (window, &new_rect);
-
   /* If we're waiting for a request for _NET_WM_SYNC_REQUEST, we'll
    * resize the window when the window responds, or when we time
    * the response out.
    */
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11 &&
       meta_window_x11_is_awaiting_sync_response (window))
     return;
 #endif
 
-  meta_window_get_frame_rect (window, &old_rect);
-
-  /* One sided resizing ought to actually be one-sided, despite the fact that
-   * aspect ratio windows don't interact nicely with the above stuff.  So,
-   * to avoid some nasty flicker, we enforce that.
-   */
-
-  if ((window_drag->grab_op & (META_GRAB_OP_WINDOW_DIR_WEST | META_GRAB_OP_WINDOW_DIR_EAST)) == 0)
-    new_rect.width = old_rect.width;
-
-  if ((window_drag->grab_op & (META_GRAB_OP_WINDOW_DIR_NORTH | META_GRAB_OP_WINDOW_DIR_SOUTH)) == 0)
-    new_rect.height = old_rect.height;
-
-  /* compute gravity of client during operation */
-  gravity = meta_resize_gravity_from_grab_op (window_drag->grab_op);
-  g_assert (gravity >= 0);
-
   window_drag->last_edge_resistance_flags =
     flags & ~META_EDGE_RESISTANCE_KEYBOARD_OP;
 
-  /* Do any edge resistance/snapping */
-  meta_window_drag_edge_resistance_for_resize (window_drag,
-                                               &new_rect.width,
-                                               &new_rect.height,
-                                               gravity,
-                                               flags);
-
-  meta_window_resize_frame (window, TRUE,
-			    new_rect.width, new_rect.height);
+  resize_window_frame (window_drag, window, new_width, new_height);
 }
 
 static gboolean
@@ -1595,6 +1758,7 @@ maybe_maximize_tiled_window (MetaWindow *window)
 {
   MtkRectangle work_area;
   gint shake_threshold;
+  int tile_monitor_number;
   int width;
 
   if (!meta_window_is_tiled_side_by_side (window))
@@ -1602,12 +1766,14 @@ maybe_maximize_tiled_window (MetaWindow *window)
 
   shake_threshold = meta_prefs_get_drag_threshold ();
 
+  tile_monitor_number =
+    meta_window_config_get_tile_monitor_number (window->config);
   meta_window_get_work_area_for_monitor (window,
-                                         window->tile_monitor_number,
+                                         tile_monitor_number,
                                          &work_area);
   meta_window_config_get_size (window->config, &width, NULL);
   if (width >= work_area.width - shake_threshold)
-    meta_window_maximize (window, META_MAXIMIZE_BOTH);
+    meta_window_maximize (window);
 }
 
 static void
@@ -1662,13 +1828,29 @@ end_grab_op (MetaWindowDrag     *window_drag,
       if (meta_grab_op_is_moving (window_drag->grab_op))
         {
           if (window_drag->preview_tile_mode != META_TILE_NONE)
-            meta_window_tile (window, window_drag->preview_tile_mode);
+            {
+              g_autoptr (MetaWindowConfig) config = NULL;
+              MetaWindowConfig *initial_window_config =
+                window_drag->initial_window_config;
+
+              config = meta_window_config_new_from (window->config);
+              meta_window_config_set_tile_mode (config,
+                                                window_drag->preview_tile_mode);
+              if (meta_window_config_is_floating (initial_window_config))
+                {
+                  meta_window_config_set_saved_rect (config,
+                                                     window_drag->initial_window_pos);
+                }
+              meta_window_process_config (window, config);
+            }
           else
-            update_move (window_drag, flags, (int) x, (int) y);
+            {
+              update_move (window_drag, flags, (int) x, (int) y);
+            }
         }
       else if (meta_grab_op_is_resizing (window_drag->grab_op))
         {
-          if (window->tile_match != NULL)
+          if (meta_window_config_get_tile_match (window->config))
             flags |= (META_EDGE_RESISTANCE_SNAP | META_EDGE_RESISTANCE_WINDOWS);
 
           update_resize (window_drag, flags, (int) x, (int) y);
@@ -1683,8 +1865,12 @@ static void
 process_pointer_event (MetaWindowDrag     *window_drag,
                        const ClutterEvent *event)
 {
-  ClutterEventSequence *sequence = clutter_event_get_event_sequence (event);
-  ClutterInputDevice *device = clutter_event_get_device (event);
+  MetaDisplay *display = meta_window_get_display (window_drag->window);
+  MetaContext *context = meta_display_get_context (display);
+  MetaBackend *backend = meta_context_get_backend (context);
+  ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+  ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
+  ClutterSprite *sprite;
   ClutterModifierType modifier_state;
   MetaEdgeResistanceFlags flags;
   MetaWindow *window;
@@ -1694,9 +1880,9 @@ process_pointer_event (MetaWindowDrag     *window_drag,
   window = window_drag->effective_grab_window;
   if (!window)
     return;
-  if (window_drag->leading_device != device)
-    return;
-  if (window_drag->leading_touch_sequence != sequence)
+
+  sprite = clutter_backend_get_sprite (clutter_backend, stage, event);
+  if (window_drag->leading_sprite != sprite)
     return;
 
   switch (clutter_event_type (event))
@@ -1713,9 +1899,6 @@ process_pointer_event (MetaWindowDrag     *window_drag,
       end_grab_op (window_drag, event);
       break;
     case CLUTTER_BUTTON_RELEASE:
-      if (window_drag->leading_touch_sequence)
-        return;
-
       button = clutter_event_get_button (event);
 
       if (button == 1 ||
@@ -1743,7 +1926,7 @@ process_pointer_event (MetaWindowDrag     *window_drag,
         }
       else if (meta_grab_op_is_resizing (window_drag->grab_op))
         {
-          if (window->tile_match != NULL)
+          if (meta_window_config_get_tile_match (window->config))
             flags |= (META_EDGE_RESISTANCE_SNAP | META_EDGE_RESISTANCE_WINDOWS);
 
           queue_update_resize (window_drag, flags, (int) x, (int) y);
@@ -1785,11 +1968,10 @@ handle_drag_event (const ClutterEvent *event,
 }
 
 gboolean
-meta_window_drag_begin (MetaWindowDrag       *window_drag,
-                        ClutterInputDevice   *device,
-                        ClutterEventSequence *sequence,
-                        uint32_t              timestamp,
-                        MetaDragWindowFlags   flags)
+meta_window_drag_begin (MetaWindowDrag      *window_drag,
+                        ClutterSprite       *sprite,
+                        uint32_t             timestamp,
+                        MetaDragWindowFlags  flags)
 {
   MetaWindow *window = window_drag->window, *grab_window = NULL;
   MetaDisplay *display = meta_window_get_display (window);
@@ -1798,6 +1980,16 @@ meta_window_drag_begin (MetaWindowDrag       *window_drag,
   MetaGrabOp grab_op = window_drag->grab_op;
   ClutterStage *stage;
   int root_x, root_y;
+
+  grab_window = window;
+
+  /* If we're trying to move a window, move the first
+   * non-attached dialog instead.
+   */
+  if (meta_grab_op_is_moving (grab_op))
+    grab_window = get_first_freefloating_window (window);
+
+  meta_window_get_frame_rect (grab_window, &window_drag->drag_rect);
 
   if ((grab_op & META_GRAB_OP_KEYBOARD_MOVING) == META_GRAB_OP_KEYBOARD_MOVING)
     {
@@ -1814,7 +2006,7 @@ meta_window_drag_begin (MetaWindowDrag       *window_drag,
       ClutterSeat *seat = clutter_backend_get_default_seat (clutter_backend);
       graphene_point_t pos;
 
-      clutter_seat_query_state (seat, device, sequence, &pos, NULL);
+      clutter_seat_query_state (seat, sprite, &pos, NULL);
       root_x = (int) pos.x;
       root_y = (int) pos.y;
     }
@@ -1832,14 +2024,6 @@ meta_window_drag_begin (MetaWindowDrag       *window_drag,
       window_drag->initial_y = root_y;
       window_drag->threshold_movement_reached = FALSE;
     }
-
-  grab_window = window;
-
-  /* If we're trying to move a window, move the first
-   * non-attached dialog instead.
-   */
-  if (meta_grab_op_is_moving (grab_op))
-    grab_window = get_first_freefloating_window (window);
 
   g_assert (grab_window != NULL);
   g_assert (grab_op != META_GRAB_OP_NONE);
@@ -1862,30 +2046,16 @@ meta_window_drag_begin (MetaWindowDrag       *window_drag,
                                                                   window_drag,
                                                                   NULL);
       clutter_grab_activate (window_drag->grab);
-      if ((clutter_grab_get_seat_state (window_drag->grab) &
-           CLUTTER_GRAB_STATE_POINTER) == 0 &&
-          !meta_grab_op_is_keyboard (grab_op))
-        {
-          meta_topic (META_DEBUG_WINDOW_OPS,
-                      "Pointer grab failed on a pointer grab op");
-          return FALSE;
-        }
     }
-
-  /* Temporarily release the passive key grabs on the window */
-#ifdef HAVE_X11
-  meta_window_ungrab_keys (grab_window);
-#endif
 
   g_set_object (&window_drag->effective_grab_window, grab_window);
   window_drag->unmanaged_id =
     g_signal_connect (grab_window, "unmanaged",
                       G_CALLBACK (on_grab_window_unmanaged), window_drag);
 
-  window_drag->leading_device = device;
-  window_drag->leading_touch_sequence = sequence;
-  window_drag->tile_mode = grab_window->tile_mode;
-  window_drag->tile_monitor_number = grab_window->tile_monitor_number;
+  window_drag->leading_sprite = sprite;
+  window_drag->initial_window_config =
+    meta_window_config_new_from (grab_window->config);
   window_drag->anchor_root_x = root_x;
   window_drag->anchor_root_y = root_y;
   window_drag->latest_motion_x = root_x;
@@ -1900,8 +2070,7 @@ meta_window_drag_begin (MetaWindowDrag       *window_drag,
               "Grab op %u on window %s successful",
               grab_op, window ? window->desc : "(null)");
 
-  meta_window_get_frame_rect (window_drag->effective_grab_window,
-                              &window_drag->initial_window_pos);
+  window_drag->initial_window_pos = window_drag->drag_rect;
 
   window_drag->anchor_rel_x =
     CLAMP ((double) (root_x - window_drag->initial_window_pos.x) /
@@ -1912,7 +2081,7 @@ meta_window_drag_begin (MetaWindowDrag       *window_drag,
            window_drag->initial_window_pos.height,
            0, 1);
 
-  g_signal_emit_by_name (display, "grab-op-begin", grab_window, grab_op);
+  g_signal_emit_by_name (display, "grab-op-begin", grab_window, grab_op, sprite);
 
   meta_window_grab_op_began (grab_window, grab_op);
 
@@ -1926,6 +2095,15 @@ meta_window_drag_update_resize (MetaWindowDrag *window_drag)
                  window_drag->last_edge_resistance_flags,
                  window_drag->latest_motion_x,
                  window_drag->latest_motion_y);
+}
+
+void
+meta_window_drag_calculate_window_size (MetaWindowDrag *window_drag,
+                                        int            *out_width,
+                                        int            *out_height)
+{
+  *out_width = window_drag->drag_rect.width;
+  *out_height = window_drag->drag_rect.height;
 }
 
 MetaWindow *
@@ -1953,4 +2131,17 @@ meta_window_drag_set_position_hint (MetaWindowDrag   *window_drag,
   window_drag->pos_hint_set = pos_hint != NULL;
   if (pos_hint)
     window_drag->pos_hint = *pos_hint;
+}
+
+void
+meta_window_drag_destroy (MetaWindowDrag *window_drag)
+{
+  g_object_run_dispose (G_OBJECT (window_drag));
+  g_object_unref (window_drag);
+}
+
+gboolean
+meta_window_drag_is_ending (MetaWindowDrag *window_drag)
+{
+  return window_drag->is_ending;
 }

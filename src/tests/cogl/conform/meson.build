@@ -33,6 +33,7 @@ cogl_tests = [
   [ 'test-alpha-textures', [] ],
   [ 'test-texture-get-set-data', [] ],
   [ 'test-framebuffer-get-bits', [] ],
+  [ 'test-framebuffer-cycles', [] ],
   [ 'test-primitive-and-journal', [] ],
   [ 'test-copy-replace-texture', [] ],
   [ 'test-pipeline-cache-unrefs-texture', [] ],
@@ -45,7 +46,6 @@ cogl_tests = [
 #  "test-npot-texture",
 #  "test-readpixels",
 #  "test-texture-mipmaps",
-#  "test-texture-pixmap-x11",
 #  "test-viewport",
 #]
 
@@ -65,6 +65,11 @@ test_env.set('G_TEST_SRCDIR',  mutter_srcdir / 'src' / 'tests')
 test_env.set('G_TEST_BUILDDIR', mutter_builddir / 'src' / 'tests')
 test_env.set('G_ENABLE_DIAGNOSTIC', '0')
 test_env.set('GSETTINGS_SCHEMA_DIR', locally_compiled_schemas_dir)
+test_env.set('LD_PRELOAD', ':'.join(test_ld_preload))
+
+foreach name, value: sanitizer_variables
+  test_env.set(name, value)
+endforeach
 
 cogl_test_variants = [ 'gl3', 'gles2' ]
 

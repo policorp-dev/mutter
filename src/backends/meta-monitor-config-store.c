@@ -201,7 +201,6 @@ typedef struct
   MetaConfigStore pending_store;
   GList *stores;
 
-  gboolean enable_dbus_set;
   gboolean enable_dbus;
 
   ParserState unknown_state_root;
@@ -703,8 +702,7 @@ finish_monitor_spec (ConfigParser *parser)
     case STATE_MONITOR:
       {
         parser->current_monitor_config->monitor_spec =
-          parser->current_monitor_spec;
-        parser->current_monitor_spec = NULL;
+          g_steal_pointer (&parser->current_monitor_spec);
 
         return;
       }
@@ -865,8 +863,8 @@ maybe_convert_scales (GList *logical_monitor_configs)
       new_scale =
         meta_get_closest_monitor_scale_factor_for_resolution (width,
                                                               height,
-                                                              existing_scale,
-                                                              0.1f);
+                                                              existing_scale);
+
       if (new_scale == 0.0f)
         new_scale = 1.0f;
 
@@ -1416,8 +1414,7 @@ handle_end_element (GMarkupParseContext  *context,
           return;
 
         parser->current_monitor_config->mode_spec =
-          parser->current_monitor_mode_spec;
-        parser->current_monitor_mode_spec = NULL;
+          g_steal_pointer (&parser->current_monitor_mode_spec);
 
         parser->state = STATE_MONITOR;
         return;
@@ -1667,7 +1664,6 @@ handle_end_element (GMarkupParseContext  *context,
           {
             parser->config_store->has_dbus_policy = TRUE;
             parser->config_store->policy.enable_dbus = parser->enable_dbus;
-            parser->enable_dbus_set = FALSE;
           }
         else
           {
@@ -2072,6 +2068,11 @@ handle_text (GMarkupParseContext *context,
             parser->current_monitor_config->color_mode =
               META_COLOR_MODE_DEFAULT;
           }
+        else if (text_equals (text, text_len, "sdr-native"))
+          {
+            parser->current_monitor_config->color_mode =
+              META_COLOR_MODE_SDR_NATIVE;
+          }
         else if (text_equals (text, text_len, "bt2100"))
           {
             parser->current_monitor_config->color_mode =
@@ -2117,7 +2118,6 @@ handle_text (GMarkupParseContext *context,
 
     case STATE_DBUS:
       {
-        parser->enable_dbus_set = TRUE;
         read_bool (text, text_len,
                    &parser->enable_dbus,
                    error);
@@ -2140,10 +2140,10 @@ read_config_file (MetaMonitorConfigStore  *config_store,
                   gboolean                *should_update_file,
                   GError                 **error)
 {
-  char *buffer;
+  g_autofree char *buffer = NULL;
   gsize size;
   ConfigParser parser;
-  GMarkupParseContext *parse_context;
+  g_autoptr (GMarkupParseContext) parse_context = NULL;
 
   if (!g_file_load_contents (file, NULL, &buffer, &size, NULL, error))
     return FALSE;
@@ -2184,9 +2184,6 @@ read_config_file (MetaMonitorConfigStore  *config_store,
 
   *out_configs = g_steal_pointer (&parser.pending_configs);
   *should_update_file = parser.should_update_file;
-
-  g_markup_parse_context_free (parse_context);
-  g_free (buffer);
 
   return TRUE;
 }
@@ -2274,6 +2271,9 @@ append_color_mode (GString       *buffer,
     case META_COLOR_MODE_DEFAULT:
     default:
       return;
+    case META_COLOR_MODE_SDR_NATIVE:
+      color_mode_str = "sdr-native";
+      break;
     }
 
   g_string_append_printf (buffer, "%s<colormode>%s</colormode>\n",
@@ -2483,7 +2483,7 @@ saved_cb (GObject      *object,
           gpointer      user_data)
 {
   SaveData *data = user_data;
-  GError *error = NULL;
+  g_autoptr (GError) error = NULL;
 
   if (!g_file_replace_contents_finish (G_FILE (object), result, NULL, &error))
     {
@@ -2493,7 +2493,6 @@ saved_cb (GObject      *object,
           g_clear_object (&data->config_store->save_cancellable);
         }
 
-      g_error_free (error);
     }
   else
     {
@@ -2508,7 +2507,7 @@ saved_cb (GObject      *object,
 static void
 meta_monitor_config_store_save_sync (MetaMonitorConfigStore *config_store)
 {
-  GError *error = NULL;
+  g_autoptr (GError) error = NULL;
   GFile *file;
   GString *buffer;
 
@@ -2527,11 +2526,7 @@ meta_monitor_config_store_save_sync (MetaMonitorConfigStore *config_store)
                                 NULL,
                                 NULL,
                                 &error))
-    {
-      g_warning ("Saving monitor configuration failed: %s",
-                 error->message);
-      g_error_free (error);
-    }
+    g_warning ("Saving monitor configuration failed: %s", error->message);
 
   g_string_free (buffer, TRUE);
 }
@@ -2607,16 +2602,6 @@ meta_monitor_config_store_add (MetaMonitorConfigStore *config_store,
 {
   g_hash_table_replace (config_store->configs,
                         config->key, g_object_ref (config));
-
-  if (!is_system_config (config))
-    maybe_save_configs (config_store);
-}
-
-void
-meta_monitor_config_store_remove (MetaMonitorConfigStore *config_store,
-                                  MetaMonitorsConfig     *config)
-{
-  g_hash_table_remove (config_store->configs, config->key);
 
   if (!is_system_config (config))
     maybe_save_configs (config_store);
@@ -2811,13 +2796,18 @@ meta_monitor_config_store_reset (MetaMonitorConfigStore *config_store)
   g_autoptr (GHashTable) user_configs = NULL;
   const char * const *system_dirs;
   char *user_file_path;
-  GError *error = NULL;
+  g_autoptr (GError) error = NULL;
   gboolean should_save_configs = FALSE;
 
   g_clear_object (&config_store->user_file);
   g_clear_object (&config_store->custom_read_file);
   g_clear_object (&config_store->custom_write_file);
   g_hash_table_remove_all (config_store->configs);
+
+  g_clear_pointer (&config_store->stores_policy, g_list_free);
+  config_store->has_stores_policy = FALSE;
+  config_store->policy.enable_dbus = TRUE;
+  config_store->has_dbus_policy = FALSE;
 
   for (system_dirs = g_get_system_config_dirs ();
        system_dirs && *system_dirs;
@@ -2870,7 +2860,6 @@ meta_monitor_config_store_reset (MetaMonitorConfigStore *config_store)
         {
           g_warning ("Failed to read monitors config file '%s': %s",
                      user_file_path, error->message);
-          g_error_free (error);
         }
     }
 

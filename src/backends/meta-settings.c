@@ -22,9 +22,10 @@
 #include "backends/meta-settings-private.h"
 
 #include <gio/gio.h>
+#include <gio/gsettingsschema.h>
 
 #include "backends/meta-backend-private.h"
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "backends/meta-monitor-manager-private.h"
 
 #ifndef XWAYLAND_GRAB_DEFAULT_ACCESS_RULES
@@ -39,17 +40,14 @@ enum
   FONT_DPI_CHANGED,
   EXPERIMENTAL_FEATURES_CHANGED,
   PRIVACY_SCREEN_CHANGED,
-  OUTPUT_LUMINANCE_CHANGED,
+  XWAYLAND_SCALING_FACTOR_CHANGED,
 
   N_SIGNALS
 };
 
 static GDebugKey experimental_feature_keys[] = {
-  { "scale-monitor-framebuffer", META_EXPERIMENTAL_FEATURE_SCALE_MONITOR_FRAMEBUFFER },
   { "kms-modifiers", META_EXPERIMENTAL_FEATURE_KMS_MODIFIERS },
   { "autoclose-xwayland", META_EXPERIMENTAL_FEATURE_AUTOCLOSE_XWAYLAND },
-  { "variable-refresh-rate", META_EXPERIMENTAL_FEATURE_VARIABLE_REFRESH_RATE },
-  { "xwayland-native-scaling", META_EXPERIMENTAL_FEATURE_XWAYLAND_NATIVE_SCALING },
 };
 
 static guint signals[N_SIGNALS];
@@ -61,9 +59,9 @@ struct _MetaSettings
   MetaBackend *backend;
 
   GSettings *interface_settings;
-  GSettings *mutter_settings;
   GSettings *privacy_settings;
   GSettings *wayland_settings;
+  GSettings *experimental_settings;
 
   int ui_scaling_factor;
   int global_scaling_factor;
@@ -85,7 +83,7 @@ struct _MetaSettings
   /* Whether Xwayland should allow X11 clients from different endianness */
   gboolean xwayland_allow_byte_swapped_clients;
 
-  GPtrArray *output_luminance;
+  float xwayland_scaling_factor;
 };
 
 G_DEFINE_TYPE (MetaSettings, meta_settings, G_TYPE_OBJECT)
@@ -282,290 +280,49 @@ meta_settings_enable_experimental_feature (MetaSettings           *settings,
   settings->experimental_features |= feature;
 }
 
-static gboolean
-experimental_features_handler (GVariant *features_variant,
-                               gpointer *result,
-                               gpointer  data)
+static void
+update_experimental_feature (MetaSettings *settings,
+                             const char   *key)
 {
-  MetaSettings *settings = data;
-  GVariantIter features_iter;
-  char *feature_str;
-  MetaExperimentalFeature features = META_EXPERIMENTAL_FEATURE_NONE;
+  GSettings *experimental_settings = settings->experimental_settings;
+  MetaExperimentalFeature feature = META_EXPERIMENTAL_FEATURE_NONE;
+  gboolean enabled;
 
   if (settings->experimental_features_overridden)
+    return;
+
+  if (g_str_equal (key, "kms-modifiers"))
+    feature = META_EXPERIMENTAL_FEATURE_KMS_MODIFIERS;
+  else if (g_str_equal (key, "autoclose-xwayland"))
+    feature = META_EXPERIMENTAL_FEATURE_AUTOCLOSE_XWAYLAND;
+
+  if (!feature)
     {
-      *result = GINT_TO_POINTER (FALSE);
-      return TRUE;
+      g_warning ("Unknown experimental feature '%s'", key);
+      return;
     }
 
-  g_variant_iter_init (&features_iter, features_variant);
-  while (g_variant_iter_loop (&features_iter, "s", &feature_str))
-    {
-      MetaExperimentalFeature feature = META_EXPERIMENTAL_FEATURE_NONE;
-
-      if (g_str_equal (feature_str, "scale-monitor-framebuffer"))
-        feature = META_EXPERIMENTAL_FEATURE_SCALE_MONITOR_FRAMEBUFFER;
-      else if (g_str_equal (feature_str, "kms-modifiers"))
-        feature = META_EXPERIMENTAL_FEATURE_KMS_MODIFIERS;
-      else if (g_str_equal (feature_str, "autoclose-xwayland"))
-        feature = META_EXPERIMENTAL_FEATURE_AUTOCLOSE_XWAYLAND;
-      else if (g_str_equal (feature_str, "variable-refresh-rate"))
-        feature = META_EXPERIMENTAL_FEATURE_VARIABLE_REFRESH_RATE;
-      else if (g_str_equal (feature_str, "xwayland-native-scaling"))
-        feature = META_EXPERIMENTAL_FEATURE_XWAYLAND_NATIVE_SCALING;
-
-      if (feature)
-        g_message ("Enabling experimental feature '%s'", feature_str);
-      else
-        g_warning ("Unknown experimental feature '%s'", feature_str);
-
-      features |= feature;
-    }
-
-  if (features != settings->experimental_features)
-    {
-      settings->experimental_features = features;
-      *result = GINT_TO_POINTER (TRUE);
-    }
+  enabled = g_settings_get_boolean (experimental_settings, key);
+  if (enabled)
+    settings->experimental_features |= feature;
   else
-    {
-      *result = GINT_TO_POINTER (FALSE);
-    }
-
-  return TRUE;
-}
-
-static gboolean
-update_experimental_features (MetaSettings *settings)
-{
-  return GPOINTER_TO_INT (g_settings_get_mapped (settings->mutter_settings,
-                                                 "experimental-features",
-                                                 experimental_features_handler,
-                                                 settings));
-}
-
-typedef struct _LuminanceEntry
-{
-  MetaMonitorSpec *monitor_spec;
-  MetaColorMode color_mode;
-  double luminance;
-} LuminanceEntry;
-
-static void
-luminance_entry_free (LuminanceEntry *entry)
-{
-  g_clear_pointer (&entry->monitor_spec, meta_monitor_spec_free);
-  g_free (entry);
-}
-
-static LuminanceEntry *
-luminance_entry_new (const MetaMonitorSpec *monitor_spec,
-                     MetaColorMode          color_mode,
-                     double                 luminance)
-{
-  LuminanceEntry *entry;
-
-  entry = g_new0 (LuminanceEntry, 1);
-  entry->monitor_spec = meta_monitor_spec_clone (monitor_spec);
-  entry->color_mode = color_mode;
-  entry->luminance = luminance;
-
-  return entry;
-}
-
-static gboolean
-luminance_entry_matches (LuminanceEntry        *entry,
-                         const MetaMonitorSpec *monitor_spec,
-                         MetaColorMode          color_mode)
-{
-  return (meta_monitor_spec_equals (entry->monitor_spec, monitor_spec) &&
-          entry->color_mode == color_mode);
-}
-
-static LuminanceEntry *
-find_luminance_entry (MetaSettings          *settings,
-                      const MetaMonitorSpec *monitor_spec,
-                      MetaColorMode          color_mode)
-{
-  size_t i;
-
-  for (i = 0; i < settings->output_luminance->len; i++)
-    {
-      LuminanceEntry *entry =
-        g_ptr_array_index (settings->output_luminance, i);
-
-      if (luminance_entry_matches (entry, monitor_spec, color_mode))
-        return entry;
-    }
-
-  return NULL;
-}
-
-gboolean
-meta_settings_has_output_luminance (MetaSettings          *settings,
-                                    const MetaMonitorSpec *monitor_spec,
-                                    MetaColorMode          color_mode)
-{
-  return !!find_luminance_entry (settings, monitor_spec, color_mode);
-}
-
-double
-meta_settings_get_output_luminance (MetaSettings          *settings,
-                                    const MetaMonitorSpec *monitor_spec,
-                                    MetaColorMode          color_mode)
-{
-  LuminanceEntry *entry;
-
-  entry = find_luminance_entry (settings, monitor_spec, color_mode);
-  if (entry)
-    return entry->luminance;
-
-  return meta_settings_get_default_output_luminance (settings,
-                                                     monitor_spec,
-                                                     color_mode);
-}
-
-double
-meta_settings_get_default_output_luminance (MetaSettings          *settings,
-                                            const MetaMonitorSpec *monitor_spec,
-                                            MetaColorMode          color_mode)
-{
-  return 100.0;
+    settings->experimental_features &= ~feature;
 }
 
 static void
-sync_luminance_settings (MetaSettings *settings)
+experimental_settings_changed (GSettings    *experimental_settings,
+                               const char   *key,
+                               MetaSettings *settings)
 {
-  GVariantBuilder builder;
-  size_t i;
+  MetaExperimentalFeature old_experimental_features;
 
-  g_variant_builder_init (&builder, G_VARIANT_TYPE ("a(ssssud)"));
+  old_experimental_features = settings->experimental_features;
 
-  for (i = 0; i < settings->output_luminance->len; i++)
-    {
-      LuminanceEntry *entry =
-        g_ptr_array_index (settings->output_luminance, i);
+  update_experimental_feature (settings, key);
 
-      g_variant_builder_add (&builder, "(ssssud)",
-                             entry->monitor_spec->connector,
-                             entry->monitor_spec->vendor,
-                             entry->monitor_spec->product,
-                             entry->monitor_spec->serial,
-                             entry->color_mode,
-                             entry->luminance);
-    }
-
-  g_settings_set_value (settings->mutter_settings,
-                        "output-luminance",
-                        g_variant_builder_end (&builder));
-}
-
-void
-meta_settings_set_output_luminance (MetaSettings          *settings,
-                                    const MetaMonitorSpec *monitor_spec,
-                                    MetaColorMode          color_mode,
-                                    double                 luminance)
-{
-  LuminanceEntry *entry;
-
-  entry = find_luminance_entry (settings, monitor_spec, color_mode);
-  if (entry)
-    {
-      entry->luminance = luminance;
-    }
-  else
-    {
-      entry = luminance_entry_new (monitor_spec, color_mode, luminance);
-      g_ptr_array_add (settings->output_luminance, entry);
-    }
-
-  sync_luminance_settings (settings);
-}
-
-void
-meta_settings_reset_output_luminance (MetaSettings          *settings,
-                                      const MetaMonitorSpec *monitor_spec,
-                                      MetaColorMode          color_mode)
-{
-  size_t i;
-
-  for (i = 0; i < settings->output_luminance->len; i++)
-    {
-      LuminanceEntry *entry = g_ptr_array_index (settings->output_luminance, i);
-
-      if (luminance_entry_matches (entry, monitor_spec, color_mode))
-        {
-          g_ptr_array_remove_index (settings->output_luminance, i);
-          break;
-        }
-    }
-
-  sync_luminance_settings (settings);
-}
-
-static void
-update_output_luminance_settings (MetaSettings *settings)
-{
-  g_autoptr (GVariant) output_luminance_variant = NULL;
-  GVariantIter iter;
-  char *connector;
-  char *vendor;
-  char *product;
-  char *serial;
-  uint32_t color_mode_value;
-  double luminance;
-
-  output_luminance_variant = g_settings_get_value (settings->mutter_settings,
-                                                   "output-luminance");
-  g_variant_iter_init (&iter, output_luminance_variant);
-
-  g_ptr_array_remove_range (settings->output_luminance,
-                            0,
-                            settings->output_luminance->len);
-
-  while (g_variant_iter_next (&iter,
-                              "(ssssud)",
-                              &connector, &vendor, &product, &serial,
-                              &color_mode_value,
-                              &luminance))
-    {
-      g_autoptr (MetaMonitorSpec) monitor_spec = NULL;
-      MetaColorMode color_mode = color_mode_value;
-      LuminanceEntry *entry;
-
-      monitor_spec = g_new0 (MetaMonitorSpec, 1);
-      *monitor_spec = (MetaMonitorSpec) {
-        .connector = connector,
-        .vendor = vendor,
-        .product = product,
-        .serial = serial
-      };
-
-      entry = luminance_entry_new (monitor_spec, color_mode, luminance);
-      g_ptr_array_add (settings->output_luminance, entry);
-    }
-
-  g_signal_emit (settings, signals[OUTPUT_LUMINANCE_CHANGED], 0);
-}
-
-static void
-mutter_settings_changed (GSettings    *mutter_settings,
-                         gchar        *key,
-                         MetaSettings *settings)
-{
-  if (g_str_equal (key, "experimental-features"))
-    {
-      MetaExperimentalFeature old_experimental_features;
-
-      old_experimental_features = settings->experimental_features;
-      if (update_experimental_features (settings))
-        g_signal_emit (settings, signals[EXPERIMENTAL_FEATURES_CHANGED], 0,
-                       (unsigned int) old_experimental_features);
-    }
-  else if (g_str_equal (key, "output-luminance"))
-    {
-      update_output_luminance_settings (settings);
-    }
+  if (settings->experimental_features != old_experimental_features)
+    g_signal_emit (settings, signals[EXPERIMENTAL_FEATURES_CHANGED], 0,
+                   (unsigned int) old_experimental_features);
 }
 
 static void
@@ -663,6 +420,14 @@ update_xwayland_allow_byte_swapped_clients (MetaSettings *settings)
 }
 
 static void
+update_xwayland_scaling_factor (MetaSettings *settings)
+{
+  settings->xwayland_scaling_factor =
+    (float) g_settings_get_double (settings->wayland_settings,
+                                   "xwayland-scaling-factor");
+}
+
+static void
 wayland_settings_changed (GSettings    *wayland_settings,
                           gchar        *key,
                           MetaSettings *settings)
@@ -683,6 +448,11 @@ wayland_settings_changed (GSettings    *wayland_settings,
   else if (g_str_equal (key, "xwayland-allow-byte-swapped-clients"))
     {
       update_xwayland_allow_byte_swapped_clients (settings);
+    }
+  else if (g_str_equal (key, "xwayland-scaling-factor"))
+    {
+      update_xwayland_scaling_factor (settings);
+      g_signal_emit (settings, signals[XWAYLAND_SCALING_FACTOR_CHANGED], 0);
     }
 }
 
@@ -711,6 +481,21 @@ gboolean
 meta_settings_are_xwayland_byte_swapped_clients_allowed (MetaSettings *settings)
 {
   return settings->xwayland_allow_byte_swapped_clients;
+}
+
+gboolean
+meta_settings_get_xwayland_scaling_factor (MetaSettings *settings,
+                                           float        *scaling_factor)
+{
+  if (G_APPROX_VALUE (settings->xwayland_scaling_factor, 0.0f, FLT_EPSILON))
+    {
+      return FALSE;
+    }
+  else
+    {
+      *scaling_factor = settings->xwayland_scaling_factor;
+      return TRUE;
+    }
 }
 
 gboolean
@@ -747,16 +532,14 @@ meta_settings_dispose (GObject *object)
 {
   MetaSettings *settings = META_SETTINGS (object);
 
-  g_clear_object (&settings->mutter_settings);
   g_clear_object (&settings->interface_settings);
   g_clear_object (&settings->privacy_settings);
   g_clear_object (&settings->wayland_settings);
+  g_clear_object (&settings->experimental_settings);
   g_clear_pointer (&settings->xwayland_grab_allow_list_patterns,
                    g_ptr_array_unref);
   g_clear_pointer (&settings->xwayland_grab_deny_list_patterns,
                    g_ptr_array_unref);
-
-  g_clear_pointer (&settings->output_luminance, g_ptr_array_unref);
 
   G_OBJECT_CLASS (meta_settings_parent_class)->dispose (object);
 }
@@ -764,10 +547,10 @@ meta_settings_dispose (GObject *object)
 static void
 meta_settings_init (MetaSettings *settings)
 {
+  g_autoptr (GSettingsSchema) experimental_schema = NULL;
+  g_auto (GStrv) experimental_keys = NULL;
   const char *experimental_features_env;
-
-  settings->output_luminance =
-    g_ptr_array_new_with_free_func ((GDestroyNotify) luminance_entry_free);
+  int i;
 
   settings->interface_settings = g_settings_new ("org.gnome.desktop.interface");
   g_signal_connect (settings->interface_settings, "changed",
@@ -777,13 +560,17 @@ meta_settings_init (MetaSettings *settings)
   g_signal_connect (settings->privacy_settings, "changed",
                     G_CALLBACK (privacy_settings_changed),
                     settings);
-  settings->mutter_settings = g_settings_new ("org.gnome.mutter");
-  g_signal_connect (settings->mutter_settings, "changed",
-                    G_CALLBACK (mutter_settings_changed),
-                    settings);
   settings->wayland_settings = g_settings_new ("org.gnome.mutter.wayland");
   g_signal_connect (settings->wayland_settings, "changed",
                     G_CALLBACK (wayland_settings_changed),
+                    settings);
+  experimental_schema =
+    g_settings_schema_source_lookup (g_settings_schema_source_get_default (),
+                                     "org.gnome.mutter.experimental", TRUE);
+  settings->experimental_settings =
+    g_settings_new_full (experimental_schema, NULL, NULL);
+  g_signal_connect (settings->experimental_settings, "changed",
+                    G_CALLBACK (experimental_settings_changed),
                     settings);
 
   /* Chain up inter-dependent settings. */
@@ -807,14 +594,17 @@ meta_settings_init (MetaSettings *settings)
                                                  experimental_features);
     }
 
+  experimental_keys = g_settings_schema_list_keys (experimental_schema);
+  for (i = 0; experimental_keys[i]; i++)
+    update_experimental_feature (settings, experimental_keys[i]);
+
   update_global_scaling_factor (settings);
-  update_experimental_features (settings);
   update_xwayland_grab_access_rules (settings);
   update_xwayland_allow_grabs (settings);
   update_xwayland_disable_extensions (settings);
   update_privacy_settings (settings);
   update_xwayland_allow_byte_swapped_clients (settings);
-  update_output_luminance_settings (settings);
+  update_xwayland_scaling_factor (settings);
 }
 
 static void
@@ -885,12 +675,11 @@ meta_settings_class_init (MetaSettingsClass *klass)
                   NULL, NULL, NULL,
                   G_TYPE_NONE, 0);
 
-  signals[OUTPUT_LUMINANCE_CHANGED] =
-    g_signal_new ("output-luminance-changed",
+  signals[XWAYLAND_SCALING_FACTOR_CHANGED] =
+    g_signal_new ("xwayland-scaling-factor-changed",
                   G_TYPE_FROM_CLASS (object_class),
                   G_SIGNAL_RUN_LAST,
                   0,
                   NULL, NULL, NULL,
                   G_TYPE_NONE, 0);
-
 }

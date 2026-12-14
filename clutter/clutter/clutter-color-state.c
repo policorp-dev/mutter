@@ -47,9 +47,9 @@
 
 #include "config.h"
 
-#include "clutter/clutter-color-state-private.h"
+#include "clutter/clutter-color-state.h"
 
-#include "clutter/clutter-color-manager-private.h"
+#include "clutter/clutter-context.h"
 
 enum
 {
@@ -60,60 +60,30 @@ enum
   N_PROPS
 };
 
+enum
+{
+  DESTROYED,
+
+  N_SIGNALS,
+};
+
 static GParamSpec *obj_props[N_PROPS];
+
+static guint signals[N_SIGNALS];
 
 typedef struct _ClutterColorStatePrivate
 {
   ClutterContext *context;
 
-  unsigned int id;
+  uint64_t id;
+  gboolean disposed;
 } ClutterColorStatePrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (ClutterColorState,
                             clutter_color_state,
                             G_TYPE_OBJECT)
 
-guint
-clutter_color_transform_key_hash (gconstpointer data)
-{
-  const ClutterColorTransformKey *key = data;
-
-  return key->source_eotf_bits << 0 &
-         key->target_eotf_bits << 4 &
-         key->luminance_bit    << 8 &
-         key->color_trans_bit  << 9;
-}
-
-gboolean
-clutter_color_transform_key_equal (gconstpointer data1,
-                                   gconstpointer data2)
-{
-  const ClutterColorTransformKey *key1 = data1;
-  const ClutterColorTransformKey *key2 = data2;
-
-  return (key1->source_eotf_bits == key2->source_eotf_bits &&
-          key1->target_eotf_bits == key2->target_eotf_bits &&
-          key1->luminance_bit == key2->luminance_bit &&
-          key1->color_trans_bit == key2->color_trans_bit);
-}
-
-void
-clutter_color_transform_key_init (ClutterColorTransformKey *key,
-                                  ClutterColorState        *color_state,
-                                  ClutterColorState        *target_color_state)
-{
-  ClutterColorStateClass *color_state_class =
-    CLUTTER_COLOR_STATE_GET_CLASS (color_state);
-
-  g_return_if_fail (CLUTTER_IS_COLOR_STATE (color_state));
-  g_return_if_fail (CLUTTER_IS_COLOR_STATE (target_color_state));
-
-  color_state_class->init_color_transform_key (color_state,
-                                               target_color_state,
-                                               key);
-}
-
-unsigned int
+uint64_t
 clutter_color_state_get_id (ClutterColorState *color_state)
 {
   ClutterColorStatePrivate *priv;
@@ -125,19 +95,50 @@ clutter_color_state_get_id (ClutterColorState *color_state)
   return priv->id;
 }
 
+static uint64_t
+get_next_color_state_id (ClutterContext *context)
+{
+  uint64_t *counter;
+
+  counter = g_object_get_data (G_OBJECT (context), "color-state-id-counter");
+  if (!counter)
+    {
+      counter = g_new0 (uint64_t, 1);
+      g_object_set_data_full (G_OBJECT (context),
+                              "color-state-id-counter",
+                              counter, g_free);
+    }
+
+  return ++(*counter);
+}
+
 static void
 clutter_color_state_constructed (GObject *object)
 {
   ClutterColorState *color_state = CLUTTER_COLOR_STATE (object);
   ClutterColorStatePrivate *priv =
     clutter_color_state_get_instance_private (color_state);
-  ClutterColorManager *color_manager;
 
   g_warn_if_fail (priv->context);
 
-  color_manager = clutter_context_get_color_manager (priv->context);
+  priv->id = get_next_color_state_id (priv->context);
 
-  priv->id = clutter_color_manager_get_next_id (color_manager);
+  G_OBJECT_CLASS (clutter_color_state_parent_class)->constructed (object);
+}
+
+static void
+clutter_color_state_dispose (GObject *object)
+{
+  ClutterColorState *color_state = CLUTTER_COLOR_STATE (object);
+  ClutterColorStatePrivate *priv =
+    clutter_color_state_get_instance_private (color_state);
+
+  if (!priv->disposed)
+    g_signal_emit (color_state, signals[DESTROYED], 0);
+
+  priv->disposed = TRUE;
+
+  G_OBJECT_CLASS (clutter_color_state_parent_class)->dispose (object);
 }
 
 static void
@@ -191,6 +192,7 @@ clutter_color_state_class_init (ClutterColorStateClass *klass)
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
 
   object_class->constructed = clutter_color_state_constructed;
+  object_class->dispose = clutter_color_state_dispose;
   object_class->set_property = clutter_color_state_set_property;
   object_class->get_property = clutter_color_state_get_property;
 
@@ -206,6 +208,13 @@ clutter_color_state_class_init (ClutterColorStateClass *klass)
                                                  G_PARAM_CONSTRUCT_ONLY);
 
   g_object_class_install_properties (object_class, N_PROPS, obj_props);
+
+  signals[DESTROYED] = g_signal_new ("destroyed",
+                                     G_TYPE_FROM_CLASS (klass),
+                                     G_SIGNAL_RUN_LAST,
+                                     0,
+                                     NULL, NULL, NULL,
+                                     G_TYPE_NONE, 0);
 }
 
 static void
@@ -213,102 +222,30 @@ clutter_color_state_init (ClutterColorState *color_state)
 {
 }
 
-static CoglSnippet *
-clutter_color_state_create_transform_snippet (ClutterColorState *color_state,
-                                              ClutterColorState *target_color_state)
+/**
+ * clutter_color_state_get_context:
+ *
+ * Returns: (transfer none): The #ClutterContext
+ */
+ClutterContext *
+clutter_color_state_get_context (ClutterColorState *color_state)
 {
-  ClutterColorStateClass *color_state_class =
-    CLUTTER_COLOR_STATE_GET_CLASS (color_state);
+  ClutterColorStatePrivate *priv =
+    clutter_color_state_get_instance_private (color_state);
 
-  return color_state_class->create_transform_snippet (color_state,
-                                                      target_color_state);
+  return priv->context;
 }
 
-static CoglSnippet *
-clutter_color_state_get_transform_snippet (ClutterColorState *color_state,
-                                           ClutterColorState *target_color_state)
+guint
+clutter_color_state_hash (ClutterColorState *color_state)
 {
-  ClutterColorStatePrivate *priv;
-  ClutterColorManager *color_manager;
-  ClutterColorTransformKey transform_key;
-  CoglSnippet *snippet;
+  ClutterColorStateClass *klass;
 
-  priv = clutter_color_state_get_instance_private (color_state);
-  color_manager = clutter_context_get_color_manager (priv->context);
+  g_return_val_if_fail (CLUTTER_IS_COLOR_STATE (color_state), 0);
 
-  clutter_color_transform_key_init (&transform_key,
-                                    color_state,
-                                    target_color_state);
-  snippet = clutter_color_manager_lookup_snippet (color_manager,
-                                                  &transform_key);
-  if (snippet)
-    return g_object_ref (snippet);
+  klass = CLUTTER_COLOR_STATE_GET_CLASS (color_state);
 
-  snippet = clutter_color_state_create_transform_snippet (color_state,
-                                                          target_color_state);
-
-  clutter_color_manager_add_snippet (color_manager,
-                                     &transform_key,
-                                     g_object_ref (snippet));
-  return snippet;
-}
-
-void
-clutter_color_state_update_uniforms (ClutterColorState *color_state,
-                                     ClutterColorState *target_color_state,
-                                     CoglPipeline      *pipeline)
-{
-  ClutterColorStateClass *color_state_class =
-    CLUTTER_COLOR_STATE_GET_CLASS (color_state);
-
-  g_return_if_fail (CLUTTER_IS_COLOR_STATE (color_state));
-  g_return_if_fail (CLUTTER_IS_COLOR_STATE (target_color_state));
-
-  color_state_class->update_uniforms (color_state,
-                                      target_color_state,
-                                      pipeline);
-}
-
-void
-clutter_color_state_do_transform (ClutterColorState *color_state,
-                                  ClutterColorState *target_color_state,
-                                  const float       *input,
-                                  float             *output,
-                                  int                n_samples)
-{
-  ClutterColorStateClass *color_state_class =
-    CLUTTER_COLOR_STATE_GET_CLASS (color_state);
-
-  g_return_if_fail (CLUTTER_IS_COLOR_STATE (color_state));
-  g_return_if_fail (CLUTTER_IS_COLOR_STATE (target_color_state));
-
-  color_state_class->do_transform (color_state,
-                                   target_color_state,
-                                   input,
-                                   output,
-                                   n_samples);
-}
-
-void
-clutter_color_state_add_pipeline_transform (ClutterColorState *color_state,
-                                            ClutterColorState *target_color_state,
-                                            CoglPipeline      *pipeline)
-{
-  g_autoptr (CoglSnippet) snippet = NULL;
-
-  g_return_if_fail (CLUTTER_IS_COLOR_STATE (color_state));
-  g_return_if_fail (CLUTTER_IS_COLOR_STATE (target_color_state));
-
-  if (clutter_color_state_equals (color_state, target_color_state))
-    return;
-
-  snippet = clutter_color_state_get_transform_snippet (color_state,
-                                                       target_color_state);
-  cogl_pipeline_add_snippet (pipeline, snippet);
-
-  clutter_color_state_update_uniforms (color_state,
-                                       target_color_state,
-                                       pipeline);
+  return klass->hash (color_state);
 }
 
 gboolean
@@ -380,4 +317,12 @@ clutter_color_state_get_blending (ClutterColorState *color_state,
   g_return_val_if_fail (CLUTTER_IS_COLOR_STATE (color_state), FALSE);
 
   return color_state_class->get_blending (color_state, force);
+}
+
+const ClutterLuminance *
+clutter_color_state_get_luminance (ClutterColorState *color_state)
+{
+  g_return_val_if_fail (CLUTTER_IS_COLOR_STATE (color_state), NULL);
+
+  return CLUTTER_COLOR_STATE_GET_CLASS (color_state)->get_luminance (color_state);
 }

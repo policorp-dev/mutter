@@ -29,8 +29,8 @@
 
 #include "core/meta-tablet-action-mapper.h"
 #include "backends/meta-input-device-private.h"
-#include "backends/meta-logical-monitor.h"
-#include "backends/meta-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
+#include "backends/meta-monitor-private.h"
 #include "core/display-private.h"
 
 typedef struct _TabletMappingInfo TabletMappingInfo;
@@ -197,7 +197,7 @@ meta_tablet_action_mapper_class_init (MetaTabletActionMapperClass *klass)
   obj_properties[PROP_MONITOR_MANAGER] =
     g_param_spec_object ("monitor-manager", NULL, NULL,
                          META_TYPE_MONITOR_MANAGER,
-                         G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE);
+                         G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   g_object_class_install_properties (object_class,
                                      N_PROPERTIES,
@@ -207,13 +207,13 @@ meta_tablet_action_mapper_class_init (MetaTabletActionMapperClass *klass)
 static GSettings *
 lookup_device_settings (ClutterInputDevice *device)
 {
-  const char *vendor, *product;
+  guint vendor, product;
   GSettings *settings;
   char *path;
 
   vendor = clutter_input_device_get_vendor_id (device);
   product = clutter_input_device_get_product_id (device);
-  path = g_strdup_printf ("/org/gnome/desktop/peripherals/tablets/%s:%s/",
+  path = g_strdup_printf ("/org/gnome/desktop/peripherals/tablets/%.4x:%.4x/",
                           vendor, product);
 
   settings = g_settings_new_with_path ("org.gnome.desktop.peripherals.tablet",
@@ -251,7 +251,8 @@ device_added (MetaTabletActionMapper *mapper,
   TabletMappingInfo *info;
 
   if ((clutter_input_device_get_capabilities (device) &
-       CLUTTER_INPUT_CAPABILITY_TABLET_TOOL) != 0)
+       (CLUTTER_INPUT_CAPABILITY_TABLET_TOOL |
+        CLUTTER_INPUT_CAPABILITY_TABLET_PAD)) != 0)
     {
       info = tablet_mapping_info_new (device);
       g_hash_table_insert (priv->tablets, device, info);
@@ -293,6 +294,8 @@ meta_tablet_action_mapper_constructed (GObject *object)
     meta_backend_get_clutter_backend (backend);
   g_autoptr (GList) devices = NULL;
   GList *l;
+
+  G_OBJECT_CLASS (meta_tablet_action_mapper_parent_class)->constructed (object);
 
   priv->seat = clutter_backend_get_default_seat (clutter_backend);
   devices = clutter_seat_list_devices (priv->seat);

@@ -144,8 +144,14 @@ MONITOR OPTIONS
 
 ``--color-mode COLOR-MODE``, ``-c COLOR-MODE``
 
-  Set the color mode of the monitor. Available color modes are ``default`` and
-  ``bt2100``.
+  Set the color mode of the monitor. Available color modes are ``default``,
+  ``sdr-native`` and ``bt2100``.
+
+
+``--rgb-range RGB-RANGE``, ``-r RGB-RANGE``
+
+  Set the RGB quantization range of the monitor. Available ranges are ``auto``,
+  ``full`` and ``limited`` (16:235).
 
 PREFS OPTIONS
 -------------

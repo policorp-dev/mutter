@@ -27,8 +27,6 @@
 #include <gvdb/gvdb-builder.h>
 #include <gvdb/gvdb-reader.h>
 
-#include "core/meta-anonymous-file.h"
-
 #define SESSION_FILE_NAME "session.gvdb"
 
 typedef struct _MetaSessionData MetaSessionData;
@@ -161,13 +159,11 @@ meta_session_manager_class_init (MetaSessionManagerClass *klass)
   props[PROP_NAME] =
     g_param_spec_string ("name", NULL, NULL,
                          NULL,
-                         G_PARAM_READWRITE |
-                         G_PARAM_CONSTRUCT_ONLY);
+                         G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_NAME);
   props[PROP_FD] =
     g_param_spec_int ("fd", NULL, NULL,
                       G_MININT, G_MAXINT, -1,
-                      G_PARAM_READWRITE |
-                      G_PARAM_CONSTRUCT_ONLY);
+                      G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_NAME);
 
   g_object_class_install_properties (object_class, N_PROPS, props);
 }
@@ -265,12 +261,6 @@ meta_session_manager_new_for_fd (const gchar  *name,
                          "name", name,
                          "fd", fd,
                          NULL);
-}
-
-int
-meta_session_manager_get_fd (MetaSessionManager *manager)
-{
-  return manager->fd;
 }
 
 gboolean
@@ -371,7 +361,7 @@ snapshot_gvdb_recursively (GvdbTable   *table,
   else
     {
       GvdbTable *subtable;
-      GHashTable *dest_subtable;
+      g_autoptr (GHashTable) dest_subtable = NULL;
       g_auto (GStrv) names;
       size_t len, i;
 
@@ -489,7 +479,7 @@ meta_session_manager_snapshot (MetaSessionManager *manager)
   g_hash_table_iter_init (&iter, manager->sessions);
   while (g_hash_table_iter_next (&iter, NULL, (gpointer*) &session_state))
     {
-      GHashTable *session_table;
+      g_autoptr (GHashTable) session_table = NULL;
 
       session_table =
         gvdb_hash_table_new (session_data->new_table,

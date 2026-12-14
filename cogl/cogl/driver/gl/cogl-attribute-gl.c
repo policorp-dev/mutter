@@ -38,13 +38,14 @@
 
 #include "cogl/cogl-private.h"
 #include "cogl/cogl-context-private.h"
+#include "cogl/cogl-context-egl-private.h"
 #include "cogl/cogl-attribute.h"
 #include "cogl/cogl-attribute-private.h"
 #include "cogl/driver/gl/cogl-attribute-gl-private.h"
 #include "cogl/driver/gl/cogl-buffer-impl-gl-private.h"
+#include "cogl/driver/gl/cogl-driver-gl-private.h"
 #include "cogl/driver/gl/cogl-pipeline-gl-private.h"
 #include "cogl/driver/gl/cogl-pipeline-progend-glsl-private.h"
-#include "cogl/driver/gl/cogl-util-gl-private.h"
 
 typedef struct _ForeachChangedBitState
 {
@@ -59,11 +60,12 @@ toggle_custom_attribute_enabled_cb (int bit_num, void *user_data)
   ForeachChangedBitState *state = user_data;
   gboolean enabled = _cogl_bitmask_get (state->new_bits, bit_num);
   CoglContext *context = state->context;
+  CoglDriver *driver = cogl_context_get_driver (context);
 
   if (enabled)
-    GE( context, glEnableVertexAttribArray (bit_num) );
+    GE (driver, glEnableVertexAttribArray (bit_num));
   else
-    GE( context, glDisableVertexAttribArray (bit_num) );
+    GE (driver, glDisableVertexAttribArray (bit_num));
 
   return TRUE;
 }
@@ -75,14 +77,16 @@ foreach_changed_bit_and_save (CoglContext *context,
                               CoglBitmaskForeachFunc callback,
                               ForeachChangedBitState *state)
 {
+  CoglContextEGL *context_egl = COGL_CONTEXT_EGL (context);
+
   /* Get the list of bits that are different */
-  _cogl_bitmask_clear_all (&context->changed_bits_tmp);
-  _cogl_bitmask_set_bits (&context->changed_bits_tmp, current_bits);
-  _cogl_bitmask_xor_bits (&context->changed_bits_tmp, new_bits);
+  _cogl_bitmask_clear_all (cogl_context_egl_get_changed_bits_tmp (context_egl));
+  _cogl_bitmask_set_bits (cogl_context_egl_get_changed_bits_tmp (context_egl), current_bits);
+  _cogl_bitmask_xor_bits (cogl_context_egl_get_changed_bits_tmp (context_egl), new_bits);
 
   /* Iterate over each bit to change */
   state->new_bits = new_bits;
-  _cogl_bitmask_foreach (&context->changed_bits_tmp,
+  _cogl_bitmask_foreach (cogl_context_egl_get_changed_bits_tmp (context_egl),
                          callback,
                          state);
 
@@ -97,6 +101,7 @@ setup_generic_buffered_attribute (CoglContext *context,
                                   CoglAttribute *attribute,
                                   uint8_t *base)
 {
+  CoglDriver *driver = cogl_context_get_driver (context);
   int name_index = attribute->name_state->name_index;
   int attrib_location =
     _cogl_pipeline_progend_glsl_get_attrib_location (pipeline, name_index);
@@ -104,13 +109,13 @@ setup_generic_buffered_attribute (CoglContext *context,
   if (attrib_location == -1)
     return;
 
-  GE( context, glVertexAttribPointer (attrib_location,
-                                      attribute->n_components,
-                                      attribute->type,
-                                      attribute->normalized,
-                                      attribute->stride,
-                                      base + attribute->offset) );
-  _cogl_bitmask_set (&context->enable_custom_attributes_tmp,
+  GE (driver, glVertexAttribPointer (attrib_location,
+                                     attribute->n_components,
+                                     attribute->type,
+                                     attribute->normalized,
+                                     attribute->stride,
+                                     base + attribute->offset));
+  _cogl_bitmask_set (cogl_context_egl_get_enable_custom_attributes_tmp (COGL_CONTEXT_EGL (context)),
                      attrib_location, TRUE);
 }
 
@@ -122,10 +127,10 @@ apply_attribute_enable_updates (CoglContext *context,
 
   changed_bits_state.context = context;
   changed_bits_state.pipeline = pipeline;
-  changed_bits_state.new_bits = &context->enable_custom_attributes_tmp;
+  changed_bits_state.new_bits = cogl_context_egl_get_enable_custom_attributes_tmp (COGL_CONTEXT_EGL (context));
   foreach_changed_bit_and_save (context,
-                                &context->enabled_custom_attributes,
-                                &context->enable_custom_attributes_tmp,
+                                cogl_context_egl_get_enabled_custom_attributes (COGL_CONTEXT_EGL (context)),
+                                cogl_context_egl_get_enable_custom_attributes_tmp (COGL_CONTEXT_EGL (context)),
                                 toggle_custom_attribute_enabled_cb,
                                 &changed_bits_state);
 }
@@ -212,7 +217,7 @@ _cogl_gl_flush_attributes_state (CoglDriver           *driver,
                                  with_color_attrib,
                                  unknown_color_alpha);
 
-  _cogl_bitmask_clear_all (&ctx->enable_custom_attributes_tmp);
+  _cogl_bitmask_clear_all (cogl_context_egl_get_enable_custom_attributes_tmp (COGL_CONTEXT_EGL (ctx)));
 
   /* Bind the attribute pointers. We need to do this after the
    * pipeline is flushed because when using GLSL that is the only

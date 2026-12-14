@@ -37,8 +37,9 @@
  * Pixel Buffers API.
  */
 
-#include "cogl-driver-private.h"
 #include "config.h"
+
+#include "cogl-driver-private.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -153,7 +154,9 @@ cogl_buffer_set_property (GObject      *gobject,
         if (buffer->last_target == COGL_BUFFER_BIND_TARGET_PIXEL_PACK ||
             buffer->last_target == COGL_BUFFER_BIND_TARGET_PIXEL_UNPACK)
           {
-            if (!_cogl_has_private_feature (buffer->context, COGL_PRIVATE_FEATURE_PBOS))
+            CoglDriver *driver = cogl_context_get_driver (buffer->context);
+
+            if (!cogl_driver_has_feature (driver, COGL_FEATURE_ID_PBOS))
               use_malloc = TRUE;
           }
 
@@ -278,11 +281,10 @@ cogl_buffer_map (CoglBuffer *buffer,
                  CoglBufferAccess access,
                  CoglBufferMapHint hints)
 {
-  GError *ignore_error = NULL;
+  g_autoptr (GError) ignore_error = NULL;
   void *ptr =
     cogl_buffer_map_range (buffer, 0, buffer->size, access, hints,
                            &ignore_error);
-  g_clear_error (&ignore_error);
   return ptr;
 }
 
@@ -348,12 +350,14 @@ _cogl_buffer_map_range_for_fill_or_fallback (CoglBuffer *buffer,
                                              size_t size)
 {
   CoglContext *ctx = buffer->context;
+  GByteArray *buffer_map_fallback =
+    cogl_context_get_buffer_map_fallback_array (ctx);
   void *ret;
-  GError *ignore_error = NULL;
+  g_autoptr (GError) ignore_error = NULL;
 
-  g_return_val_if_fail (!ctx->buffer_map_fallback_in_use, NULL);
+  g_return_val_if_fail (!cogl_context_get_buffer_map_fallback_in_use (ctx), NULL);
 
-  ctx->buffer_map_fallback_in_use = TRUE;
+  cogl_context_set_buffer_map_fallback_in_use (ctx, TRUE);
 
   ret = cogl_buffer_map_range (buffer,
                                offset,
@@ -365,28 +369,28 @@ _cogl_buffer_map_range_for_fill_or_fallback (CoglBuffer *buffer,
   if (ret)
     return ret;
 
-  g_error_free (ignore_error);
-
   /* If the map fails then we'll use a temporary buffer to fill
      the data and then upload it using cogl_buffer_set_data when
      the buffer is unmapped. The temporary buffer is shared to
      avoid reallocating it every time */
-  g_byte_array_set_size (ctx->buffer_map_fallback_array, size);
-  ctx->buffer_map_fallback_offset = offset;
+  g_byte_array_set_size (buffer_map_fallback, size);
+  cogl_context_set_buffer_map_fallback_offset (ctx, offset);
 
   buffer->flags |= COGL_BUFFER_FLAG_MAPPED_FALLBACK;
 
-  return ctx->buffer_map_fallback_array->data;
+  return buffer_map_fallback->data;
 }
 
 void
 _cogl_buffer_unmap_for_fill_or_fallback (CoglBuffer *buffer)
 {
   CoglContext *ctx = buffer->context;
+  GByteArray *buffer_map_fallback =
+    cogl_context_get_buffer_map_fallback_array (ctx);
 
-  g_return_if_fail (ctx->buffer_map_fallback_in_use);
+  g_return_if_fail (cogl_context_get_buffer_map_fallback_in_use (ctx));
 
-  ctx->buffer_map_fallback_in_use = FALSE;
+  cogl_context_set_buffer_map_fallback_in_use (ctx, FALSE);
 
   if ((buffer->flags & COGL_BUFFER_FLAG_MAPPED_FALLBACK))
     {
@@ -405,9 +409,9 @@ _cogl_buffer_unmap_for_fill_or_fallback (CoglBuffer *buffer)
        * deferred renderers.
        */
       cogl_buffer_set_data (buffer,
-                            ctx->buffer_map_fallback_offset,
-                            ctx->buffer_map_fallback_array->data,
-                            ctx->buffer_map_fallback_array->len);
+                            cogl_context_get_buffer_map_fallback_offset (ctx),
+                            buffer_map_fallback->data,
+                            buffer_map_fallback->len);
       buffer->flags &= ~COGL_BUFFER_FLAG_MAPPED_FALLBACK;
     }
   else
@@ -420,7 +424,7 @@ cogl_buffer_set_data (CoglBuffer *buffer,
                       const void *data,
                       size_t      size)
 {
-  GError *ignore_error = NULL;
+  g_autoptr (GError) ignore_error = NULL;
   gboolean status;
 
   g_return_val_if_fail (COGL_IS_BUFFER (buffer), FALSE);
@@ -442,6 +446,5 @@ cogl_buffer_set_data (CoglBuffer *buffer,
                                      &ignore_error);
     }
 
-  g_clear_error (&ignore_error);
   return status;
 }

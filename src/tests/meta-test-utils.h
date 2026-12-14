@@ -71,8 +71,16 @@ META_EXPORT
 char * meta_test_client_get_id (MetaTestClient *client);
 
 META_EXPORT
+MetaWindowClientType meta_test_client_get_client_type (MetaTestClient *client);
+
+META_EXPORT
 gboolean meta_test_client_wait (MetaTestClient  *client,
                                 GError         **error);
+
+META_EXPORT
+gboolean meta_test_client_do_strv (MetaTestClient  *client,
+                                   const char     **args,
+                                   GError         **error);
 
 META_EXPORT
 gboolean meta_test_client_dov (MetaTestClient  *client,
@@ -122,7 +130,7 @@ META_EXPORT
 void meta_wait_for_monitors_changed (MetaContext *context);
 
 META_EXPORT
-void meta_wait_for_paint (MetaContext *context);
+void meta_wait_for_presented (MetaContext *context);
 
 META_EXPORT
 void meta_wait_for_update (MetaContext *context);
@@ -151,4 +159,28 @@ META_EXPORT
 void meta_wait_test_process (GSubprocess *subprocess);
 
 META_EXPORT
+ClutterCursor * meta_get_current_cursor (MetaContext *context);
+
+META_EXPORT
+void meta_wait_for_cursor_change (MetaContext   *context,
+                                  ClutterCursor *initial_cursor);
+
+META_EXPORT
 void meta_wait_for_window_cursor (MetaContext *context);
+
+META_EXPORT
+void meta_wait_for_effects (MetaWindow *window);
+
+META_EXPORT
+void meta_wait_for_paint (ClutterStage *stage);
+
+META_EXPORT
+void meta_wait_wayland_window_reconfigure (MetaWindow *window);
+
+META_EXPORT
+MetaWindow * meta_find_client_window (MetaContext *context,
+                                      const char  *title);
+
+META_EXPORT
+MetaWindow * meta_wait_for_client_window (MetaContext *context,
+                                          const char  *title);

@@ -189,8 +189,6 @@ typedef enum
 "                                                                         \n"\
 "cogl_color_out *= rounded_rect_coverage (texture_coord);                 \n"
 
-typedef struct _MetaBackgroundLayer MetaBackgroundLayer;
-
 typedef enum
 {
   PIPELINE_VIGNETTE = (1 << 0),
@@ -303,6 +301,7 @@ on_background_changed (MetaBackground        *background,
 {
   invalidate_pipeline (self, CHANGED_BACKGROUND);
   clutter_content_invalidate (CLUTTER_CONTENT (self));
+  g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_BACKGROUND]);
 }
 
 static CoglPipeline *
@@ -959,47 +958,49 @@ meta_background_content_class_init (MetaBackgroundContentClass *klass)
   properties[PROP_META_DISPLAY] =
     g_param_spec_object ("meta-display", NULL, NULL,
                          META_TYPE_DISPLAY,
-                         G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY);
+                         G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_NAME);
 
   properties[PROP_MONITOR] =
     g_param_spec_int ("monitor", NULL, NULL,
                       0, G_MAXINT, 0,
-                      G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY);
+                      G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_NAME);
 
   properties[PROP_BACKGROUND] =
     g_param_spec_object ("background", NULL, NULL,
                          META_TYPE_BACKGROUND,
-                         G_PARAM_READWRITE);
+                         G_PARAM_READWRITE |
+                         G_PARAM_STATIC_STRINGS |
+                         G_PARAM_EXPLICIT_NOTIFY);
 
   properties[PROP_GRADIENT] =
     g_param_spec_boolean ("gradient", NULL, NULL,
                           FALSE,
-                          G_PARAM_READWRITE);
+                          G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   properties[PROP_GRADIENT_HEIGHT] =
     g_param_spec_int ("gradient-height", NULL, NULL,
                       0, G_MAXINT, 0,
-                      G_PARAM_READWRITE);
+                      G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   properties[PROP_GRADIENT_MAX_DARKNESS] =
     g_param_spec_double ("gradient-max-darkness", NULL, NULL,
                          0.0, 1.0, 0.0,
-                         G_PARAM_READWRITE);
+                         G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   properties[PROP_VIGNETTE] =
     g_param_spec_boolean ("vignette", NULL, NULL,
                           FALSE,
-                          G_PARAM_READWRITE);
+                          G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   properties[PROP_VIGNETTE_BRIGHTNESS] =
     g_param_spec_double ("brightness", NULL, NULL,
                          0.0, 1.0, 1.0,
-                         G_PARAM_READWRITE);
+                         G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   properties[PROP_VIGNETTE_SHARPNESS] =
     g_param_spec_double ("vignette-sharpness", NULL, NULL,
                          0.0, G_MAXDOUBLE, 0.0,
-                         G_PARAM_READWRITE);
+                         G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   properties[PROP_ROUNDED_CLIP_RADIUS] =
     g_param_spec_float ("rounded-clip-radius", NULL, NULL,
@@ -1072,6 +1073,7 @@ meta_background_content_set_background (MetaBackgroundContent *self,
 
   invalidate_pipeline (self, CHANGED_BACKGROUND);
   clutter_content_invalidate (CLUTTER_CONTENT (self));
+  g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_BACKGROUND]);
 }
 
 void
@@ -1210,12 +1212,6 @@ meta_background_content_set_rounded_clip_bounds (MetaBackgroundContent *self,
   clutter_content_invalidate (CLUTTER_CONTENT (self));
 }
 
-MtkRegion *
-meta_background_content_get_clip_region (MetaBackgroundContent *self)
-{
-  return self->clip_region;
-}
-
 void
 meta_background_content_cull_unobscured (MetaBackgroundContent *self,
                                          MtkRegion             *unobscured_region)
@@ -1228,4 +1224,10 @@ meta_background_content_cull_redraw_clip (MetaBackgroundContent *self,
                                           MtkRegion             *clip_region)
 {
   set_clip_region (self, clip_region);
+}
+
+MetaBackground *
+meta_background_content_get_background (MetaBackgroundContent *self)
+{
+  return self->background;
 }

@@ -36,18 +36,16 @@
 #include <string.h>
 
 #include "cogl/cogl-context-private.h"
+#include "cogl/cogl-context-egl-private.h"
 #include "cogl/cogl-feature-private.h"
 #include "cogl/cogl-pipeline-private.h"
-#include "cogl/driver/gl/cogl-util-gl-private.h"
+#include "cogl/driver/gl/cogl-driver-gl-private.h"
 #include "cogl/driver/gl/cogl-pipeline-gl-private.h"
 
 #include "cogl/cogl-context-private.h"
 #include "cogl/cogl-pipeline-state-private.h"
 #include "cogl/cogl-glsl-shader-boilerplate.h"
 #include "cogl/driver/gl/cogl-pipeline-vertend-glsl-private.h"
-#include "deprecated/cogl-program-private.h"
-
-const CoglPipelineVertend _cogl_pipeline_glsl_vertend;
 
 struct _CoglPipelineVertendShaderState
 {
@@ -112,13 +110,18 @@ destroy_shader_state (void *user_data)
   CoglContext *ctx = cache->instance->context;
 
   if (shader_state->cache_entry &&
+      shader_state->cache_entry->pipeline &&
       shader_state->cache_entry->pipeline != cache->instance)
     shader_state->cache_entry->usage_count--;
 
   if (--shader_state->ref_count == 0)
     {
       if (shader_state->gl_shader)
-        GE( ctx, glDeleteShader (shader_state->gl_shader) );
+        {
+          CoglDriver *driver = cogl_context_get_driver (ctx);
+
+          GE (driver, glDeleteShader (shader_state->gl_shader));
+        }
 
       g_free (shader_state);
     }
@@ -190,23 +193,30 @@ add_layer_fragment_boilerplate_cb (CoglPipelineLayer *layer,
 }
 
 static char *
-glsl_version_string (CoglContext *ctx)
+glsl_version_string (CoglDriverGL *driver)
 {
-  gboolean needs_es_annotation = ctx->glsl_es && ctx->glsl_major > 1;
+  int major, minor;
+  gboolean needs_es_annotation;
+
+  cogl_driver_gl_get_glsl_version (driver, &major, &minor);
+  needs_es_annotation = cogl_driver_gl_is_es (driver) && major > 1;
 
   return g_strdup_printf ("%d%02d%s",
-                          ctx->glsl_major,
-                          ctx->glsl_minor,
+                          major,
+                          minor,
                           needs_es_annotation ? " es" : "");
 }
 
 static gboolean
-is_glsl140_syntax (CoglContext *ctx)
+is_glsl140_syntax (CoglDriverGL *driver)
 {
-  if (ctx->glsl_es)
-    return COGL_CHECK_GL_VERSION (ctx->glsl_major, ctx->glsl_minor, 3, 0);
+  int major, minor;
 
-  return COGL_CHECK_GL_VERSION (ctx->glsl_major, ctx->glsl_minor, 1, 40);
+  cogl_driver_gl_get_glsl_version (driver, &major, &minor);
+  if (cogl_driver_gl_is_es (driver))
+    return COGL_CHECK_GL_VERSION (major, minor, 3, 0);
+
+  return COGL_CHECK_GL_VERSION (major, minor, 1, 40);
 }
 
 void
@@ -218,6 +228,8 @@ _cogl_glsl_shader_set_source_with_boilerplate (CoglContext *ctx,
                                                const char **strings_in,
                                                const GLint *lengths_in)
 {
+  CoglDriver *driver = cogl_context_get_driver (ctx);
+  CoglDriverGL *driver_gl = COGL_DRIVER_GL (driver);
   const char **strings = g_alloca (sizeof (char *) * (count_in + 5));
   GLint *lengths = g_alloca (sizeof (GLint) * (count_in + 5));
   g_autofree char *glsl_version = NULL;
@@ -226,23 +238,15 @@ _cogl_glsl_shader_set_source_with_boilerplate (CoglContext *ctx,
   int n_layers;
   g_autoptr (GString) layer_declarations = NULL;
 
-  glsl_version = glsl_version_string (ctx);
+  glsl_version = glsl_version_string (driver_gl);
   version_string = g_strdup_printf ("#version %s\n\n", glsl_version);
 
   strings[count] = version_string;
   lengths[count++] = -1;
 
-  if (cogl_context_has_feature (ctx, COGL_FEATURE_ID_TEXTURE_EGL_IMAGE_EXTERNAL))
-    {
-      static const char image_external_extension[] =
-        "#extension GL_OES_EGL_image_external : require\n";
-      strings[count] = image_external_extension;
-      lengths[count++] = sizeof (image_external_extension) - 1;
-    }
-
   if (shader_gl_type == GL_VERTEX_SHADER)
     {
-      if (is_glsl140_syntax (ctx))
+      if (is_glsl140_syntax (driver_gl))
         {
           strings[count] = _COGL_VERTEX_SHADER_FALLBACK_BOILERPLATE;
           lengths[count++] = strlen (_COGL_VERTEX_SHADER_FALLBACK_BOILERPLATE);
@@ -253,7 +257,7 @@ _cogl_glsl_shader_set_source_with_boilerplate (CoglContext *ctx,
     }
   else if (shader_gl_type == GL_FRAGMENT_SHADER)
     {
-      if (is_glsl140_syntax (ctx))
+      if (is_glsl140_syntax (driver_gl))
         {
           strings[count] = _COGL_FRAGMENT_SHADER_FALLBACK_BOILERPLATE;
           lengths[count++] = strlen (_COGL_FRAGMENT_SHADER_FALLBACK_BOILERPLATE);
@@ -334,8 +338,8 @@ _cogl_glsl_shader_set_source_with_boilerplate (CoglContext *ctx,
       g_string_free (buf, TRUE);
     }
 
-  GE( ctx, glShaderSource (shader_gl_handle, count,
-                           (const char **) strings, lengths) );
+  GE (driver, glShaderSource (shader_gl_handle, count,
+                              (const char **) strings, lengths));
 }
 GLuint
 _cogl_pipeline_vertend_glsl_get_shader (CoglPipeline *pipeline)
@@ -407,15 +411,17 @@ add_global_declarations (CoglPipeline *pipeline,
                                                 snippets);
 }
 
-static void
-_cogl_pipeline_vertend_glsl_start (CoglPipeline *pipeline,
-                                   int n_layers,
-                                   unsigned long pipelines_difference)
+void
+cogl_pipeline_vertend_glsl_start (CoglPipeline  *pipeline,
+                                  int            n_layers,
+                                  unsigned long  pipelines_difference)
 {
   CoglPipelineVertendShaderState *shader_state;
   CoglPipelineCacheEntry *cache_entry = NULL;
-  CoglProgram *user_program = cogl_pipeline_get_user_program (pipeline);
   CoglContext *ctx = pipeline->context;
+  CoglContextEGL *context_egl = COGL_CONTEXT_EGL (ctx);
+  GString *header_buffer = cogl_context_egl_get_codegen_header_buffer (context_egl);
+  GString *source_buffer = cogl_context_egl_get_codegen_source_buffer (context_egl);
 
   /* Now lookup our glsl backend private state (allocating if
    * necessary) */
@@ -443,7 +449,7 @@ _cogl_pipeline_vertend_glsl_start (CoglPipeline *pipeline,
                           (COGL_DEBUG_DISABLE_PROGRAM_CACHES))))
             {
               cache_entry =
-                _cogl_pipeline_cache_get_vertex_template (ctx->pipeline_cache,
+                _cogl_pipeline_cache_get_vertex_template (cogl_context_get_pipeline_cache (ctx),
                                                           authority);
 
               shader_state = get_shader_state (cache_entry->pipeline);
@@ -466,21 +472,6 @@ _cogl_pipeline_vertend_glsl_start (CoglPipeline *pipeline,
         set_shader_state (pipeline, shader_state);
     }
 
-  if (user_program)
-    {
-      /* If the user program contains a vertex shader then we don't need
-         to generate one */
-      if (_cogl_program_has_vertex_shader (user_program))
-        {
-          if (shader_state->gl_shader)
-            {
-              GE( ctx, glDeleteShader (shader_state->gl_shader) );
-              shader_state->gl_shader = 0;
-            }
-          return;
-        }
-    }
-
   if (shader_state->gl_shader)
     return;
 
@@ -493,10 +484,10 @@ _cogl_pipeline_vertend_glsl_start (CoglPipeline *pipeline,
      other contains the main function. We need two strings
      because we need to dynamically declare attributes as the
      add_layer callback is invoked */
-  g_string_set_size (ctx->codegen_header_buffer, 0);
-  g_string_set_size (ctx->codegen_source_buffer, 0);
-  shader_state->header = ctx->codegen_header_buffer;
-  shader_state->source = ctx->codegen_source_buffer;
+  g_string_set_size (header_buffer, 0);
+  g_string_set_size (source_buffer, 0);
+  shader_state->header = header_buffer;
+  shader_state->source = source_buffer;
 
   add_layer_declarations (pipeline, shader_state);
   add_global_declarations (pipeline, shader_state);
@@ -527,11 +518,11 @@ _cogl_pipeline_vertend_glsl_start (CoglPipeline *pipeline,
     }
 }
 
-static gboolean
-_cogl_pipeline_vertend_glsl_add_layer (CoglPipeline *pipeline,
-                                       CoglPipelineLayer *layer,
-                                       unsigned long layers_difference,
-                                       CoglFramebuffer *framebuffer)
+gboolean
+cogl_pipeline_vertend_glsl_add_layer (CoglPipeline      *pipeline,
+                                      CoglPipelineLayer *layer,
+                                      unsigned long      layers_difference,
+                                      CoglFramebuffer   *framebuffer)
 {
   CoglPipelineVertendShaderState *shader_state;
   CoglPipelineSnippetData snippet_data;
@@ -598,9 +589,9 @@ _cogl_pipeline_vertend_glsl_add_layer (CoglPipeline *pipeline,
   return TRUE;
 }
 
-static gboolean
-_cogl_pipeline_vertend_glsl_end (CoglPipeline *pipeline,
-                                 unsigned long pipelines_difference)
+gboolean
+cogl_pipeline_vertend_glsl_end (CoglPipeline  *pipeline,
+                                unsigned long  pipelines_difference)
 {
   CoglPipelineVertendShaderState *shader_state;
   CoglContext *ctx = pipeline->context;
@@ -609,6 +600,7 @@ _cogl_pipeline_vertend_glsl_end (CoglPipeline *pipeline,
 
   if (shader_state->source)
     {
+      CoglDriver *driver = cogl_context_get_driver (ctx);
       const char *source_strings[2];
       GLint lengths[2];
       GLint compile_status;
@@ -709,7 +701,7 @@ _cogl_pipeline_vertend_glsl_end (CoglPipeline *pipeline,
       g_string_append (shader_state->source,
                        "}\n");
 
-      GE_RET( shader, ctx, glCreateShader (GL_VERTEX_SHADER) );
+      GE_RET (shader, driver, glCreateShader (GL_VERTEX_SHADER));
 
       lengths[0] = shader_state->header->len;
       source_strings[0] = shader_state->header->str;
@@ -722,17 +714,17 @@ _cogl_pipeline_vertend_glsl_end (CoglPipeline *pipeline,
                                                      2, /* count */
                                                      source_strings, lengths);
 
-      GE( ctx, glCompileShader (shader) );
-      GE( ctx, glGetShaderiv (shader, GL_COMPILE_STATUS, &compile_status) );
+      GE (driver, glCompileShader (shader));
+      GE (driver, glGetShaderiv (shader, GL_COMPILE_STATUS, &compile_status));
 
       if (!compile_status)
         {
           GLint len = 0;
           char *shader_log;
 
-          GE( ctx, glGetShaderiv (shader, GL_INFO_LOG_LENGTH, &len) );
+          GE (driver, glGetShaderiv (shader, GL_INFO_LOG_LENGTH, &len));
           shader_log = g_alloca (len);
-          GE( ctx, glGetShaderInfoLog (shader, len, &len, shader_log) );
+          GE (driver, glGetShaderInfoLog (shader, len, &len, shader_log));
           g_warning ("Shader compilation failed:\n%s", shader_log);
         }
 
@@ -744,10 +736,10 @@ _cogl_pipeline_vertend_glsl_end (CoglPipeline *pipeline,
   return TRUE;
 }
 
-static void
-_cogl_pipeline_vertend_glsl_pre_change_notify (CoglPipeline *pipeline,
-                                               CoglPipelineState change,
-                                               const CoglColor *new_color)
+void
+cogl_pipeline_vertend_glsl_pre_change_notify (CoglPipeline      *pipeline,
+                                              CoglPipelineState  change,
+                                              const CoglColor   *new_color)
 {
   CoglContext *ctx = pipeline->context;
 
@@ -763,11 +755,10 @@ _cogl_pipeline_vertend_glsl_pre_change_notify (CoglPipeline *pipeline,
  * XXX: Don't forget this is *pre* change, we can't read the new value
  * yet!
  */
-static void
-_cogl_pipeline_vertend_glsl_layer_pre_change_notify (
-                                                CoglPipeline *owner,
-                                                CoglPipelineLayer *layer,
-                                                CoglPipelineLayerState change)
+void
+cogl_pipeline_vertend_glsl_layer_pre_change_notify (CoglPipeline           *owner,
+                                                    CoglPipelineLayer      *layer,
+                                                    CoglPipelineLayerState  change)
 {
   CoglPipelineVertendShaderState *shader_state;
 
@@ -785,12 +776,3 @@ _cogl_pipeline_vertend_glsl_layer_pre_change_notify (
    * with each layer and then when a layer changes we would just free
    * the snippet. */
 }
-
-const CoglPipelineVertend _cogl_pipeline_glsl_vertend =
-  {
-    _cogl_pipeline_vertend_glsl_start,
-    _cogl_pipeline_vertend_glsl_add_layer,
-    _cogl_pipeline_vertend_glsl_end,
-    _cogl_pipeline_vertend_glsl_pre_change_notify,
-    _cogl_pipeline_vertend_glsl_layer_pre_change_notify
-  };

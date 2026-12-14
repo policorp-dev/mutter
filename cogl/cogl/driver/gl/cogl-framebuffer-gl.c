@@ -32,17 +32,18 @@
 #include "config.h"
 
 #include "cogl/cogl-context-private.h"
+#include "cogl/cogl-context-egl-private.h"
 #include "cogl/cogl-framebuffer-private.h"
 #include "cogl/cogl-framebuffer.h"
 #include "cogl/cogl-indices-private.h"
 #include "cogl/cogl-offscreen-private.h"
+#include "cogl/cogl-renderer-private.h"
 #include "cogl/cogl-texture-private.h"
-#include "cogl/driver/gl/cogl-util-gl-private.h"
+#include "cogl/driver/gl/cogl-driver-gl-private.h"
 #include "cogl/driver/gl/cogl-framebuffer-gl-private.h"
 #include "cogl/driver/gl/cogl-bitmap-gl-private.h"
 #include "cogl/driver/gl/cogl-buffer-impl-gl-private.h"
-  #include "cogl/driver/gl/cogl-driver-gl-private.h"
-  #include "cogl/driver/gl/cogl-texture-driver-gl-private.h"
+#include "cogl/driver/gl/cogl-texture-driver-gl-private.h"
 
 #include <glib.h>
 #include <string.h>
@@ -62,9 +63,11 @@ context_from_driver (CoglFramebufferDriver *driver)
 static void
 cogl_gl_framebuffer_flush_viewport_state (CoglGlFramebuffer *gl_framebuffer)
 {
-  CoglFramebufferDriver *driver = COGL_FRAMEBUFFER_DRIVER (gl_framebuffer);
+  CoglFramebufferDriver *fb_driver = COGL_FRAMEBUFFER_DRIVER (gl_framebuffer);
   CoglFramebuffer *framebuffer =
-    cogl_framebuffer_driver_get_framebuffer (driver);
+    cogl_framebuffer_driver_get_framebuffer (fb_driver);
+  CoglContext *ctx = cogl_framebuffer_get_context (framebuffer);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
   float viewport_x, viewport_y, viewport_width, viewport_height;
   float gl_viewport_y;
 
@@ -94,7 +97,7 @@ cogl_gl_framebuffer_flush_viewport_state (CoglGlFramebuffer *gl_framebuffer)
              viewport_width,
              viewport_height);
 
-  GE (cogl_framebuffer_get_context (framebuffer),
+  GE (driver,
       glViewport ((GLint) viewport_x,
                   (GLint) gl_viewport_y,
                   (GLsizei) viewport_width,
@@ -115,20 +118,21 @@ cogl_gl_framebuffer_flush_clip_state (CoglGlFramebuffer *gl_framebuffer)
 static void
 cogl_gl_framebuffer_flush_dither_state (CoglGlFramebuffer *gl_framebuffer)
 {
-  CoglFramebufferDriver *driver = COGL_FRAMEBUFFER_DRIVER (gl_framebuffer);
+  CoglFramebufferDriver *fb_driver = COGL_FRAMEBUFFER_DRIVER (gl_framebuffer);
   CoglFramebuffer *framebuffer =
-    cogl_framebuffer_driver_get_framebuffer (driver);
+    cogl_framebuffer_driver_get_framebuffer (fb_driver);
   CoglContext *ctx = cogl_framebuffer_get_context (framebuffer);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
   gboolean is_dither_enabled;
 
   is_dither_enabled = cogl_framebuffer_get_dither_enabled (framebuffer);
-  if (ctx->current_gl_dither_enabled != is_dither_enabled)
+  if (cogl_context_egl_get_current_gl_dither_enabled (COGL_CONTEXT_EGL (ctx)) != is_dither_enabled)
     {
       if (is_dither_enabled)
-        GE (ctx, glEnable (GL_DITHER));
+        GE (driver, glEnable (GL_DITHER));
       else
-        GE (ctx, glDisable (GL_DITHER));
-      ctx->current_gl_dither_enabled = is_dither_enabled;
+        GE (driver, glDisable (GL_DITHER));
+      cogl_context_egl_set_current_gl_dither_enabled (COGL_CONTEXT_EGL (ctx), is_dither_enabled);
     }
 }
 
@@ -165,6 +169,7 @@ cogl_gl_framebuffer_flush_front_face_winding_state (CoglGlFramebuffer *gl_frameb
   CoglFramebuffer *framebuffer =
     cogl_framebuffer_driver_get_framebuffer (driver);
   CoglContext *context = cogl_framebuffer_get_context (framebuffer);
+  CoglPipeline *current_pipeline = cogl_context_get_current_pipeline (context);
   CoglPipelineCullFaceMode mode;
 
   /* NB: The face winding state is actually owned by the current
@@ -173,10 +178,10 @@ cogl_gl_framebuffer_flush_front_face_winding_state (CoglGlFramebuffer *gl_frameb
    * If we don't have a current pipeline then we can just assume that
    * when we later do flush a pipeline we will check the current
    * framebuffer to know how to setup the winding */
-  if (!context->current_pipeline)
+  if (!current_pipeline)
     return;
 
-  mode = cogl_pipeline_get_cull_face_mode (context->current_pipeline);
+  mode = cogl_pipeline_get_cull_face_mode (current_pipeline);
 
   /* If the current CoglPipeline has a culling mode that doesn't care
    * about the winding we can avoid forcing an update of the state and
@@ -188,9 +193,9 @@ cogl_gl_framebuffer_flush_front_face_winding_state (CoglGlFramebuffer *gl_frameb
   /* Since the winding state is really owned by the current pipeline
    * the way we "flush" an updated winding is to dirty the pipeline
    * state... */
-  context->current_pipeline_changes_since_flush |=
-    COGL_PIPELINE_STATE_CULL_FACE;
-  context->current_pipeline_age--;
+  cogl_context_add_current_pipeline_changes_since_flush (context,
+                                                         COGL_PIPELINE_STATE_CULL_FACE);
+  cogl_context_decrement_current_pipeline_age (context);
 }
 
 void
@@ -245,42 +250,42 @@ cogl_gl_framebuffer_bind (CoglGlFramebuffer *gl_framebuffer,
 }
 
 static void
-cogl_gl_framebuffer_clear (CoglFramebufferDriver *driver,
+cogl_gl_framebuffer_clear (CoglFramebufferDriver *fb_driver,
                            unsigned long          buffers,
                            float                  red,
                            float                  green,
                            float                  blue,
                            float                  alpha)
 {
-  CoglContext *ctx = context_from_driver (driver);
+  CoglContext *ctx = context_from_driver (fb_driver);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
   GLbitfield gl_buffers = 0;
 
   if (buffers & COGL_BUFFER_BIT_COLOR)
     {
-      GE( ctx, glClearColor (red, green, blue, alpha) );
+      GE (driver, glClearColor (red, green, blue, alpha));
       gl_buffers |= GL_COLOR_BUFFER_BIT;
     }
 
   if (buffers & COGL_BUFFER_BIT_DEPTH)
     {
       CoglFramebuffer *framebuffer =
-        cogl_framebuffer_driver_get_framebuffer (driver);
+        cogl_framebuffer_driver_get_framebuffer (fb_driver);
       gboolean is_depth_writing_enabled;
 
       gl_buffers |= GL_DEPTH_BUFFER_BIT;
 
       is_depth_writing_enabled =
         cogl_framebuffer_get_depth_write_enabled (framebuffer);
-      if (ctx->depth_writing_enabled_cache != is_depth_writing_enabled)
+      if (cogl_context_egl_get_depth_writing_enabled_cache (COGL_CONTEXT_EGL (ctx)) != is_depth_writing_enabled)
         {
-          GE( ctx, glDepthMask (is_depth_writing_enabled));
+          GE (driver, glDepthMask (is_depth_writing_enabled));
 
-          ctx->depth_writing_enabled_cache = is_depth_writing_enabled;
+          cogl_context_egl_set_depth_writing_enabled_cache (COGL_CONTEXT_EGL (ctx), is_depth_writing_enabled);
 
           /* Make sure the DepthMask is updated when the next primitive is drawn */
-          ctx->current_pipeline_changes_since_flush |=
-            COGL_PIPELINE_STATE_DEPTH;
-          ctx->current_pipeline_age--;
+          cogl_context_add_current_pipeline_changes_since_flush (ctx, COGL_PIPELINE_STATE_DEPTH);
+          cogl_context_decrement_current_pipeline_age (ctx);
         }
     }
 
@@ -288,33 +293,37 @@ cogl_gl_framebuffer_clear (CoglFramebufferDriver *driver,
     gl_buffers |= GL_STENCIL_BUFFER_BIT;
 
 
-  GE (ctx, glClear (gl_buffers));
+  GE (driver, glClear (gl_buffers));
 }
 
 static void
-cogl_gl_framebuffer_finish (CoglFramebufferDriver *driver)
+cogl_gl_framebuffer_finish (CoglFramebufferDriver *fb_driver)
 {
-  CoglContext *ctx = context_from_driver (driver);
+  CoglContext *ctx = context_from_driver (fb_driver);
+  CoglRenderer *renderer = cogl_context_get_renderer (ctx);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
 
   /* Update our "latest" sync fd to contain all previous work */
-  _cogl_context_update_sync (ctx);
+  cogl_renderer_update_sync (renderer);
 
-  ctx->glFinish ();
+  GE (driver, glFinish ());
 }
 
 static void
-cogl_gl_framebuffer_flush (CoglFramebufferDriver *driver)
+cogl_gl_framebuffer_flush (CoglFramebufferDriver *fb_driver)
 {
-  CoglContext *ctx = context_from_driver (driver);
+  CoglContext *ctx = context_from_driver (fb_driver);
+  CoglRenderer *renderer = cogl_context_get_renderer (ctx);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
 
   /* Update our "latest" sync fd to contain all previous work */
-  _cogl_context_update_sync (ctx);
+  cogl_renderer_update_sync (renderer);
 
-  ctx->glFlush ();
+  GE (driver, glFlush ());
 }
 
 static void
-cogl_gl_framebuffer_draw_attributes (CoglFramebufferDriver  *driver,
+cogl_gl_framebuffer_draw_attributes (CoglFramebufferDriver  *fb_driver,
                                      CoglPipeline           *pipeline,
                                      CoglVerticesMode        mode,
                                      int                     first_vertex,
@@ -324,17 +333,19 @@ cogl_gl_framebuffer_draw_attributes (CoglFramebufferDriver  *driver,
                                      CoglDrawFlags           flags)
 {
   CoglFramebuffer *framebuffer =
-    cogl_framebuffer_driver_get_framebuffer (driver);
+    cogl_framebuffer_driver_get_framebuffer (fb_driver);
+  CoglContext *ctx = cogl_framebuffer_get_context (framebuffer);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
 
   _cogl_flush_attributes_state (framebuffer, pipeline, flags,
                                 attributes, n_attributes);
 
-  GE (cogl_framebuffer_get_context (framebuffer),
+  GE (driver,
       glDrawArrays ((GLenum)mode, first_vertex, n_vertices));
 }
 
 static void
-cogl_gl_framebuffer_draw_indexed_attributes (CoglFramebufferDriver  *driver,
+cogl_gl_framebuffer_draw_indexed_attributes (CoglFramebufferDriver  *fb_driver,
                                              CoglPipeline           *pipeline,
                                              CoglVerticesMode        mode,
                                              int                     first_vertex,
@@ -345,7 +356,9 @@ cogl_gl_framebuffer_draw_indexed_attributes (CoglFramebufferDriver  *driver,
                                              CoglDrawFlags           flags)
 {
   CoglFramebuffer *framebuffer =
-    cogl_framebuffer_driver_get_framebuffer (driver);
+    cogl_framebuffer_driver_get_framebuffer (fb_driver);
+  CoglContext *ctx = cogl_framebuffer_get_context (framebuffer);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
   CoglBuffer *buffer;
   uint8_t *base;
   size_t index_size;
@@ -378,7 +391,7 @@ cogl_gl_framebuffer_draw_indexed_attributes (CoglFramebufferDriver  *driver,
       break;
     }
 
-  GE (cogl_framebuffer_get_context (framebuffer),
+  GE (driver,
       glDrawElements ((GLenum)mode,
                       n_vertices,
                       indices_gl_type,
@@ -388,7 +401,7 @@ cogl_gl_framebuffer_draw_indexed_attributes (CoglFramebufferDriver  *driver,
 }
 
 static gboolean
-cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
+cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *fb_driver,
                                              int                     x,
                                              int                     y,
                                              CoglReadPixelsFlags     source,
@@ -396,18 +409,16 @@ cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
                                              GError                **error)
 {
   CoglFramebuffer *framebuffer =
-    cogl_framebuffer_driver_get_framebuffer (driver);
+    cogl_framebuffer_driver_get_framebuffer (fb_driver);
   CoglContext *ctx = cogl_framebuffer_get_context (framebuffer);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
   int framebuffer_height = cogl_framebuffer_get_height (framebuffer);
   int width = cogl_bitmap_get_width (bitmap);
   int height = cogl_bitmap_get_height (bitmap);
   CoglPixelFormat format = cogl_bitmap_get_format (bitmap);
   CoglPixelFormat internal_format =
     cogl_framebuffer_get_internal_format (framebuffer);
-  CoglDriverGLClass *driver_gl_klass = COGL_DRIVER_GL_GET_CLASS (ctx->driver);
-  CoglTextureDriverGL *tex_driver_gl = COGL_TEXTURE_DRIVER_GL (ctx->texture_driver);
-  CoglTextureDriverGLClass *tex_driver_gl_klass =
-    COGL_TEXTURE_DRIVER_GL_GET_CLASS (tex_driver_gl);
+  CoglDriverGLClass *driver_gl_klass = COGL_DRIVER_GL_GET_CLASS (driver);
   CoglPixelFormat read_format;
   GLenum gl_format;
   GLenum gl_type;
@@ -431,23 +442,24 @@ cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
   if (!cogl_framebuffer_is_y_flipped (framebuffer))
     y = framebuffer_height - y - height;
 
-  if (_cogl_has_private_feature (ctx, COGL_PRIVATE_FEATURE_MESA_PACK_INVERT) &&
+  if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_MESA_PACK_INVERT) &&
       (source & COGL_READ_PIXELS_NO_FLIP) == 0 &&
       !cogl_framebuffer_is_y_flipped (framebuffer))
     {
-      if (ctx->driver_id == COGL_DRIVER_ID_GLES2)
+      CoglRenderer *renderer = cogl_context_get_renderer (ctx);
+
+      if (cogl_renderer_get_driver_id (renderer) == COGL_DRIVER_ID_GLES2)
         gl_pack_enum = GL_PACK_REVERSE_ROW_ORDER_ANGLE;
       else
         gl_pack_enum = GL_PACK_INVERT_MESA;
 
-      GE (ctx, glPixelStorei (gl_pack_enum, TRUE));
+      GE (driver, glPixelStorei (gl_pack_enum, TRUE));
       pack_invert_set = TRUE;
     }
   else
     pack_invert_set = FALSE;
 
-  read_format = driver_gl_klass->get_read_pixels_format (COGL_DRIVER_GL (ctx->driver),
-                                                         ctx,
+  read_format = driver_gl_klass->get_read_pixels_format (COGL_DRIVER_GL (driver),
                                                          internal_format,
                                                          format,
                                                          &gl_format,
@@ -458,8 +470,8 @@ cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
 
   bytes_per_pixel = cogl_pixel_format_get_bytes_per_pixel (format, 0);
   stride_mismatch =
-    !_cogl_has_private_feature (ctx,
-                                COGL_PRIVATE_FEATURE_READ_PIXELS_ANY_STRIDE) &&
+    !cogl_driver_has_feature (driver,
+                              COGL_FEATURE_ID_READ_PIXELS_ANY_STRIDE) &&
     (cogl_bitmap_get_rowstride (bitmap) != bytes_per_pixel * width);
 
   if (format_mismatch || stride_mismatch)
@@ -475,21 +487,20 @@ cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
                          (internal_format & COGL_PREMULT_BIT));
         }
 
-      tmp_bmp = _cogl_bitmap_new_with_malloc_buffer (ctx,
-                                                     width, height,
-                                                     read_format,
-                                                     error);
+      tmp_bmp = cogl_bitmap_new_with_malloc_buffer (ctx,
+                                                    width, height,
+                                                    read_format,
+                                                    error);
       if (!tmp_bmp)
         goto EXIT;
 
       bpp = cogl_pixel_format_get_bytes_per_pixel (read_format, 0);
       rowstride = cogl_bitmap_get_rowstride (tmp_bmp);
 
-      tex_driver_gl_klass->prep_gl_for_pixels_download (tex_driver_gl,
-                                                        ctx,
-                                                        rowstride,
-                                                        width,
-                                                        bpp);
+      driver_gl_klass->prep_gl_for_pixels_download (COGL_DRIVER_GL (driver),
+                                                    width,
+                                                    rowstride,
+                                                    bpp);
 
       /* Note: we don't worry about catching errors here since we know
        * we won't be lazily allocating storage for this buffer so it
@@ -499,9 +510,9 @@ cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
                                        COGL_BUFFER_MAP_HINT_DISCARD,
                                        NULL);
 
-      GE( ctx, glReadPixels (x, y, width, height,
-                             gl_format, gl_type,
-                             tmp_data) );
+      GE (driver, glReadPixels (x, y, width, height,
+                                gl_format, gl_type,
+                                tmp_data));
 
       _cogl_bitmap_gl_unbind (tmp_bmp);
 
@@ -550,11 +561,10 @@ cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
 
       bpp = cogl_pixel_format_get_bytes_per_pixel (bmp_format, 0);
 
-      tex_driver_gl_klass->prep_gl_for_pixels_download (tex_driver_gl,
-                                                        ctx,
-                                                        rowstride,
-                                                        width,
-                                                        bpp);
+      driver_gl_klass->prep_gl_for_pixels_download (COGL_DRIVER_GL (driver),
+                                                    width,
+                                                    rowstride,
+                                                    bpp);
 
       pixels = _cogl_bitmap_gl_bind (shared_bmp,
                                      COGL_BUFFER_ACCESS_WRITE,
@@ -570,10 +580,10 @@ cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
           goto EXIT;
         }
 
-      GE( ctx, glReadPixels (x, y,
-                             width, height,
-                             gl_format, gl_type,
-                             pixels) );
+      GE (driver, glReadPixels (x, y,
+                                width, height,
+                                gl_format, gl_type,
+                                pixels));
 
       _cogl_bitmap_gl_unbind (shared_bmp);
 
@@ -599,11 +609,11 @@ cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
       uint8_t *pixels;
 
       rowstride = cogl_bitmap_get_rowstride (bitmap);
-      pixels = _cogl_bitmap_map (bitmap,
-                                 COGL_BUFFER_ACCESS_READ |
-                                 COGL_BUFFER_ACCESS_WRITE,
-                                 0, /* hints */
-                                 error);
+      pixels = cogl_bitmap_map (bitmap,
+                                COGL_BUFFER_ACCESS_READ |
+                                COGL_BUFFER_ACCESS_WRITE,
+                                0, /* hints */
+                                error);
 
       if (pixels == NULL)
         goto EXIT;
@@ -625,7 +635,7 @@ cogl_gl_framebuffer_read_pixels_into_bitmap (CoglFramebufferDriver  *driver,
             }
         }
 
-      _cogl_bitmap_unmap (bitmap);
+      cogl_bitmap_unmap (bitmap);
     }
 
   status = TRUE;
@@ -636,7 +646,7 @@ EXIT:
    * to interfere with other Cogl components so all other code can assume that
    * we leave the pack_invert state off. */
   if (pack_invert_set)
-    GE (ctx, glPixelStorei (gl_pack_enum, FALSE));
+    GE (driver, glPixelStorei (gl_pack_enum, FALSE));
 
   return status;
 }

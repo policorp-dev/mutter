@@ -330,7 +330,7 @@ on_overlay_key (MetaDisplay   *display,
     }
   else
     {
-      g_clear_pointer (&test_shell->overview.grab, clutter_grab_dismiss);
+      g_clear_object (&test_shell->overview.grab);
       clutter_stage_set_key_focus (stage,
                                    g_steal_pointer (&test_shell->overview.prev_focus));
     }
@@ -489,7 +489,7 @@ meta_test_shell_switch_workspace (MetaPlugin          *plugin,
                    NULL);
 }
 
-static void
+static gboolean
 restore_scale_idle (gpointer user_data)
 {
   EffectCompleteData *data = user_data;
@@ -499,7 +499,6 @@ restore_scale_idle (gpointer user_data)
   ActorPrivate *actor_priv;
 
   actor_priv = get_actor_private (META_WINDOW_ACTOR (data->actor));
-  actor_priv->minimize_timeline = NULL;
   actor_priv->minimize_stopped_id = 0;
 
   clutter_actor_hide (data->actor);
@@ -508,6 +507,13 @@ restore_scale_idle (gpointer user_data)
 
   meta_plugin_minimize_completed (plugin, window_actor);
 
+  return G_SOURCE_REMOVE;
+}
+
+
+static void
+effect_complete_data_free (EffectCompleteData *data)
+{
   g_free (data->effect_data);
   g_free (data);
 }
@@ -520,8 +526,11 @@ on_minimize_effect_stopped (ClutterTimeline    *timeline,
   MetaWindowActor *window_actor = META_WINDOW_ACTOR (data->actor);
   ActorPrivate *actor_priv = get_actor_private (window_actor);
 
+  actor_priv->minimize_timeline = NULL;
   actor_priv->minimize_stopped_id =
-    g_idle_add_once (restore_scale_idle, data);
+    g_idle_add_full (G_PRIORITY_DEFAULT_IDLE,
+                     restore_scale_idle,
+                     data, (GDestroyNotify) effect_complete_data_free);
 }
 
 static void
@@ -651,6 +660,7 @@ on_destroy_effect_stopped (ClutterTimeline    *timeline,
   actor_priv->destroy_timeline = NULL;
 
   meta_plugin_destroy_completed (plugin, window_actor);
+  effect_complete_data_free (data);
 }
 
 static void
@@ -852,6 +862,7 @@ meta_test_shell_finalize (GObject *object)
 {
   MetaTestShell *test_shell = META_TEST_SHELL (object);
 
+  g_clear_object (&test_shell->overview.grab);
   g_clear_pointer (&test_shell->background_color, cogl_color_free);
 
   G_OBJECT_CLASS (meta_test_shell_parent_class)->finalize (object);

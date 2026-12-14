@@ -1,3 +1,5 @@
+default_test_timeout = 60
+
 mutter_test_sources = [
   'meta-backend-test.c',
   'meta-backend-test.h',
@@ -58,6 +60,7 @@ tests_deps = [
   locally_compiled_schemas_dep,
   wayland_client_dep,
   gvdb_dep,
+  umockdev_dep,
 ]
 
 if libevdev_dep.found()
@@ -65,6 +68,16 @@ if libevdev_dep.found()
     libevdev_dep,
   ]
 endif
+
+libasan_preloader = shared_library(
+  'asan-preloader',
+  ['asan-preloader.c'],
+  gnu_symbol_visibility: 'default',
+  override_options: {'b_sanitize': ''},
+  install_rpath: pkglibdir,
+  install_dir: pkglibdir,
+  install: true,
+)
 
 libmutter_test = shared_library(libmutter_test_name,
                                 mutter_test_sources,
@@ -141,6 +154,11 @@ gnome.compile_schemas(
   depend_files: 'org.gnome.mutter.test.gschema.xml',
 )
 
+if have_asan_tests
+  test_ld_preload = [libasan_preloader.full_path()]
+endif
+test_ld_preload += ['libumockdev-preload.so.0']
+
 if have_cogl_tests
   subdir('cogl')
 endif
@@ -152,6 +170,9 @@ endif
 subdir('protocol')
 subdir('drm-mock')
 subdir('wayland-test-clients')
+if get_option('xwayland')
+  subdir('x11-test-clients')
+endif
 
 test_env = environment()
 
@@ -164,9 +185,14 @@ test_env_variables = {
   'MUTTER_GDCTL_TEST_RESULT_DIR': mutter_builddir / 'meson-logs' / 'tests' / 'gdctl',
   'GSETTINGS_SCHEMA_DIR': ':'.join([mutter_builddir / 'src' / 'tests',
                                     locally_compiled_schemas_dir]),
+  'MUTTER_DEBUG_A11Y_MANAGER_WITHOUT_ACCESS_CONTROL': '1',
+  'LD_PRELOAD': ':'.join(test_ld_preload),
 }
 
 foreach name, value: test_env_variables
+  test_env.set(name, value)
+endforeach
+foreach name, value: sanitizer_variables
   test_env.set(name, value)
 endforeach
 
@@ -206,8 +232,6 @@ test_runner = executable('mutter-test-runner',
   install_rpath: pkglibdir,
 )
 
-meta_dbus_runner = find_program('meta-dbus-runner.py')
-
 tests_datadir = pkgdatadir / 'tests'
 
 install_data(
@@ -238,10 +262,22 @@ endif
 wayland_test_utils = [
   'meta-wayland-test-driver.c',
   'meta-wayland-test-driver.h',
+  'meta-wayland-test-runner.c',
+  'meta-wayland-test-runner.h',
   'meta-wayland-test-utils.c',
   'meta-wayland-test-utils.h',
   test_driver_server_header,
   test_driver_protocol_code,
+]
+
+monitor_tests_common = [
+  'monitor-tests-common.c',
+  'monitor-tests-common.h',
+]
+
+monitor_tests_common_deps = [
+  test_client,
+  x11_frames,
 ]
 
 # The test_cases is a list of dictionaries each one representing one test case.
@@ -254,6 +290,23 @@ test_cases = []
 privileged_test_cases = []
 
 subdir('mtk')
+
+backlight_client = executable('monitor-backlight-client',
+  sources: [
+    'monitor-backlight-client.c',
+    built_dbus_sources['meta-dbus-display-config'],
+  ],
+  include_directories: tests_includes,
+  c_args: [
+    tests_c_args,
+    '-DG_LOG_DOMAIN="mutter-monitor-backlight-test-client"',
+  ],
+  dependencies: [
+    gio_dep,
+  ],
+  install: have_installed_tests,
+  install_dir: mutter_installed_tests_libexecdir,
+)
 
 test_cases += [
   {
@@ -276,13 +329,135 @@ test_cases += [
     ],
   },
   {
-    'name': 'monitor-unit',
+    'name': 'monitor-color-tests',
     'suite': 'backend',
-    'timeout': 300,
-    'sources': [ 'monitor-unit-tests.c', ],
+    'sources': [
+      'monitor-color-tests.c',
+      monitor_tests_common,
+    ],
     'depends': [
-      test_client,
-      x11_frames,
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'monitor-storage-tests',
+    'suite': 'backend',
+    'sources': [
+      'monitor-storage-tests.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'monitor-config-tests',
+    'suite': 'backend',
+    'sources': [
+      'monitor-config-tests.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'monitor-orientation-tests',
+    'suite': 'backend',
+    'sources': [
+      'monitor-orientation-tests.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'monitor-orientation-phone-tests',
+    'suite': 'backend',
+    'sources': [
+      'monitor-orientation-phone-tests.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'monitor-custom-config-tests',
+    'suite': 'backend',
+    'sources': [
+      'monitor-custom-config-tests.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'monitor-scale-tests',
+    'suite': 'backend',
+    'sources': [
+      'monitor-scale-tests.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'monitor-config-migration-tests',
+    'suite': 'backend',
+    'sources': [
+      'monitor-config-migration-tests.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'monitor-config-policy-tests',
+    'suite': 'backend',
+    'sources': [
+      'monitor-config-policy-tests.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'monitor-dbus-tests',
+    'suite': 'backend',
+    'sources': [
+      'monitor-dbus-tests.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'monitor-abstraction-tests',
+    'suite': 'backend',
+    'sources': [
+      'monitor-abstraction-tests.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
+    ],
+  },
+  {
+    'name': 'tiling-hotplug-test',
+    'suite': 'backend',
+    'sources': [
+      'tiling-hotplug-test.c',
+      monitor_tests_common,
+    ],
+    'depends': [
+      monitor_tests_common_deps,
     ],
   },
   {
@@ -293,12 +468,15 @@ test_cases += [
   {
     'name': 'monitor-backlight',
     'suite': 'backend',
-    'sources': [ 'monitor-backlight-tests.c', ]
+    'sources': [ 'monitor-backlight-tests.c', ],
+    'depends': [
+      backlight_client,
+    ],
   },
   {
-    'name': 'monitor-dbus',
+    'name': 'monitor-gdctl',
     'suite': 'backend',
-    'sources': [ 'monitor-dbus-tests.c', ],
+    'sources': [ 'monitor-gdctl-tests.c', ],
     'args': gdctl.full_path(),
     'installed_args': bindir / 'gdctl',
   },
@@ -310,11 +488,6 @@ test_cases += [
       test_client,
       x11_frames,
     ],
-  },
-  {
-    'name': 'anonymous-file',
-    'suite': 'unit',
-    'sources': [ 'anonymous-file.c', ],
   },
   {
     'name': 'edid',
@@ -348,6 +521,11 @@ test_cases += [
     'name': 'debug-control',
     'suite': 'core',
     'sources': [ 'debug-control-tests.c', ],
+  },
+  {
+    'name': 'window-created',
+    'suite': 'core',
+    'sources': [ 'window-created-tests.c', ],
   },
 ]
 
@@ -383,21 +561,24 @@ screen_cast_client = executable('mutter-screen-cast-client',
   install_rpath: pkglibdir,
 )
 
-backlight_client = executable('monitor-backlight-client',
+screen_cast_client_driver = executable('mutter-screen-cast-client-driver',
   sources: [
-    'monitor-backlight-client.c',
-    built_dbus_sources['meta-dbus-display-config'],
+    'screen-cast-client-driver.c',
+    built_dbus_sources['meta-dbus-remote-desktop'],
+    built_dbus_sources['meta-dbus-screen-cast'],
   ],
   include_directories: tests_includes,
   c_args: [
     tests_c_args,
-    '-DG_LOG_DOMAIN="mutter-monitor-backlight-test-client"',
+    '-DG_LOG_DOMAIN="mutter-screen-cast-client-driver"',
   ],
   dependencies: [
     gio_dep,
+    libpipewire_dep,
   ],
   install: have_installed_tests,
   install_dir: mutter_installed_tests_libexecdir,
+  install_rpath: pkglibdir,
 )
 
 input_capture_client = executable('mutter-input-capture-test-client',
@@ -485,6 +666,7 @@ test_cases += [
     ],
     'depends': [
       screen_cast_client,
+      screen_cast_client_driver,
     ],
   },
   {
@@ -567,6 +749,13 @@ test_cases += [
       remote_desktop_tests_client,
     ],
   },
+  {
+    'name': 'keyboard-map-tests',
+    'suite': 'backends/native',
+    'sources': [
+      'keyboard-map-tests.c',
+    ],
+  }
 ]
 
 # KMS tests
@@ -635,20 +824,23 @@ kms_test_cases = [
     'variants': [['', test_env_variables + kms_thread_user_variables]],
   },
   {
-    'name': 'kms',
-    'suite': 'backends/native/kms',
-    'sources': [
-      #'meta-kms-test-utils.c',
-      #'meta-kms-test-utils.h',
-      'native-kms.c',
-    ],
-    'variants': [['', test_env_variables ]],
-  },
-  {
     'name': 'kms-render',
     'suite': 'backends/native/kms',
     'sources': [
+      'meta-kms-test-utils.c',
+      'meta-kms-test-utils.h',
       'native-kms-render.c',
+      wayland_test_utils,
+    ],
+    'variants': kms_test_variants,
+  },
+  {
+    'name': 'kms-direct-scanout',
+    'suite': 'backends/native/kms',
+    'sources': [
+      'meta-kms-test-utils.c',
+      'meta-kms-test-utils.h',
+      'native-kms-direct-scanout.c',
       wayland_test_utils,
     ],
     'variants': kms_test_variants,
@@ -752,6 +944,17 @@ wayland_test_cases = [
     ],
   },
   {
+    'name': 'wayland-color-representation',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-color-representation-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('color-representation'),
+    ],
+  },
+  {
     'name': 'wayland-drm-lease',
     'suite': 'wayland',
     'sources': [
@@ -761,6 +964,17 @@ wayland_test_cases = [
     'variants': [['', test_env_variables + {'MUTTER_DEBUG_LEASE_CONNECTORS': 'Virtual-1'}]],
     'depends': [
       test_client_executables.get('drm-lease'),
+    ],
+  },
+  {
+    'name': 'wayland-keyboard',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-keyboard-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('keyboard'),
     ],
   },
   {
@@ -786,39 +1000,212 @@ wayland_test_cases = [
     ],
   },
   {
-    'name': 'wayland-unit',
+    'name': 'wayland-stable-rounding',
     'suite': 'wayland',
     'sources': [
-      'wayland-unit-tests.c',
+      'wayland-stable-rounding-test.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('stable-rounding'),
+    ],
+  },
+  {
+    'name': 'wayland-buffer',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-buffer-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('buffer-transform'),
+      test_client_executables.get('single-pixel-buffer'),
+      test_client_executables.get('ycbcr'),
+      test_client_executables.get('shm-destroy-before-release'),
+    ],
+  },
+  {
+    'name': 'wayland-subsurface',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-subsurface-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('invalid-subsurfaces'),
+      test_client_executables.get('subsurface-corner-cases'),
+      test_client_executables.get('subsurface-parent-unmapped'),
+      test_client_executables.get('subsurface-remap-toplevel'),
+      test_client_executables.get('subsurface-reparenting'),
+    ],
+  },
+  {
+    'name': 'wayland-xdg-shell',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-xdg-shell-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client,
+      test_client_executables.get('xdg-apply-limits'),
+      test_client_executables.get('invalid-size-limits-on-map-client'),
+      test_client_executables.get('invalid-geometry'),
+      test_client_executables.get('invalid-xdg-shell-actions'),
+      test_client_executables.get('xdg-toplevel-bounds'),
+      test_client_executables.get('toplevel-reuse-surface'),
+      test_client_executables.get('toplevel-show-states'),
+      test_client_executables.get('resize-state'),
+    ],
+  },
+  {
+    'name': 'wayland-xdg-toplevel-suspended',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-xdg-toplevel-suspended-tests.c',
+      wayland_test_utils,
+    ],
+    'timeout': 120,
+    'depends': [
+      test_client_executables.get('xdg-toplevel-suspended'),
+    ],
+  },
+  {
+    'name': 'wayland-xdg-activation',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-xdg-activation-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('xdg-activation-no-serial'),
+      test_client_executables.get('xdg-activation-before-mapped'),
+    ],
+  },
+  {
+    'name': 'wayland-xdg-session-management',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-xdg-session-management-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('xdg-session-management'),
+      test_client_executables.get('xdg-session-management-replace'),
+      test_client_executables.get('xdg-session-management-restore'),
+    ],
+  },
+  {
+    'name': 'wayland-idle-inhibit',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-idle-inhibit-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('idle-inhibit'),
+    ],
+  },
+  {
+    'name': 'wayland-cursor',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-cursor-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('cursor-shape'),
+      test_client_executables.get('delayed-cursor'),
+    ],
+  },
+  {
+    'name': 'wayland-xdg-foreign',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-xdg-foreign-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('xdg-foreign'),
+      test_client_executables.get('xdg-foreign-parent-of-destroyed'),
+    ],
+  },
+  {
+    'name': 'wayland-xdg-toplevel-tag',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-xdg-toplevel-tag-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('xdg-toplevel-tag'),
+    ],
+  },
+  {
+    'name': 'wayland-global-filter',
+    'suite': 'wayland',
+    'sources': [
+      'wayland-global-filter-tests.c',
       dummy_client_header,
       dummy_server_header,
       dummy_protocol_code,
       wayland_test_utils,
     ],
+  },
+  {
+    'name': 'window-config',
+    'suite': 'wayland',
+    'sources': [
+      'window-config-tests.c',
+      wayland_test_utils,
+    ],
     'depends': [
       test_client,
-      test_client_executables.get('buffer-transform'),
-      test_client_executables.get('cursor-shape'),
-      test_client_executables.get('dma-buf-scanout'),
-      test_client_executables.get('fractional-scale'),
-      test_client_executables.get('fullscreen'),
-      test_client_executables.get('idle-inhibit'),
-      test_client_executables.get('invalid-subsurfaces'),
-      test_client_executables.get('invalid-xdg-shell-actions'),
-      test_client_executables.get('kms-cursor-hotplug-helper'),
-      test_client_executables.get('service-client'),
-      test_client_executables.get('single-pixel-buffer'),
-      test_client_executables.get('subsurface-corner-cases'),
-      test_client_executables.get('subsurface-parent-unmapped'),
-      test_client_executables.get('subsurface-remap-toplevel'),
-      test_client_executables.get('subsurface-reparenting'),
-      test_client_executables.get('xdg-activation'),
-      test_client_executables.get('xdg-apply-limits'),
-      test_client_executables.get('xdg-foreign'),
-      test_client_executables.get('xdg-toplevel-bounds'),
-      test_client_executables.get('xdg-session-management'),
-      test_client_executables.get('xdg-session-management-replace'),
-      test_client_executables.get('ycbcr'),
+    ],
+  },
+  {
+    'name': 'external-constraint',
+    'suite': 'wayland',
+    'sources': [
+      'external-constraint-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client,
+    ],
+  },
+  {
+    'name': 'window-mapped-inhibit',
+    'suite': 'wayland',
+    'sources': [
+      'window-mapped-inhibit-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client,
+    ],
+  },
+  {
+    'name': 'viewport-tests',
+    'suite': 'wayland',
+    'sources': [
+      'viewport-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('buffer-less-viewport-client'),
+    ],
+  },
+  {
+    'name': 'dnd-tests',
+    'suite': 'wayland',
+    'sources': [
+      'dnd-tests.c',
+      wayland_test_utils,
+    ],
+    'depends': [
+      test_client_executables.get('dnd-order'),
+      test_client_executables.get('touch-dnd-same-surface'),
     ],
   },
 ]
@@ -841,6 +1228,11 @@ if have_xwayland
     install_rpath: pkglibdir,
   )
 
+  x11_test_utils = [
+    'meta-x11-test-utils.c',
+    'meta-x11-test-utils.h',
+  ]
+
   test_cases += [
     {
       'name': 'wayland-x11-interop',
@@ -849,7 +1241,6 @@ if have_xwayland
         'wayland-x11-interop-tests.c',
         wayland_test_client_utils,
         wayland_test_utils,
-        wayland_protocol_files['mutter-x11-interop']['protocol-code'],
         built_dbus_sources['meta-dbus-service-channel'],
       ],
       'depends': [
@@ -869,6 +1260,18 @@ if have_xwayland
         'xwayland-tests.c',
       ],
     },
+    {
+      'name': 'x11-tests',
+      'suite': 'x11',
+      'depends': [
+        x11_test_client_executables['xwayland-allow-commits-test'],
+        x11_test_client_executables['user-position'],
+      ],
+      'sources': [
+        'x11-tests.c',
+        x11_test_utils,
+      ],
+    },
   ]
 endif
 
@@ -879,6 +1282,7 @@ test_cases += [
     'suite': 'wayland',
     'sources': [
       'service-channel-tests.c',
+      wayland_test_client_utils,
       wayland_test_utils,
     ],
     'depends': [
@@ -904,15 +1308,15 @@ foreach test_case: test_cases
   test_depends = [ default_plugin ] + test_case.get('depends', [])
 
   args = test_case.get('args', [])
+  test_case_env = test_case.get('env', test_env)
 
-  message('test @0@ args: @1@'.format(test_case['name'], args))
   test(test_case['name'], test_executable,
     suite: ['core', 'mutter/' + test_case['suite']],
     args: args,
-    env: test_env,
+    env: test_case_env,
     depends: test_depends,
     is_parallel: false,
-    timeout: test_case.get('timeout', 60),
+    timeout: test_case.get('timeout', default_test_timeout),
   )
 endforeach
 
@@ -930,6 +1334,7 @@ stacking_tests = [
   'closed-transient-no-input-parents-queued-default-focus-destroyed',
   'closed-transient-only-take-focus-parents',
   'minimized',
+  'unminimize',
   'mixed-windows',
   'set-parent',
   'override-redirect',
@@ -938,6 +1343,7 @@ stacking_tests = [
   'restore-size',
   'unmaximize-new-size',
   'fullscreen-maximize',
+  'fullscreen-unmaximize',
   'unfullscreen-strut-change',
   'strut-changes',
   'restore-position',
@@ -945,13 +1351,17 @@ stacking_tests = [
   'modals',
   'map-fixed-size',
   'client-resize-respect-constraints',
+  'client-resize-focus-change',
   'map-on-hotplug',
   'workspace-basic',
   'workspace-test',
+  'workspace-maximized',
   'always-on-top',
   'always-on-top-map-new-maximized',
   'always-on-top-map-new-partial',
   'focus-default-window-globally-active-input',
+  'focus-default-window-desktop-last-wayland',
+  'focus-default-window-desktop-last-x11',
   'workspace-unmanaging-window',
   'click-to-focus-and-raise',
   'workspace-only-on-primary-focus',
@@ -961,11 +1371,49 @@ stacking_tests = [
   'sloppy-focus',
   'sloppy-focus-pointer-rest',
   'sloppy-focus-auto-raise',
+  'sloppy-focus-switch-with-keyboard',
   'sticky',
   'sticky-modals',
   'sticky-transients',
   'strut-monitor-changes',
   'window-placement',
+  'x11-move',
+  'x11-size',
+  'map-maximized',
+  'map-fullscreen',
+  'fullscreen-on-monitor',
+  'tiling',
+  'interactive-move',
+  'map-on-monitor',
+  'popups',
+  'popup-positions',
+  'popup-focus',
+  'auto-maximize',
+  'auto-maximize-dialog',
+  'drag-restore-maximized',
+  'drag-maximized-to-monitor',
+  'drag-workarea-invalidation',
+  'drag-then-unmaximize',
+  'drag-cancel',
+  'drag-restore-initial',
+  'drag-maximized-then-remaximize',
+  'monitors-changed-position',
+  'multi-monitor-placement',
+  'unmaximize-placement',
+  'resize-after-unmaximize',
+  'maximize-unmaximize-race',
+  'partially-maximized',
+  'move-to-monitor',
+  'keyboard-resize',
+  'move-to-smaller-monitor',
+  'move-to-monitor-minimized',
+  'fullscreen-after-tiled',
+  'shake-loose-and-insta-maximize',
+  'move-maximized-to-monitor',
+  'barrier-race',
+  'unmaximize-headless',
+  'map-after-headless',
+  'partial-unmaximize',
 ]
 
 foreach stacking_test: stacking_tests
@@ -976,7 +1424,7 @@ foreach stacking_test: stacking_tests
       files('stacking' / stacking_test + '.metatest'),
     ],
     is_parallel: false,
-    timeout: 60,
+    timeout: default_test_timeout,
     should_fail: stacking_test.startswith('fixme-'),
   )
 endforeach
@@ -1008,8 +1456,21 @@ if have_kvm_tests or have_tty_tests
     )
 
     foreach variant: variants
+      asan_ld_preload = []
+      if have_asan_tests
+        asan_ld_preload += [libasan_preloader.full_path()]
+      endif
+
+      variables = variant[1] + {
+        'LD_PRELOAD': ':'.join(asan_ld_preload),
+        'META_DBUS_RUNNER_DISABLE_LOGIND_PASSTHROUGH': '1',
+      }
+
       variant_env = environment()
-      foreach name, value: variant[1]
+      foreach name, value: variables
+        variant_env.set(name, value)
+      endforeach
+      foreach name, value: sanitizer_variables
         variant_env.set(name, value)
       endforeach
       privileged_tests += [
@@ -1017,7 +1478,7 @@ if have_kvm_tests or have_tty_tests
           'name': '@0@@1@'.format(test_case['name'], variant[0]),
           'suite': test_case['suite'],
           'executable': test_executable,
-          'variables': variant[1],
+          'variables': variables,
           'env': variant_env,
         },
       ]
@@ -1034,44 +1495,10 @@ if have_kvm_tests or have_tty_tests
         suite: ['core', 'mutter/tty', 'mutter/tty/' + test_case['suite']],
         env: test_case['env'],
         is_parallel: false,
-        timeout: 60,
+        timeout: default_test_timeout,
       )
     endforeach
   endif
-endif
-
-if have_x11_tests
-  xvfb_args = [
-    '-a',
-    '-s',
-    '+iglx -noreset',
-  ]
-
-  zenity = find_program('zenity', required: true)
-
-  foreach mode: ['', 'sync']
-    x11_env = test_env
-    x11_env.set('ZENITY', zenity.full_path())
-    if mode == 'sync'
-      x11_env.set('MUTTER_SYNC', '1')
-    endif
-    test('x11' + (mode != '' ? '-' + mode : ''), xvfb,
-      args: [
-        xvfb_args,
-        find_program('x11-test.sh').full_path(),
-        mutter.full_path(),
-      ],
-      depends: [
-        mutter,
-        default_plugin,
-        x11_frames,
-      ],
-      env: x11_env,
-      suite: ['core', 'mutter/x11'],
-      is_parallel: false,
-      timeout: 60,
-    )
-  endforeach
 endif
 
 tools_test_env = test_env
@@ -1083,6 +1510,7 @@ test('get-state-tool-gio', mutter,
     '--mutter-plugin=@0@'.format(default_plugin.full_path()),
     '--virtual-monitor', '800x600',
     '--wayland-display', 'get-state-gio',
+    '--',
     get_state_tool.full_path(),
   ],
   depends: [
@@ -1091,7 +1519,7 @@ test('get-state-tool-gio', mutter,
   suite: ['tools'],
   env: tools_test_env,
   is_parallel: false,
-  timeout: 60,
+  timeout: default_test_timeout,
 )
 
 test('get-state-tool-gdbus', mutter,
@@ -1110,12 +1538,17 @@ test('get-state-tool-gdbus', mutter,
   suite: ['tools'],
   env: tools_test_env,
   is_parallel: false,
-  timeout: 60,
+  timeout: default_test_timeout,
 )
 
 # Installed tests
 
 if have_installed_tests
+  sanitizer_assignments = []
+  foreach name, value: sanitizer_variables
+    sanitizer_assignments += [f'@name@=@value@']
+  endforeach
+
   install_subdir('stacking', install_dir: tests_datadir)
 
   foreach stacking_test: stacking_tests
@@ -1125,6 +1558,8 @@ if have_installed_tests
     stacking_installed_tests_cdata.set('pkgdatadir', pkgdatadir)
     stacking_installed_tests_cdata.set('tests_datadir', tests_datadir)
     stacking_installed_tests_cdata.set('stacking_test', stacking_test)
+    stacking_installed_tests_cdata.set('ldpreload', ':'.join(test_ld_preload))
+    stacking_installed_tests_cdata.set('sanitizervariables', ' '.join(sanitizer_assignments))
 
     configure_file(
       input: 'stacking.test.in',
@@ -1172,6 +1607,8 @@ if have_installed_tests
     installed_tests_cdata.set('testexecutable', 'mutter-' + test_case['name'])
     installed_tests_cdata.set('testargs', ' '.join(args))
     installed_tests_cdata.set('runnerargs', ' '.join(runner_args))
+    installed_tests_cdata.set('ldpreload', ':'.join(test_ld_preload))
+    installed_tests_cdata.set('sanitizervariables', ' '.join(sanitizer_assignments))
 
     configure_file(
       input: 'generic.test.in',

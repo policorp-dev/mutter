@@ -57,14 +57,13 @@ struct _MetaXWaylandManager
   MetaXWaylandConnection private_connection;
   MetaXWaylandConnection public_connection;
 
-  guint abstract_fd_watch_id;
-  guint unix_fd_watch_id;
+  GSource *abstract_fd_watch;
+  GSource *unix_fd_watch;
 
   gulong prepare_shutdown_id;
 
   struct wl_display *wayland_display;
   struct wl_client *client;
-  struct wl_resource *xserver_resource;
   char *auth_file;
 
   GCancellable *xserver_died_cancellable;

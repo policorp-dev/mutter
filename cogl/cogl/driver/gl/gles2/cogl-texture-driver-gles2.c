@@ -43,8 +43,8 @@
 #include "cogl/cogl-pipeline.h"
 #include "cogl/cogl-context-private.h"
 #include "cogl/driver/gl/gles2/cogl-texture-driver-gles2-private.h"
+#include "cogl/driver/gl/cogl-driver-gl-private.h"
 #include "cogl/driver/gl/cogl-pipeline-gl-private.h"
-#include "cogl/driver/gl/cogl-util-gl-private.h"
 #include "cogl/driver/gl/cogl-texture-gl-private.h"
 #include "cogl/driver/gl/cogl-bitmap-gl-private.h"
 
@@ -82,14 +82,15 @@ G_DEFINE_FINAL_TYPE (CoglTextureDriverGLES2,
                      COGL_TYPE_TEXTURE_DRIVER_GL)
 
 static GLuint
-cogl_texture_driver_gles2_gen (CoglTextureDriverGL *driver,
+cogl_texture_driver_gles2_gen (CoglTextureDriverGL *tex_driver,
                                CoglContext         *ctx,
                                GLenum               gl_target,
                                CoglPixelFormat      internal_format)
 {
+  CoglDriver *driver = cogl_context_get_driver (ctx);
   GLuint tex;
 
-  GE (ctx, glGenTextures (1, &tex));
+  GE (driver, glGenTextures (1, &tex));
 
   _cogl_bind_gl_texture_transient (ctx, gl_target, tex);
 
@@ -98,9 +99,9 @@ cogl_texture_driver_gles2_gen (CoglTextureDriverGL *driver,
     case GL_TEXTURE_2D:
     case GL_TEXTURE_3D:
       /* GL_TEXTURE_MAG_FILTER defaults to GL_LINEAR, no need to set it */
-      GE( ctx, glTexParameteri (gl_target,
-                                GL_TEXTURE_MIN_FILTER,
-                                GL_LINEAR) );
+      GE (driver, glTexParameteri (gl_target,
+                                   GL_TEXTURE_MIN_FILTER,
+                                   GL_LINEAR));
       break;
 
     default:
@@ -117,13 +118,15 @@ prep_gl_for_pixels_upload_full (CoglContext *ctx,
                                 int pixels_src_y,
                                 int pixels_bpp)
 {
-  if (_cogl_has_private_feature (ctx, COGL_PRIVATE_FEATURE_UNPACK_SUBIMAGE))
-    {
-      GE( ctx, glPixelStorei (GL_UNPACK_ROW_LENGTH,
-                              pixels_rowstride / pixels_bpp) );
+  CoglDriver *driver = cogl_context_get_driver (ctx);
 
-      GE( ctx, glPixelStorei (GL_UNPACK_SKIP_PIXELS, pixels_src_x) );
-      GE( ctx, glPixelStorei (GL_UNPACK_SKIP_ROWS, pixels_src_y) );
+  if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_UNPACK_SUBIMAGE))
+    {
+      GE (driver, glPixelStorei (GL_UNPACK_ROW_LENGTH,
+                                 pixels_rowstride / pixels_bpp));
+
+      GE (driver, glPixelStorei (GL_UNPACK_SKIP_PIXELS, pixels_src_x));
+      GE (driver, glPixelStorei (GL_UNPACK_SKIP_ROWS, pixels_src_y));
     }
   else
     {
@@ -145,21 +148,8 @@ _cogl_texture_driver_prep_gl_for_pixels_upload (CoglContext *ctx,
                                   pixels_bpp);
 }
 
-static void
-cogl_texture_driver_gles2_prep_gl_for_pixels_download (CoglTextureDriverGL *driver,
-                                                       CoglContext         *ctx,
-                                                       int                  pixels_rowstride,
-                                                       int                  image_width,
-                                                       int                  pixels_bpp)
-{
-  _cogl_texture_gl_prep_alignment_for_pixels_download (ctx,
-                                                       pixels_bpp,
-                                                       image_width,
-                                                       pixels_rowstride);
-}
-
 static CoglBitmap *
-prepare_bitmap_alignment_for_upload (CoglContext *ctx,
+prepare_bitmap_alignment_for_upload (CoglDriver *driver,
                                      CoglBitmap *src_bmp,
                                      GError **error)
 {
@@ -174,7 +164,7 @@ prepare_bitmap_alignment_for_upload (CoglContext *ctx,
 
   bpp = cogl_pixel_format_get_bytes_per_pixel (format, 0);
 
-  if (_cogl_has_private_feature (ctx, COGL_PRIVATE_FEATURE_UNPACK_SUBIMAGE) ||
+  if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_UNPACK_SUBIMAGE) ||
       src_rowstride == 0)
     return g_object_ref (src_bmp);
 
@@ -193,7 +183,7 @@ prepare_bitmap_alignment_for_upload (CoglContext *ctx,
 }
 
 static gboolean
-cogl_texture_driver_gles2_upload_subregion_to_gl (CoglTextureDriverGL *driver,
+cogl_texture_driver_gles2_upload_subregion_to_gl (CoglTextureDriverGL *tex_driver,
                                                   CoglContext         *ctx,
                                                   CoglTexture         *texture,
                                                   int                  src_x,
@@ -211,6 +201,7 @@ cogl_texture_driver_gles2_upload_subregion_to_gl (CoglTextureDriverGL *driver,
   GLenum gl_target;
   GLuint gl_handle;
   uint8_t *data;
+  CoglDriver *driver = cogl_context_get_driver (ctx);
   CoglPixelFormat source_format = cogl_bitmap_get_format (source_bmp);
   int bpp;
   CoglBitmap *slice_bmp;
@@ -231,16 +222,16 @@ cogl_texture_driver_gles2_upload_subregion_to_gl (CoglTextureDriverGL *driver,
   /* If we have the GL_EXT_unpack_subimage extension then we can
      upload from subregions directly. Otherwise we may need to copy
      the bitmap */
-  if (!_cogl_has_private_feature (ctx, COGL_PRIVATE_FEATURE_UNPACK_SUBIMAGE) &&
+  if (!cogl_driver_has_feature (driver, COGL_FEATURE_ID_UNPACK_SUBIMAGE) &&
       (src_x != 0 || src_y != 0 ||
        width != cogl_bitmap_get_width (source_bmp) ||
        height != cogl_bitmap_get_height (source_bmp)))
     {
       slice_bmp =
-        _cogl_bitmap_new_with_malloc_buffer (ctx,
-                                             width, height,
-                                             source_format,
-                                             error);
+        cogl_bitmap_new_with_malloc_buffer (ctx,
+                                            width, height,
+                                            source_format,
+                                            error);
       if (!slice_bmp)
         return FALSE;
 
@@ -259,7 +250,7 @@ cogl_texture_driver_gles2_upload_subregion_to_gl (CoglTextureDriverGL *driver,
     }
   else
     {
-      slice_bmp = prepare_bitmap_alignment_for_upload (ctx, source_bmp, error);
+      slice_bmp = prepare_bitmap_alignment_for_upload (driver, source_bmp, error);
       if (!slice_bmp)
         return FALSE;
     }
@@ -284,7 +275,7 @@ cogl_texture_driver_gles2_upload_subregion_to_gl (CoglTextureDriverGL *driver,
   _cogl_bind_gl_texture_transient (ctx, gl_target, gl_handle);
 
   /* Clear any GL errors */
-  _cogl_gl_util_clear_gl_errors (ctx);
+  cogl_driver_gl_clear_gl_errors (COGL_DRIVER_GL (driver));
 
   _cogl_texture_get_level_size (texture,
                                 level,
@@ -298,15 +289,15 @@ cogl_texture_driver_gles2_upload_subregion_to_gl (CoglTextureDriverGL *driver,
        * contents of a mipmap level so we make sure to use
        * glTexImage2D if we are uploading a full mipmap level.
        */
-      ctx->glTexImage2D (gl_target,
-                         level,
-                         _cogl_texture_gl_get_format (texture),
-                         width,
-                         height,
-                         0,
-                         source_gl_format,
-                         source_gl_type,
-                         data);
+      GE (driver, glTexImage2D (gl_target,
+                                level,
+                                _cogl_texture_gl_get_format (texture),
+                                width,
+                                height,
+                                0,
+                                source_gl_format,
+                                source_gl_type,
+                                data));
     }
   else
     {
@@ -318,27 +309,27 @@ cogl_texture_driver_gles2_upload_subregion_to_gl (CoglTextureDriverGL *driver,
        */
       if (cogl_texture_get_max_level_set (texture) < level)
         {
-          ctx->glTexImage2D (gl_target,
-                             level,
-                             _cogl_texture_gl_get_format (texture),
-                             level_width,
-                             level_height,
-                             0,
-                             source_gl_format,
-                             source_gl_type,
-                             NULL);
+          GE (driver, glTexImage2D (gl_target,
+                                    level,
+                                    _cogl_texture_gl_get_format (texture),
+                                    level_width,
+                                    level_height,
+                                    0,
+                                    source_gl_format,
+                                    source_gl_type,
+                                    NULL));
         }
 
-      ctx->glTexSubImage2D (gl_target,
-                            level,
-                            dst_x, dst_y,
-                            width, height,
-                            source_gl_format,
-                            source_gl_type,
-                            data);
+      GE (driver, glTexSubImage2D (gl_target,
+                                   level,
+                                   dst_x, dst_y,
+                                   width, height,
+                                   source_gl_format,
+                                   source_gl_type,
+                                   data));
     }
 
-  if (_cogl_gl_util_catch_out_of_memory (ctx, error))
+  if (cogl_driver_gl_catch_out_of_memory (COGL_DRIVER_GL (driver), error))
     status = FALSE;
 
   _cogl_bitmap_gl_unbind (slice_bmp);
@@ -349,7 +340,7 @@ cogl_texture_driver_gles2_upload_subregion_to_gl (CoglTextureDriverGL *driver,
 }
 
 static gboolean
-cogl_texture_driver_gles2_upload_to_gl (CoglTextureDriverGL *driver,
+cogl_texture_driver_gles2_upload_to_gl (CoglTextureDriverGL *tex_driver,
                                         CoglContext         *ctx,
                                         GLenum               gl_target,
                                         GLuint               gl_handle,
@@ -360,6 +351,7 @@ cogl_texture_driver_gles2_upload_to_gl (CoglTextureDriverGL *driver,
                                         GError             **error)
 {
   CoglPixelFormat source_format = cogl_bitmap_get_format (source_bmp);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
   int bpp;
   int rowstride;
   int bmp_width = cogl_bitmap_get_width (source_bmp);
@@ -375,7 +367,7 @@ cogl_texture_driver_gles2_upload_to_gl (CoglTextureDriverGL *driver,
 
   bpp = cogl_pixel_format_get_bytes_per_pixel (source_format, 0);
 
-  bmp = prepare_bitmap_alignment_for_upload (ctx, source_bmp, error);
+  bmp = prepare_bitmap_alignment_for_upload (driver, source_bmp, error);
   if (!bmp)
     return FALSE;
 
@@ -402,17 +394,17 @@ cogl_texture_driver_gles2_upload_to_gl (CoglTextureDriverGL *driver,
     }
 
   /* Clear any GL errors */
-  _cogl_gl_util_clear_gl_errors (ctx);
+  cogl_driver_gl_clear_gl_errors (COGL_DRIVER_GL (driver));
 
-  ctx->glTexImage2D (gl_target, 0,
-                     internal_gl_format,
-                     bmp_width, bmp_height,
-                     0,
-                     source_gl_format,
-                     source_gl_type,
-                     data);
+  GE (driver, glTexImage2D (gl_target, 0,
+                            internal_gl_format,
+                            bmp_width, bmp_height,
+                            0,
+                            source_gl_format,
+                            source_gl_type,
+                            data));
 
-  if (_cogl_gl_util_catch_out_of_memory (ctx, error))
+  if (cogl_driver_gl_catch_out_of_memory (COGL_DRIVER_GL (driver), error))
     status = FALSE;
 
   _cogl_bitmap_gl_unbind (bmp);
@@ -436,134 +428,12 @@ cogl_texture_driver_gles2_gl_get_tex_image (CoglTextureDriverGL *driver,
   return FALSE;
 }
 
-static gboolean
-cogl_texture_driver_gles2_size_supported (CoglTextureDriverGL *driver,
-                                          CoglContext         *ctx,
-                                          GLenum               gl_target,
-                                          GLenum               gl_intformat,
-                                          GLenum               gl_format,
-                                          GLenum               gl_type,
-                                          int                  width,
-                                          int                  height)
-{
-  GLint max_size;
-
-  /* GLES doesn't support a proxy texture target so let's at least
-     check whether the size is greater than GL_MAX_TEXTURE_SIZE */
-  GE( ctx, glGetIntegerv (GL_MAX_TEXTURE_SIZE, &max_size) );
-
-  return width <= max_size && height <= max_size;
-}
-
-static gboolean
-cogl_texture_driver_gles2_upload_supported (CoglTextureDriver *driver,
-                                            CoglContext       *ctx,
-                                            CoglPixelFormat    format)
-{
-  switch (format)
-    {
-    case COGL_PIXEL_FORMAT_A_8:
-    case COGL_PIXEL_FORMAT_R_8:
-    case COGL_PIXEL_FORMAT_RG_88:
-      return TRUE;
-    case COGL_PIXEL_FORMAT_BGRX_8888:
-    case COGL_PIXEL_FORMAT_BGRA_8888:
-    case COGL_PIXEL_FORMAT_BGRA_8888_PRE:
-    case COGL_PIXEL_FORMAT_RGB_888:
-    case COGL_PIXEL_FORMAT_BGR_888:
-      return TRUE;
-    case COGL_PIXEL_FORMAT_RGBA_1010102:
-    case COGL_PIXEL_FORMAT_RGBA_1010102_PRE:
-    case COGL_PIXEL_FORMAT_BGRA_1010102:
-    case COGL_PIXEL_FORMAT_BGRA_1010102_PRE:
-    case COGL_PIXEL_FORMAT_XBGR_2101010:
-    case COGL_PIXEL_FORMAT_ABGR_2101010:
-    case COGL_PIXEL_FORMAT_ABGR_2101010_PRE:
-    case COGL_PIXEL_FORMAT_XRGB_2101010:
-    case COGL_PIXEL_FORMAT_ARGB_2101010:
-    case COGL_PIXEL_FORMAT_ARGB_2101010_PRE:
-#if G_BYTE_ORDER == G_LITTLE_ENDIAN
-      if (cogl_context_has_feature (ctx,  COGL_FEATURE_ID_TEXTURE_RGBA1010102))
-        return TRUE;
-      else
-        return FALSE;
-#else
-      return FALSE;
-#endif
-    case COGL_PIXEL_FORMAT_RGBX_8888:
-    case COGL_PIXEL_FORMAT_RGBA_8888:
-    case COGL_PIXEL_FORMAT_RGBA_8888_PRE:
-    case COGL_PIXEL_FORMAT_XRGB_8888:
-    case COGL_PIXEL_FORMAT_ARGB_8888:
-    case COGL_PIXEL_FORMAT_ARGB_8888_PRE:
-    case COGL_PIXEL_FORMAT_XBGR_8888:
-    case COGL_PIXEL_FORMAT_ABGR_8888:
-    case COGL_PIXEL_FORMAT_ABGR_8888_PRE:
-    case COGL_PIXEL_FORMAT_RGB_565:
-    case COGL_PIXEL_FORMAT_RGBA_4444:
-    case COGL_PIXEL_FORMAT_RGBA_4444_PRE:
-    case COGL_PIXEL_FORMAT_RGBA_5551:
-    case COGL_PIXEL_FORMAT_RGBA_5551_PRE:
-      return TRUE;
-    case COGL_PIXEL_FORMAT_BGRX_FP_16161616:
-    case COGL_PIXEL_FORMAT_BGRA_FP_16161616:
-    case COGL_PIXEL_FORMAT_XRGB_FP_16161616:
-    case COGL_PIXEL_FORMAT_ARGB_FP_16161616:
-    case COGL_PIXEL_FORMAT_XBGR_FP_16161616:
-    case COGL_PIXEL_FORMAT_ABGR_FP_16161616:
-    case COGL_PIXEL_FORMAT_BGRA_FP_16161616_PRE:
-    case COGL_PIXEL_FORMAT_ARGB_FP_16161616_PRE:
-    case COGL_PIXEL_FORMAT_ABGR_FP_16161616_PRE:
-      return FALSE;
-    case COGL_PIXEL_FORMAT_RGBX_FP_16161616:
-    case COGL_PIXEL_FORMAT_RGBA_FP_16161616:
-    case COGL_PIXEL_FORMAT_RGBA_FP_16161616_PRE:
-    case COGL_PIXEL_FORMAT_RGBA_FP_32323232:
-    case COGL_PIXEL_FORMAT_RGBA_FP_32323232_PRE:
-      if (cogl_context_has_feature (ctx, COGL_FEATURE_ID_TEXTURE_HALF_FLOAT))
-        return TRUE;
-      else
-        return FALSE;
-    case COGL_PIXEL_FORMAT_R_16:
-    case COGL_PIXEL_FORMAT_RG_1616:
-    case COGL_PIXEL_FORMAT_RGBA_16161616:
-    case COGL_PIXEL_FORMAT_RGBA_16161616_PRE:
-      if (cogl_context_has_feature (ctx, COGL_FEATURE_ID_TEXTURE_NORM16))
-        return TRUE;
-      else
-        return FALSE;
-    case COGL_PIXEL_FORMAT_DEPTH_16:
-    case COGL_PIXEL_FORMAT_DEPTH_24_STENCIL_8:
-    case COGL_PIXEL_FORMAT_ANY:
-    case COGL_PIXEL_FORMAT_YUV:
-      g_assert_not_reached ();
-      return FALSE;
-    }
-
-  g_assert_not_reached ();
-  return FALSE;
-}
-
 static CoglPixelFormat
-cogl_texture_driver_gles2_find_best_gl_get_data_format (CoglTextureDriverGL *driver,
-                                                        CoglContext         *context,
-                                                        CoglPixelFormat      format,
-                                                        GLenum              *closest_gl_format,
-                                                        GLenum              *closest_gl_type)
+cogl_texture_driver_gles2_find_best_get_data_format (CoglTextureDriver *driver,
+                                                     CoglContext       *context,
+                                                     CoglPixelFormat    format)
 {
-  /* Find closest format that's supported by GL
-     (Can't use _cogl_pixel_format_to_gl since available formats
-      when reading pixels on GLES are severely limited) */
-  *closest_gl_format = GL_RGBA;
-  *closest_gl_type = GL_UNSIGNED_BYTE;
   return COGL_PIXEL_FORMAT_RGBA_8888;
-}
-
-static gboolean
-cogl_texture_driver_gles2_texture_2d_is_get_data_supported (CoglTextureDriver *driver,
-                                                            CoglTexture2D     *tex_2d)
-{
-  return FALSE;
 }
 
 static void
@@ -572,16 +442,11 @@ cogl_texture_driver_gles2_class_init (CoglTextureDriverGLES2Class *klass)
   CoglTextureDriverClass *driver_klass = COGL_TEXTURE_DRIVER_CLASS (klass);
   CoglTextureDriverGLClass *driver_gl_klass = COGL_TEXTURE_DRIVER_GL_CLASS (klass);
 
-  driver_klass->texture_2d_is_get_data_supported = cogl_texture_driver_gles2_texture_2d_is_get_data_supported;
-  driver_klass->format_supports_upload = cogl_texture_driver_gles2_upload_supported;
-
+  driver_klass->find_best_get_data_format = cogl_texture_driver_gles2_find_best_get_data_format;
   driver_gl_klass->gen = cogl_texture_driver_gles2_gen;
   driver_gl_klass->upload_subregion_to_gl = cogl_texture_driver_gles2_upload_subregion_to_gl;
   driver_gl_klass->upload_to_gl = cogl_texture_driver_gles2_upload_to_gl;
-  driver_gl_klass->prep_gl_for_pixels_download = cogl_texture_driver_gles2_prep_gl_for_pixels_download;
   driver_gl_klass->gl_get_tex_image = cogl_texture_driver_gles2_gl_get_tex_image;
-  driver_gl_klass->size_supported = cogl_texture_driver_gles2_size_supported;
-  driver_gl_klass->find_best_gl_get_data_format = cogl_texture_driver_gles2_find_best_gl_get_data_format;
 }
 
 static void

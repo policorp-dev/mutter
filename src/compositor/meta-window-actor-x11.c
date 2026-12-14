@@ -22,18 +22,18 @@
 
 #include "compositor/meta-window-actor-x11.h"
 
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "clutter/clutter-frame-clock.h"
 #include "compositor/compositor-private.h"
 #include "compositor/meta-cullable.h"
 #include "compositor/meta-shaped-texture-private.h"
 #include "compositor/meta-surface-actor.h"
-#include "compositor/meta-surface-actor-x11.h"
 #include "core/window-private.h"
 #include "meta/compositor.h"
 #include "meta/meta-enum-types.h"
 #include "meta/meta-window-actor.h"
 #include "meta/window.h"
+#include "mtk/mtk.h"
 #include "x11/meta-shadow-factory.h"
 #include "x11/window-x11.h"
 #include "x11/meta-sync-counter.h"
@@ -105,7 +105,7 @@ remove_frame_messages_timer (MetaWindowActorX11 *actor_x11)
 {
   g_assert (actor_x11->send_frame_messages_timer != 0);
 
-  g_clear_handle_id (&actor_x11->send_frame_messages_timer, g_source_remove);
+  g_clear_handle_id (&actor_x11->send_frame_messages_timer, mtk_source_remove);
 }
 
 static gboolean
@@ -177,11 +177,11 @@ queue_send_frame_messages_timeout (MetaWindowActorX11 *actor_x11)
   * to be drawn when the timer expires.
   */
   actor_x11->send_frame_messages_timer =
-    g_timeout_add_full (META_PRIORITY_REDRAW, offset,
-                        send_frame_messages_timeout,
-                        actor_x11, NULL);
-  g_source_set_name_by_id (actor_x11->send_frame_messages_timer,
-                           "[mutter] send_frame_messages_timeout");
+    mtk_timeout_add_full (META_PRIORITY_REDRAW, offset,
+                          send_frame_messages_timeout,
+                          actor_x11, NULL);
+  mtk_source_set_name_by_id (actor_x11->send_frame_messages_timer,
+                             "[mutter] send_frame_messages_timeout");
 }
 
 static void
@@ -291,8 +291,6 @@ meta_window_actor_x11_assign_surface_actor (MetaWindowActor  *actor,
   prev_surface_actor = meta_window_actor_get_surface (actor);
   if (prev_surface_actor)
     {
-      g_warn_if_fail (meta_is_wayland_compositor ());
-
       g_clear_signal_handler (&actor_x11->size_changed_id, prev_surface_actor);
       clutter_actor_remove_child (CLUTTER_ACTOR (actor),
                                   CLUTTER_ACTOR (prev_surface_actor));
@@ -384,7 +382,7 @@ has_shadow (MetaWindowActorX11 *actor_x11)
   /* Leaving out shadows for maximized and fullscreen windows is an efficiency
    * win and also prevents the unsightly effect of the shadow of maximized
    * window appearing on an adjacent window */
-  if ((meta_window_get_maximized (window) == META_MAXIMIZE_BOTH) ||
+  if (meta_window_is_maximized (window) ||
       meta_window_is_fullscreen (window))
     return FALSE;
 
@@ -428,50 +426,6 @@ has_shadow (MetaWindowActorX11 *actor_x11)
    */
   return TRUE;
 }
-
-#ifdef HAVE_X11
-gboolean
-meta_window_actor_x11_should_unredirect (MetaWindowActorX11 *actor_x11)
-{
-  MetaWindow *window =
-    meta_window_actor_get_meta_window (META_WINDOW_ACTOR (actor_x11));
-  MetaWindowX11 *window_x11 = META_WINDOW_X11 (window);
-  MetaSurfaceActor *surface;
-  MetaSurfaceActorX11 *surface_x11;
-
-  if (meta_window_actor_is_destroyed (META_WINDOW_ACTOR (actor_x11)))
-    return FALSE;
-
-  if (!meta_window_x11_can_unredirect (window_x11))
-    return FALSE;
-
-  surface = meta_window_actor_get_surface (META_WINDOW_ACTOR (actor_x11));
-  if (!surface)
-    return FALSE;
-
-  if (!META_IS_SURFACE_ACTOR_X11 (surface))
-    return FALSE;
-
-  surface_x11 = META_SURFACE_ACTOR_X11 (surface);
-  return meta_surface_actor_x11_should_unredirect (surface_x11);
-}
-
-void
-meta_window_actor_x11_set_unredirected (MetaWindowActorX11 *actor_x11,
-                                        gboolean            unredirected)
-{
-  MetaSurfaceActor *surface;
-  MetaSurfaceActorX11 *surface_x11;
-
-  surface = meta_window_actor_get_surface (META_WINDOW_ACTOR (actor_x11));
-  g_assert (surface);
-
-  g_return_if_fail (META_IS_SURFACE_ACTOR_X11 (surface));
-
-  surface_x11 = META_SURFACE_ACTOR_X11 (surface);
-  meta_surface_actor_x11_set_unredirected (surface_x11, unredirected);
-}
-#endif /* HAVE_X11 */
 
 static const char *
 get_shadow_class (MetaWindowActorX11 *actor_x11)
@@ -680,30 +634,6 @@ check_needs_shadow (MetaWindowActorX11 *actor_x11)
     meta_shadow_unref (old_shadow);
 }
 
-void
-meta_window_actor_x11_process_damage (MetaWindowActorX11 *actor_x11,
-                                      XDamageNotifyEvent *event)
-{
-  MetaSurfaceActor *surface;
-
-  surface = meta_window_actor_get_surface (META_WINDOW_ACTOR (actor_x11));
-  if (surface)
-    {
-      MetaWindow *window =
-        meta_window_actor_get_meta_window (META_WINDOW_ACTOR (actor_x11));
-      MtkRectangle area;
-
-      area = MTK_RECTANGLE_INIT (event->area.x,
-                                 event->area.y,
-                                 event->area.width,
-                                 event->area.height);
-      meta_window_protocol_to_stage_rect (window, &area, &area);
-      meta_surface_actor_process_damage (surface, &area);
-    }
-
-  meta_window_actor_notify_damaged (META_WINDOW_ACTOR (actor_x11));
-}
-
 static MtkRegion *
 scan_visible_region (guchar    *mask_data,
                      int        stride,
@@ -812,7 +742,7 @@ build_and_scan_frame_mask (MetaWindowActorX11 *actor_x11,
   int stride;
   cairo_t *cr;
   cairo_surface_t *image;
-  GError *error = NULL;
+  g_autoptr (GError) error = NULL;
 
   stex = meta_surface_actor_get_texture (surface);
   g_return_if_fail (stex);
@@ -892,10 +822,7 @@ build_and_scan_frame_mask (MetaWindowActorX11 *actor_x11,
                                                 stride, mask_data, &error);
 
   if (error)
-    {
-      g_warning ("Failed to allocate mask texture: %s", error->message);
-      g_error_free (error);
-    }
+    g_warning ("Failed to allocate mask texture: %s", error->message);
 
   if (mask_texture)
     {
@@ -1018,12 +945,6 @@ is_actor_maybe_transparent (MetaWindowActorX11 *actor_x11)
   surface = meta_window_actor_get_surface (META_WINDOW_ACTOR (actor_x11));
   if (!surface)
     return TRUE;
-
-#ifdef HAVE_X11
-  if (META_IS_SURFACE_ACTOR_X11 (surface) &&
-      meta_surface_actor_x11_is_unredirected (META_SURFACE_ACTOR_X11 (surface)))
-    return FALSE;
-#endif
 
   stex = meta_surface_actor_get_texture (surface);
   if (!meta_shaped_texture_has_alpha (stex))
@@ -1152,12 +1073,6 @@ handle_updates (MetaWindowActorX11 *actor_x11)
     meta_window_actor_get_surface (META_WINDOW_ACTOR (actor_x11));
   MetaWindow *window;
 
-#ifdef HAVE_X11
-  if (META_IS_SURFACE_ACTOR_X11 (surface) &&
-      meta_surface_actor_x11_is_unredirected (META_SURFACE_ACTOR_X11 (surface)))
-    return;
-#endif
-
   window = meta_window_actor_get_meta_window (META_WINDOW_ACTOR (actor_x11));
   if (meta_window_actor_is_frozen (META_WINDOW_ACTOR (actor_x11)))
     {
@@ -1173,19 +1088,6 @@ handle_updates (MetaWindowActorX11 *actor_x11)
 
       return;
     }
-
-#ifdef HAVE_X11
-  if (META_IS_SURFACE_ACTOR_X11 (surface))
-    {
-      MetaSurfaceActorX11 *surface_x11 = META_SURFACE_ACTOR_X11 (surface);
-
-      meta_surface_actor_x11_handle_updates (surface_x11);
-    }
-
-  if (META_IS_SURFACE_ACTOR_X11 (surface) &&
-      !meta_surface_actor_x11_is_visible (META_SURFACE_ACTOR_X11 (surface)))
-    return;
-#endif /* HAVE_X11 */
 
   update_frame_bounds (actor_x11);
   check_needs_reshape (actor_x11);
@@ -1212,7 +1114,8 @@ handle_stage_views_changed (MetaWindowActorX11 *actor_x11)
 
 static void
 meta_window_actor_x11_before_paint (MetaWindowActor  *actor,
-                                    ClutterStageView *stage_view)
+                                    ClutterStageView *stage_view,
+                                    ClutterFrame     *frame)
 {
   MetaWindowActorX11 *actor_x11 = META_WINDOW_ACTOR_X11 (actor);
 
@@ -1291,20 +1194,26 @@ meta_window_actor_x11_paint (ClutterActor        *actor,
 
 static void
 meta_window_actor_x11_after_paint (MetaWindowActor  *actor,
-                                   ClutterStageView *stage_view)
+                                   ClutterStageView *stage_view,
+                                   ClutterFrame     *frame)
 {
   MetaWindowActorX11 *actor_x11 = META_WINDOW_ACTOR_X11 (actor);
   MetaSyncCounter *sync_counter;
   MetaWindowDrag *window_drag;
   MetaWindow *window;
-  MetaFrame *frame;
+  MetaFrame *window_frame;
 
   actor_x11->repaint_scheduled = FALSE;
 
+  window = meta_window_actor_get_meta_window (actor);
+  if (meta_window_x11_should_thaw_after_paint (window))
+    {
+      meta_window_x11_thaw_commits (window);
+      meta_window_x11_set_thaw_after_paint (window, FALSE);
+    }
+
   if (meta_window_actor_is_destroyed (actor))
     return;
-
-  window = meta_window_actor_get_meta_window (actor);
 
   /* If the window had damage, but wasn't actually redrawn because
    * it is obscured, we should wait until timer expiration before
@@ -1314,19 +1223,12 @@ meta_window_actor_x11_after_paint (MetaWindowActor  *actor,
     {
       sync_counter = meta_window_x11_get_sync_counter (window);
       meta_sync_counter_send_frame_drawn (sync_counter);
-      frame = meta_window_x11_get_frame (window);
-      if (frame)
+      window_frame = meta_window_x11_get_frame (window);
+      if (window_frame)
         {
-          sync_counter = meta_frame_get_sync_counter (frame);
+          sync_counter = meta_frame_get_sync_counter (window_frame);
           meta_sync_counter_send_frame_drawn (sync_counter);
         }
-    }
-
-  /* This is for Xwayland, and a no-op on plain Xorg */
-  if (meta_window_x11_should_thaw_after_paint (window))
-    {
-      meta_window_x11_thaw_commits (window);
-      meta_window_x11_set_thaw_after_paint (window, FALSE);
     }
 
   window_drag = meta_compositor_get_current_window_drag (window->display->compositor);

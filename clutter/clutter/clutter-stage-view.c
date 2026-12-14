@@ -24,6 +24,8 @@
 
 #include <math.h>
 
+#include "clutter/clutter-color-pipeline-shader.h"
+#include "clutter/clutter-color-state.h"
 #include "clutter/clutter-context-private.h"
 #include "clutter/clutter-damage-history.h"
 #include "clutter/clutter-frame-clock.h"
@@ -31,6 +33,7 @@
 #include "clutter/clutter-mutter.h"
 #include "clutter/clutter-stage-private.h"
 #include "cogl/cogl.h"
+#include "mtk/mtk.h"
 
 enum
 {
@@ -167,75 +170,12 @@ clutter_stage_view_get_onscreen (ClutterStageView *view)
   return priv->framebuffer;
 }
 
-static CoglOffscreen *
-create_offscreen (ClutterStageView  *view,
-                  CoglPixelFormat    format,
-                  int                width,
-                  int                height,
-                  GError           **error)
-{
-  ClutterStageViewPrivate *priv =
-    clutter_stage_view_get_instance_private (view);
-  CoglContext *cogl_context;
-  g_autoptr (CoglOffscreen) framebuffer = NULL;
-  g_autoptr (CoglTexture) texture = NULL;
-
-  cogl_context = cogl_framebuffer_get_context (priv->framebuffer);
-
-  if (format == COGL_PIXEL_FORMAT_ANY)
-    {
-      texture = cogl_texture_2d_new_with_size (cogl_context, width, height);
-    }
-  else
-    {
-      texture = cogl_texture_2d_new_with_format (cogl_context,
-                                                 width, height, format);
-    }
-
-  cogl_texture_2d_set_auto_mipmap (COGL_TEXTURE_2D (texture), FALSE);
-
-  if (!cogl_texture_allocate (texture, error))
-    return FALSE;
-
-  framebuffer = cogl_offscreen_new_with_texture (texture);
-
-  if (!cogl_framebuffer_allocate (COGL_FRAMEBUFFER (framebuffer), error))
-    return FALSE;
-
-  return g_steal_pointer (&framebuffer);
-}
-
-static CoglOffscreen *
-create_offscreen_with_formats (ClutterStageView  *view,
-                               CoglPixelFormat   *formats,
-                               size_t             n_formats,
-                               int                width,
-                               int                height,
-                               GError           **error)
-{
-  g_autoptr (GError) local_error = NULL;
-  size_t i;
-
-  for (i = 0; i < n_formats; i++)
-    {
-      CoglOffscreen *offscreen;
-
-      g_clear_error (&local_error);
-
-      offscreen = create_offscreen (view, formats[i], width, height, &local_error);
-      if (offscreen)
-        return offscreen;
-    }
-
-  g_propagate_error (error, g_steal_pointer (&local_error));
-  return NULL;
-}
-
 static void
 ensure_stage_view_offscreen (ClutterStageView *view)
 {
   ClutterStageViewPrivate *priv =
     clutter_stage_view_get_instance_private (view);
+  CoglContext *cogl_context = cogl_framebuffer_get_context (priv->framebuffer);
   ClutterEncodingRequiredFormat required_format;
   CoglPixelFormat formats[10];
   size_t n_formats = 0;
@@ -247,6 +187,9 @@ ensure_stage_view_offscreen (ClutterStageView *view)
   if (priv->offscreen)
     return;
 
+  clutter_stage_view_invalidate_projection (view);
+  clutter_stage_view_invalidate_viewport (view);
+
   required_format = clutter_color_state_required_format (priv->color_state);
 
   if (required_format <= CLUTTER_ENCODING_REQUIRED_FORMAT_UINT8)
@@ -256,6 +199,8 @@ ensure_stage_view_offscreen (ClutterStageView *view)
     }
   else
     {
+      formats[n_formats++] = COGL_PIXEL_FORMAT_RGBX_FP_16161616;
+      formats[n_formats++] = COGL_PIXEL_FORMAT_BGRX_FP_16161616;
       formats[n_formats++] = COGL_PIXEL_FORMAT_XRGB_FP_16161616;
       formats[n_formats++] = COGL_PIXEL_FORMAT_XBGR_FP_16161616;
       formats[n_formats++] = COGL_PIXEL_FORMAT_RGBA_FP_16161616_PRE;
@@ -278,16 +223,16 @@ ensure_stage_view_offscreen (ClutterStageView *view)
       offscreen_height = onscreen_height;
     }
 
-  offscreen = create_offscreen_with_formats (view,
-                                             formats,
-                                             n_formats,
-                                             offscreen_width,
-                                             offscreen_height,
-                                             &local_error);
+  offscreen = cogl_offscreen_new_from_formats (cogl_context,
+                                               formats,
+                                               n_formats,
+                                               offscreen_width,
+                                               offscreen_height,
+                                               &local_error);
   if (!offscreen)
     g_error ("Failed to allocate back buffer texture: %s", local_error->message);
 
-  g_set_object (&priv->offscreen, g_steal_pointer (&offscreen));
+  g_set_object (&priv->offscreen, offscreen);
 }
 
 static void
@@ -320,11 +265,12 @@ ensure_stage_view_offscreen_pipeline (ClutterStageView *view)
       cogl_pipeline_set_layer_matrix (pipeline, 0, &matrix);
     }
 
-  clutter_color_state_add_pipeline_transform (priv->color_state,
-                                              priv->output_color_state,
-                                              pipeline);
+  clutter_color_pipeline_shader_set_color_state (pipeline,
+                                                 priv->color_state,
+                                                 priv->output_color_state,
+                                                 CLUTTER_COLOR_STATE_TRANSFORM_OPAQUE);
 
-  g_set_object (&priv->offscreen_pipeline, g_steal_pointer (&pipeline));
+  g_set_object (&priv->offscreen_pipeline, pipeline);
 }
 
 static gboolean
@@ -354,22 +300,29 @@ clutter_stage_view_invalidate_offscreen (ClutterStageView *view)
     }
 
   if (priv->transform == MTK_MONITOR_TRANSFORM_NORMAL &&
-      clutter_color_state_equals (priv->color_state, priv->output_color_state))
+      !clutter_color_pipeline_shader_needs_color_state (priv->color_state,
+                                                        priv->output_color_state,
+                                                        CLUTTER_COLOR_STATE_TRANSFORM_OPAQUE))
     {
+      clutter_stage_view_invalidate_viewport (view);
+      clutter_stage_view_invalidate_projection (view);
       g_clear_object (&priv->offscreen_pipeline);
       g_clear_object (&priv->offscreen);
-      g_clear_handle_id (&priv->ensure_offscreen_idle_id, g_source_remove);
+      g_clear_handle_id (&priv->ensure_offscreen_idle_id, mtk_source_remove);
       return;
     }
 
   g_clear_object (&priv->offscreen_pipeline);
+  g_clear_object (&priv->offscreen);
 
   if (priv->ensure_offscreen_idle_id != 0)
     return;
 
-  priv->ensure_offscreen_idle_id = g_idle_add_full (CLUTTER_PRIORITY_REDRAW - 1,
-                                                    on_ensure_offscreen_idle,
-                                                    view, NULL);
+  priv->ensure_offscreen_idle_id = mtk_idle_add_full (CLUTTER_PRIORITY_REDRAW - 1,
+                                                      on_ensure_offscreen_idle,
+                                                      view, NULL);
+  mtk_source_set_name_by_id (priv->ensure_offscreen_idle_id,
+                             "[clutter] on_ensure_offscreen_idle");
 }
 
 static void
@@ -420,10 +373,8 @@ clutter_stage_view_ensure_color_states (ClutterStageView *view)
     clutter_stage_view_get_instance_private (view);
   ClutterContext *context =
     clutter_actor_get_context (CLUTTER_ACTOR (priv->stage));
-  ClutterColorManager *color_manager =
-    clutter_context_get_color_manager (context);
   ClutterColorState *color_state =
-    clutter_color_manager_get_default_color_state (color_manager);
+    clutter_context_get_default_color_state (context);
 
   if (!priv->color_state)
     {
@@ -533,6 +484,7 @@ init_shadowfb (ClutterStageView *view)
 {
   ClutterStageViewPrivate *priv =
     clutter_stage_view_get_instance_private (view);
+  CoglContext *cogl_context = cogl_framebuffer_get_context (priv->framebuffer);
   g_autoptr (GError) error = NULL;
   CoglPixelFormat format;
   int width;
@@ -543,7 +495,10 @@ init_shadowfb (ClutterStageView *view)
   width = cogl_framebuffer_get_width (priv->framebuffer);
   height = cogl_framebuffer_get_height (priv->framebuffer);
 
-  offscreen = create_offscreen (view, format, width, height, &error);
+  offscreen = cogl_offscreen_new_from_formats (cogl_context,
+                                               &format, 1,
+                                               width, height,
+                                               &error);
   if (!offscreen)
     {
       g_warning ("Failed to create shadow framebuffer: %s", error->message);
@@ -593,8 +548,9 @@ copy_shadowfb_to_onscreen (ClutterStageView *view,
 {
   ClutterStageViewPrivate *priv =
     clutter_stage_view_get_instance_private (view);
+  CoglFramebuffer *shadowfb = COGL_FRAMEBUFFER (priv->shadow.framebuffer);
   g_autoptr (MtkRegion) damage_region = NULL;
-  int i;
+  g_autoptr (GError) error = NULL;
 
   if (mtk_region_is_empty (swap_region))
     {
@@ -609,25 +565,12 @@ copy_shadowfb_to_onscreen (ClutterStageView *view,
       damage_region = mtk_region_copy (swap_region);
     }
 
-  for (i = 0; i < mtk_region_num_rectangles (damage_region); i++)
-    {
-      CoglFramebuffer *shadowfb = COGL_FRAMEBUFFER (priv->shadow.framebuffer);
-      g_autoptr (GError) error = NULL;
-      MtkRectangle rect;
-
-      rect = mtk_region_get_rectangle (damage_region, i);
-
-      if (!cogl_framebuffer_blit (shadowfb,
-                                  priv->framebuffer,
-                                  rect.x, rect.y,
-                                  rect.x, rect.y,
-                                  rect.width, rect.height,
-                                  &error))
-        {
-          g_warning ("Failed to blit shadow buffer: %s", error->message);
-          return;
-        }
-    }
+  if (!cogl_framebuffer_blit_region (shadowfb,
+                                     priv->framebuffer,
+                                     damage_region,
+                                     0, 0,
+                                     &error))
+    g_warning ("Failed to blit shadow buffer: %s", error->message);
 }
 
 void
@@ -925,6 +868,18 @@ clutter_stage_view_peek_scanout (ClutterStageView *view)
   return priv->next_scanout;
 }
 
+/**
+ * clutter_stage_view_get_priority: (skip)
+ */
+int
+clutter_stage_view_get_priority (ClutterStageView *view)
+{
+  ClutterStageViewPrivate *priv =
+    clutter_stage_view_get_instance_private (view);
+
+  return clutter_frame_clock_get_priority (priv->frame_clock);
+}
+
 void
 clutter_stage_view_schedule_update (ClutterStageView *view)
 {
@@ -1066,13 +1021,13 @@ handle_frame_clock_frame (ClutterFrameClock *frame_clock,
   ClutterContext *context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
 
   if (CLUTTER_ACTOR_IN_DESTRUCTION (stage))
-    return CLUTTER_FRAME_RESULT_IDLE;
+    return CLUTTER_FRAME_RESULT_IGNORED;
 
   if (!clutter_actor_is_realized (CLUTTER_ACTOR (stage)) ||
       !clutter_actor_is_mapped (CLUTTER_ACTOR (stage)))
     {
       clutter_stage_frame_discarded (stage, view, frame);
-      return CLUTTER_FRAME_RESULT_IDLE;
+      return CLUTTER_FRAME_RESULT_IGNORED;
     }
 
   if (clutter_context_get_show_fps (context))
@@ -1366,7 +1321,7 @@ clutter_stage_view_dispose (GObject *object)
   g_clear_pointer (&priv->redraw_clip, mtk_region_unref);
   g_clear_pointer (&priv->accumulated_redraw_clip, mtk_region_unref);
   g_clear_pointer (&priv->frame_clock, clutter_frame_clock_destroy);
-  g_clear_handle_id (&priv->ensure_offscreen_idle_id, g_source_remove);
+  g_clear_handle_id (&priv->ensure_offscreen_idle_id, mtk_source_remove);
 
   G_OBJECT_CLASS (clutter_stage_view_parent_class)->dispose (object);
 }
@@ -1466,7 +1421,7 @@ clutter_stage_view_class_init (ClutterStageViewClass *klass)
 
   obj_props[PROP_REFRESH_RATE] =
     g_param_spec_float ("refresh-rate", NULL, NULL,
-                        1.0, G_MAXFLOAT, 60.0,
+                        0.0, G_MAXFLOAT, 60.0,
                         G_PARAM_READWRITE |
                         G_PARAM_CONSTRUCT |
                         G_PARAM_STATIC_STRINGS);

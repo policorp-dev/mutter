@@ -17,15 +17,17 @@
 
 #include "config.h"
 
+#include <libevdev/libevdev-uinput.h>
 #include <linux/input-event-codes.h>
 
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "backends/meta-monitor-manager-private.h"
 #include "backends/meta-udev.h"
 #include "backends/meta-virtual-monitor.h"
 #include "backends/native/meta-backend-native.h"
 #include "meta-test/meta-context-test.h"
 #include "tests/drm-mock/drm-mock.h"
+#include "tests/meta-input-test-utils.h"
 #include "tests/meta-test-utils.h"
 #include "tests/meta-kms-test-utils.h"
 
@@ -172,6 +174,10 @@ meta_test_disconnect_connect (void)
   g_signal_emit_by_name (udev, "hotplug", udev_device);
   logical_monitors =
     meta_monitor_manager_get_logical_monitors (monitor_manager);
+  g_assert_cmpuint (g_list_length (logical_monitors), ==, 1);
+  meta_wait_for_monitors_changed (test_context);
+  logical_monitors =
+    meta_monitor_manager_get_logical_monitors (monitor_manager);
   g_assert_cmpuint (g_list_length (logical_monitors), ==, 0);
 
   g_debug ("Wait until page flip completes");
@@ -195,6 +201,10 @@ meta_test_disconnect_connect (void)
   drm_mock_set_resource_filter (DRM_MOCK_CALL_FILTER_GET_CONNECTOR,
                                 disconnect_connector_filter, NULL);
   g_signal_emit_by_name (udev, "hotplug", udev_device);
+  logical_monitors =
+    meta_monitor_manager_get_logical_monitors (monitor_manager);
+  g_assert_cmpuint (g_list_length (logical_monitors), ==, 1);
+  meta_wait_for_monitors_changed (test_context);
   logical_monitors =
     meta_monitor_manager_get_logical_monitors (monitor_manager);
   g_assert_cmpuint (g_list_length (logical_monitors), ==, 0);
@@ -389,7 +399,7 @@ meta_test_power_save_no_implicit_on (void)
     meta_monitor_manager_get_logical_monitors (monitor_manager);
   g_assert_cmpuint (g_list_length (logical_monitors), ==, 1);
 
-  meta_wait_for_paint (test_context);
+  meta_wait_for_presented (test_context);
 
   power_save_handler_id =
     g_signal_connect_swapped (monitor_manager, "power-save-mode-changed",
@@ -441,9 +451,15 @@ init_tests (void)
 }
 
 int
-main (int argc, char *argv[])
+main (int   argc,
+      char *argv[])
 {
   g_autoptr (MetaContext) context = NULL;
+  struct libevdev_uinput *mouse_device;
+  int ret;
+
+  mouse_device = meta_create_test_mouse ();
+  meta_wait_for_uinput_device (mouse_device);
 
   context = meta_create_test_context (META_CONTEXT_TEST_TYPE_VKMS,
                                       META_CONTEXT_TEST_FLAG_NO_X11);
@@ -453,6 +469,10 @@ main (int argc, char *argv[])
 
   test_context = context;
 
-  return meta_context_test_run_tests (META_CONTEXT_TEST (context),
-                                      META_TEST_RUN_FLAG_CAN_SKIP);
+  ret = meta_context_test_run_tests (META_CONTEXT_TEST (context),
+                                     META_TEST_RUN_FLAG_CAN_SKIP);
+
+  libevdev_uinput_destroy (mouse_device);
+
+  return ret;
 }

@@ -45,7 +45,6 @@
 #include "cogl/cogl-journal-private.h"
 #include "cogl/cogl-atlas-private.h"
 #include "cogl/cogl-sub-texture.h"
-#include "cogl/driver/gl/cogl-texture-gl-private.h"
 
 #include <stdlib.h>
 
@@ -59,8 +58,7 @@ _cogl_atlas_texture_remove_from_atlas (CoglAtlasTexture *atlas_tex)
       _cogl_atlas_remove (atlas_tex->atlas,
                           &atlas_tex->rectangle);
 
-      g_object_unref (atlas_tex->atlas);
-      atlas_tex->atlas = NULL;
+      g_clear_object (&atlas_tex->atlas);
     }
 }
 
@@ -199,7 +197,7 @@ _cogl_atlas_texture_post_reorganize_cb (void *user_data)
     }
 
   /* Notify any listeners that an atlas has changed */
-  g_hook_list_invoke (&atlas->context->atlas_reorganize_callbacks, FALSE);
+  g_hook_list_invoke (cogl_context_get_atlas_reorganize_callbacks (atlas->context), FALSE);
 }
 
 static CoglAtlas *
@@ -214,7 +212,7 @@ _cogl_atlas_texture_create_atlas (CoglContext *ctx)
                                       _cogl_atlas_texture_post_reorganize_cb,
                                       atlas);
 
-  ctx->atlases = g_slist_prepend (ctx->atlases, atlas);
+  cogl_context_prepend_atlas (ctx, atlas);
   return atlas;
 }
 
@@ -243,25 +241,13 @@ _cogl_atlas_texture_foreach_sub_texture_in_region (
 }
 
 static void
-_cogl_atlas_texture_gl_flush_legacy_texobj_wrap_modes (CoglTexture *tex,
-                                                       GLenum wrap_mode_s,
-                                                       GLenum wrap_mode_t)
+cogl_atlas_texture_foreach_leaf (CoglTexture             *tex,
+                                 CoglLeafTextureCallback  callback,
+                                 void                    *user_data)
 {
   CoglAtlasTexture *atlas_tex = COGL_ATLAS_TEXTURE (tex);
 
-  /* Forward on to the sub texture */
-  _cogl_texture_gl_flush_legacy_texobj_wrap_modes (atlas_tex->sub_texture,
-                                                   wrap_mode_s,
-                                                   wrap_mode_t);
-}
-
-static gboolean
-_cogl_atlas_texture_is_sliced (CoglTexture *tex)
-{
-  CoglAtlasTexture *atlas_tex = COGL_ATLAS_TEXTURE (tex);
-
-  /* Forward on to the sub texture */
-  return cogl_texture_is_sliced (atlas_tex->sub_texture);
+  cogl_texture_foreach_leaf (atlas_tex->sub_texture, callback, user_data);
 }
 
 static gboolean
@@ -274,51 +260,26 @@ _cogl_atlas_texture_can_hardware_repeat (CoglTexture *tex)
 }
 
 static void
-_cogl_atlas_texture_transform_coords_to_gl (CoglTexture *tex,
-                                            float *s,
-                                            float *t)
+_cogl_atlas_texture_transform_coords (CoglTexture *tex,
+                                      float       *s,
+                                      float       *t)
 {
   CoglAtlasTexture *atlas_tex = COGL_ATLAS_TEXTURE (tex);
   CoglTextureClass *klass = COGL_TEXTURE_GET_CLASS (atlas_tex->sub_texture);
 
   /* Forward on to the sub texture */
-  klass->transform_coords_to_gl (atlas_tex->sub_texture, s, t);
+  klass->transform_coords (atlas_tex->sub_texture, s, t);
 }
 
 static CoglTransformResult
-_cogl_atlas_texture_transform_quad_coords_to_gl (CoglTexture *tex,
-                                                 float *coords)
+_cogl_atlas_texture_transform_quad_coords (CoglTexture *tex,
+                                           float       *coords)
 {
   CoglAtlasTexture *atlas_tex = COGL_ATLAS_TEXTURE (tex);
   CoglTextureClass *klass = COGL_TEXTURE_GET_CLASS (atlas_tex->sub_texture);
 
   /* Forward on to the sub texture */
-  return klass->transform_quad_coords_to_gl (atlas_tex->sub_texture, coords);
-}
-
-static gboolean
-_cogl_atlas_texture_get_gl_texture (CoglTexture *tex,
-                                    GLuint *out_gl_handle,
-                                    GLenum *out_gl_target)
-{
-  CoglAtlasTexture *atlas_tex = COGL_ATLAS_TEXTURE (tex);
-
-  /* Forward on to the sub texture */
-  return cogl_texture_get_gl_texture (atlas_tex->sub_texture,
-                                      out_gl_handle,
-                                      out_gl_target);
-}
-
-static void
-_cogl_atlas_texture_gl_flush_legacy_texobj_filters (CoglTexture *tex,
-                                                    GLenum min_filter,
-                                                    GLenum mag_filter)
-{
-  CoglAtlasTexture *atlas_tex = COGL_ATLAS_TEXTURE (tex);
-
-  /* Forward on to the sub texture */
-  _cogl_texture_gl_flush_legacy_texobj_filters (atlas_tex->sub_texture,
-                                                min_filter, mag_filter);
+  return klass->transform_quad_coords (atlas_tex->sub_texture, coords);
 }
 
 static void
@@ -377,31 +338,26 @@ _cogl_atlas_texture_migrate_out_of_atlas (CoglAtlasTexture *atlas_tex)
 }
 
 static void
-_cogl_atlas_texture_pre_paint (CoglTexture *tex, CoglTexturePrePaintFlags flags)
+_cogl_atlas_texture_pre_paint (CoglTexture              *tex,
+                               CoglTexturePrePaintFlags  flags)
 {
-  CoglAtlasTexture *atlas_tex = COGL_ATLAS_TEXTURE (tex);
-
   if ((flags & COGL_TEXTURE_NEEDS_MIPMAP))
     /* Mipmaps do not work well with the current atlas so instead
        we'll just migrate the texture out and use a regular texture */
-    _cogl_atlas_texture_migrate_out_of_atlas (atlas_tex);
+    _cogl_atlas_texture_migrate_out_of_atlas (COGL_ATLAS_TEXTURE (tex));
 
-  /* Forward on to the sub texture */
-  _cogl_texture_pre_paint (atlas_tex->sub_texture, flags);
+  COGL_TEXTURE_CLASS (cogl_atlas_texture_parent_class)->pre_paint (tex, flags);
 }
 
 static void
 _cogl_atlas_texture_ensure_non_quad_rendering (CoglTexture *tex)
 {
-  CoglAtlasTexture *atlas_tex = COGL_ATLAS_TEXTURE (tex);
-  CoglTextureClass *klass = COGL_TEXTURE_GET_CLASS (atlas_tex->sub_texture);
-
   /* Sub textures can't support non-quad rendering so we'll just
      migrate the texture out */
-  _cogl_atlas_texture_migrate_out_of_atlas (atlas_tex);
+  _cogl_atlas_texture_migrate_out_of_atlas (COGL_ATLAS_TEXTURE (tex));
 
-  /* Forward on to the sub texture */
-  klass->ensure_non_quad_rendering (atlas_tex->sub_texture);
+  if (COGL_TEXTURE_CLASS (cogl_atlas_texture_parent_class)->ensure_non_quad_rendering)
+    COGL_TEXTURE_CLASS (cogl_atlas_texture_parent_class)->ensure_non_quad_rendering (tex);
 }
 
 static gboolean
@@ -586,15 +542,6 @@ _cogl_atlas_texture_get_format (CoglTexture *tex)
   return atlas_tex->internal_format;
 }
 
-static GLenum
-_cogl_atlas_texture_get_gl_format (CoglTexture *tex)
-{
-  CoglAtlasTexture *atlas_tex = COGL_ATLAS_TEXTURE (tex);
-
-  /* Forward on to the sub texture */
-  return _cogl_texture_gl_get_format (atlas_tex->sub_texture);
-}
-
 static gboolean
 _cogl_atlas_texture_can_use_format (CoglPixelFormat format)
 {
@@ -634,7 +581,7 @@ allocate_space (CoglAtlasTexture *atlas_tex,
     }
 
   /* Look for an existing atlas that can hold the texture */
-  for (l = ctx->atlases; l; l = l->next)
+  for (l = cogl_context_get_atlases (ctx); l; l = l->next)
     {
       /* We need to take a reference on the atlas before trying to
        * reserve space because in some circumstances atlas migration
@@ -804,18 +751,13 @@ cogl_atlas_texture_class_init (CoglAtlasTextureClass *klass)
   texture_class->allocate = _cogl_atlas_texture_allocate;
   texture_class->set_region = _cogl_atlas_texture_set_region;
   texture_class->foreach_sub_texture_in_region = _cogl_atlas_texture_foreach_sub_texture_in_region;
-  texture_class->is_sliced = _cogl_atlas_texture_is_sliced;
   texture_class->can_hardware_repeat = _cogl_atlas_texture_can_hardware_repeat;
-
-  texture_class->transform_coords_to_gl = _cogl_atlas_texture_transform_coords_to_gl;
-  texture_class->transform_quad_coords_to_gl = _cogl_atlas_texture_transform_quad_coords_to_gl;
-  texture_class->get_gl_texture = _cogl_atlas_texture_get_gl_texture;
-  texture_class->gl_flush_legacy_texobj_filters = _cogl_atlas_texture_gl_flush_legacy_texobj_filters;
+  texture_class->transform_coords = _cogl_atlas_texture_transform_coords;
+  texture_class->transform_quad_coords = _cogl_atlas_texture_transform_quad_coords;
   texture_class->pre_paint = _cogl_atlas_texture_pre_paint;
   texture_class->ensure_non_quad_rendering = _cogl_atlas_texture_ensure_non_quad_rendering;
-  texture_class->gl_flush_legacy_texobj_wrap_modes = _cogl_atlas_texture_gl_flush_legacy_texobj_wrap_modes;
   texture_class->get_format = _cogl_atlas_texture_get_format;
-  texture_class->get_gl_format = _cogl_atlas_texture_get_gl_format;
+  texture_class->foreach_leaf_texture = cogl_atlas_texture_foreach_leaf;
 }
 
 static void
@@ -831,13 +773,14 @@ _cogl_atlas_texture_create_base (CoglContext *ctx,
                                  CoglTextureLoader *loader)
 {
   CoglAtlasTexture *atlas_tex;
-
+  CoglDriver *driver = cogl_context_get_driver (ctx);
   COGL_NOTE (ATLAS, "Adding texture of size %ix%i", width, height);
 
   /* We need to allocate the texture now because we need the pointer
      to set as the data for the rectangle in the atlas */
   atlas_tex = g_object_new (COGL_TYPE_ATLAS_TEXTURE,
                             "context", ctx,
+                            "texture-driver", cogl_driver_create_texture_driver (driver),
                             "width", width,
                             "height", height,
                             "loader", loader,
@@ -895,10 +838,11 @@ cogl_atlas_texture_add_reorganize_callback (CoglContext *ctx,
                                             GHookFunc callback,
                                             void *user_data)
 {
-  GHook *hook = g_hook_alloc (&ctx->atlas_reorganize_callbacks);
+  GHookList *hook_list = cogl_context_get_atlas_reorganize_callbacks (ctx);
+  GHook *hook = g_hook_alloc (hook_list);
   hook->func = callback;
   hook->data = user_data;
-  g_hook_prepend (&ctx->atlas_reorganize_callbacks, hook);
+  g_hook_prepend (hook_list, hook);
 }
 
 void
@@ -906,11 +850,12 @@ cogl_atlas_texture_remove_reorganize_callback (CoglContext *ctx,
                                                 GHookFunc callback,
                                                 void *user_data)
 {
-  GHook *hook = g_hook_find_func_data (&ctx->atlas_reorganize_callbacks,
+  GHookList *hook_list = cogl_context_get_atlas_reorganize_callbacks (ctx);
+  GHook *hook = g_hook_find_func_data (hook_list,
                                        FALSE,
                                        callback,
                                        user_data);
 
   if (hook)
-    g_hook_destroy_link (&ctx->atlas_reorganize_callbacks, hook);
+    g_hook_destroy_link (hook_list, hook);
 }

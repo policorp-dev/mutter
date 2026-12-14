@@ -25,58 +25,32 @@
 #include <glib.h>
 #include <gio/gio.h>
 
-#ifdef HAVE_WAYLAND
 #include <systemd/sd-login.h>
-#endif
 
-#include "backends/meta-monitor.h"
+#include "backends/meta-monitor-private.h"
 #include "backends/meta-monitor-manager-private.h"
 #include "backends/meta-virtual-monitor.h"
 #include "core/meta-session-manager.h"
 #include "meta/meta-backend.h"
+#include "wayland/meta-wayland.h"
 
-#ifdef HAVE_X11
-#include "backends/x11/cm/meta-backend-x11-cm.h"
-#include "x11/session.h"
-#endif
-
-#ifdef HAVE_NATIVE_BACKEND
 #include "backends/native/meta-backend-native.h"
 #include "backends/native/meta-backend-native-types.h"
-#endif
 
-#if defined (HAVE_X11) && defined (HAVE_WAYLAND)
-#include "backends/x11/nested/meta-backend-x11-nested.h"
-#endif
-
-#ifdef HAVE_WAYLAND
-#include "wayland/meta-wayland.h"
+#ifdef HAVE_DEVKIT
+#include "core/meta-mdk.h"
 #endif
 
 typedef struct _MetaContextMainOptions
 {
-  struct {
-    char *display_name;
-    gboolean replace;
-    gboolean sync;
-    gboolean force;
-  } x11;
-  struct {
-    char *save_file;
-    char *client_id;
-    gboolean disable;
-  } sm;
-#ifdef HAVE_WAYLAND
   gboolean wayland;
-  gboolean nested;
   gboolean no_x11;
   char *wayland_display;
-#endif
-#ifdef HAVE_NATIVE_BACKEND
   gboolean display_server;
   gboolean headless;
+  gboolean devkit;
+  char *devkit_args;
   GList *virtual_monitor_infos;
-#endif
   char *trace_file;
   gboolean debug_control;
   gboolean unsafe_mode;
@@ -90,9 +64,11 @@ struct _MetaContextMain
 
   MetaSessionManager *session_manager;
 
-  MetaCompositorType compositor_type;
-
   GList *persistent_virtual_monitors;
+
+#ifdef HAVE_DEVKIT
+  MetaMdk *mdk;
+#endif
 };
 
 G_DEFINE_TYPE (MetaContextMain, meta_context_main, META_TYPE_CONTEXT)
@@ -101,175 +77,15 @@ static gboolean
 check_configuration (MetaContextMain  *context_main,
                      GError          **error)
 {
-#ifdef HAVE_WAYLAND
-  if (context_main->options.x11.force && context_main->options.no_x11)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                   "Can't run in X11 mode with no X11");
-      return FALSE;
-    }
-  if (context_main->options.x11.force && context_main->options.wayland)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                   "Can't run in X11 mode with Wayland enabled");
-      return FALSE;
-    }
-  if (context_main->options.x11.force && context_main->options.nested)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                   "Can't run in X11 mode nested");
-      return FALSE;
-    }
-#endif /* HAVE_WAYLAND */
-
-#ifdef HAVE_NATIVE_BACKEND
-  if (context_main->options.x11.force && context_main->options.display_server)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                   "Can't run in X11 mode as a display server");
-      return FALSE;
-    }
-
-  if (context_main->options.x11.force && context_main->options.headless)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                   "Can't run in X11 mode headlessly");
-      return FALSE;
-    }
-
-  if (context_main->options.display_server && context_main->options.headless)
+  if (context_main->options.display_server &&
+      (context_main->options.headless || context_main->options.devkit))
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
                    "Can't run in display server mode headlessly");
       return FALSE;
     }
-#endif /* HAVE_NATIVE_BACKEND */
-
-  if (context_main->options.sm.save_file &&
-      context_main->options.sm.client_id)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                   "Can't specify both SM save file and SM client id");
-      return FALSE;
-    }
 
   return TRUE;
-}
-
-#if defined(HAVE_WAYLAND) && defined(HAVE_NATIVE_BACKEND)
-static gboolean
-session_type_is_supported (const char *session_type)
-{
-   return (g_strcmp0 (session_type, "x11") == 0) ||
-          (g_strcmp0 (session_type, "wayland") == 0);
-}
-
-static char *
-find_session_type (GError **error)
-{
-  char **sessions = NULL;
-  char *session_id;
-  char *session_type;
-  const char *session_type_env;
-  gboolean is_tty = FALSE;
-  int ret, i;
-
-  ret = sd_pid_get_session (0, &session_id);
-  if (ret == 0 && session_id != NULL)
-    {
-      ret = sd_session_get_type (session_id, &session_type);
-      free (session_id);
-
-      if (ret == 0)
-        {
-          if (session_type_is_supported (session_type))
-            goto out;
-          else
-            is_tty = g_strcmp0 (session_type, "tty") == 0;
-          free (session_type);
-        }
-    }
-  else if (sd_uid_get_sessions (getuid (), 1, &sessions) > 0)
-    {
-      for (i = 0; sessions[i] != NULL; i++)
-        {
-          ret = sd_session_get_type (sessions[i], &session_type);
-
-          if (ret < 0)
-            continue;
-
-          if (session_type_is_supported (session_type))
-            {
-              g_strfreev (sessions);
-              goto out;
-            }
-
-          free (session_type);
-        }
-    }
-  g_strfreev (sessions);
-
-  session_type_env = g_getenv ("XDG_SESSION_TYPE");
-  if (session_type_is_supported (session_type_env))
-    {
-      /* The string should be freeable */
-      session_type = strdup (session_type_env);
-      goto out;
-    }
-
-  /* Legacy support for starting through xinit */
-  if (is_tty && g_getenv ("DISPLAY"))
-    {
-      session_type = strdup ("x11");
-      goto out;
-    }
-
-  g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-               "Unsupported session type");
-  return NULL;
-
-out:
-  return session_type;
-}
-#else /* defined(HAVE_WAYLAND) && defined(HAVE_NATIVE_BACKEND) */
-static char *
-find_session_type (GError **error)
-{
-  return g_strdup ("x11");
-}
-#endif /* defined(HAVE_WAYLAND) && defined(HAVE_NATIVE_BACKEND) */
-
-static MetaCompositorType
-determine_compositor_type (MetaContextMain  *context_main,
-                           GError          **error)
-{
-  g_autofree char *session_type = NULL;
-
-#ifdef HAVE_WAYLAND
-  if (context_main->options.wayland ||
-#ifdef HAVE_NATIVE_BACKEND
-      context_main->options.display_server ||
-      context_main->options.headless ||
-#endif /* HAVE_NATIVE_BACKEND */
-      context_main->options.nested)
-    return META_COMPOSITOR_TYPE_WAYLAND;
-#endif /* HAVE_WAYLAND */
-
-  if (context_main->options.x11.force)
-    return META_COMPOSITOR_TYPE_X11;
-
-  session_type = find_session_type (error);
-  if (!session_type)
-    return -1;
-
-  if (strcmp (session_type, "x11") == 0)
-    return META_COMPOSITOR_TYPE_X11;
-#ifdef HAVE_WAYLAND
-  else if (strcmp (session_type, "wayland") == 0)
-    return META_COMPOSITOR_TYPE_WAYLAND;
-#endif
-  else
-    g_assert_not_reached ();
 }
 
 static gboolean
@@ -281,31 +97,18 @@ meta_context_main_configure (MetaContext   *context,
   MetaContextMain *context_main = META_CONTEXT_MAIN (context);
   MetaContextClass *context_class =
     META_CONTEXT_CLASS (meta_context_main_parent_class);
+  g_autofree char *wayland_display = NULL;
 
   if (!context_class->configure (context, argc, argv, error))
     return FALSE;
 
+  wayland_display = g_steal_pointer (&context_main->options.wayland_display);
+
   if (!check_configuration (context_main, error))
     return FALSE;
 
-  context_main->compositor_type = determine_compositor_type (context_main,
-                                                             error);
-  if (context_main->compositor_type == -1)
-    return FALSE;
-
-#ifdef HAVE_WAYLAND
-  if (context_main->options.wayland_display)
-    meta_wayland_override_display_name (context_main->options.wayland_display);
-#endif
-
-  if (!context_main->options.sm.client_id)
-    {
-      const char *desktop_autostart_id;
-
-      desktop_autostart_id = g_getenv ("DESKTOP_AUTOSTART_ID");
-      if (desktop_autostart_id)
-        context_main->options.sm.client_id = g_strdup (desktop_autostart_id);
-    }
+  if (wayland_display)
+    meta_wayland_override_display_name (wayland_display);
 
 #ifdef HAVE_PROFILER
   meta_context_set_trace_file (context, context_main->options.trace_file);
@@ -323,55 +126,21 @@ meta_context_main_configure (MetaContext   *context,
   return TRUE;
 }
 
-static MetaCompositorType
-meta_context_main_get_compositor_type (MetaContext *context)
-{
-  MetaContextMain *context_main = META_CONTEXT_MAIN (context);
-
-  return context_main->compositor_type;
-}
-
 static MetaX11DisplayPolicy
 meta_context_main_get_x11_display_policy (MetaContext *context)
 {
-  MetaCompositorType compositor_type;
-#ifdef HAVE_WAYLAND
   MetaContextMain *context_main = META_CONTEXT_MAIN (context);
   g_autofree char *unit = NULL;
-#endif
 
-  compositor_type = meta_context_get_compositor_type (context);
-  switch (compositor_type)
-    {
-    case META_COMPOSITOR_TYPE_X11:
-      return META_X11_DISPLAY_POLICY_MANDATORY;
-    case META_COMPOSITOR_TYPE_WAYLAND:
-#ifdef HAVE_WAYLAND
-      if (context_main->options.no_x11)
-        return META_X11_DISPLAY_POLICY_DISABLED;
-#ifdef HAVE_LOGIND
-      else if (sd_pid_get_user_unit (0, &unit) < 0)
-        return META_X11_DISPLAY_POLICY_MANDATORY;
-#endif
-      else
-        return META_X11_DISPLAY_POLICY_ON_DEMAND;
-#else /* HAVE_WAYLAND */
-      g_assert_not_reached ();
-#endif /* HAVE_WAYLAND */
-    }
+  if (context_main->options.no_x11)
+    return META_X11_DISPLAY_POLICY_DISABLED;
 
-  g_assert_not_reached ();
+  if (sd_pid_get_user_unit (0, &unit) < 0)
+    return META_X11_DISPLAY_POLICY_MANDATORY;
+  else
+    return META_X11_DISPLAY_POLICY_ON_DEMAND;
 }
 
-static gboolean
-meta_context_main_is_replacing (MetaContext *context)
-{
-  MetaContextMain *context_main = META_CONTEXT_MAIN (context);
-
-  return context_main->options.x11.replace;
-}
-
-#ifdef HAVE_NATIVE_BACKEND
 static gboolean
 add_persistent_virtual_monitors (MetaContextMain  *context_main,
                                  GError          **error)
@@ -412,6 +181,26 @@ add_persistent_virtual_monitors (MetaContextMain  *context_main,
 
   return TRUE;
 }
+
+#ifdef HAVE_DEVKIT
+static gboolean
+initialize_mdk (MetaContext  *context,
+                const char   *args,
+                GError      **error)
+{
+  MetaContextMain *context_main = META_CONTEXT_MAIN (context);
+  MetaMdkFlag flags;
+
+  if (context_main->options.headless)
+    flags = META_MDK_FLAG_NONE;
+  else
+    flags = META_MDK_FLAG_LAUNCH_VIEWER;
+  context_main->mdk = meta_mdk_new (context, flags, args, error);
+  if (!context_main->mdk)
+    return FALSE;
+
+  return TRUE;
+}
 #endif
 
 static gboolean
@@ -426,48 +215,28 @@ meta_context_main_setup (MetaContext  *context,
 
   meta_context_set_unsafe_mode (context, context_main->options.unsafe_mode);
 
-#ifdef HAVE_NATIVE_BACKEND
   if (!add_persistent_virtual_monitors (context_main, error))
     return FALSE;
+
+#ifdef HAVE_DEVKIT
+  if (context_main->options.devkit)
+    {
+      g_autofree char *args = NULL;
+
+      args = g_steal_pointer (&context_main->options.devkit_args);
+      if (!initialize_mdk (context, args, error))
+        return FALSE;
+    }
+  else if (context_main->options.devkit_args)
+    {
+      g_clear_pointer (&context_main->options.devkit_args, g_free);
+      g_warning ("Passed --devkit-args but not --devkit");
+    }
 #endif
 
   return TRUE;
 }
 
-#ifdef HAVE_X11
-static MetaBackend *
-create_x11_cm_backend (MetaContext  *context,
-                       GError      **error)
-{
-  MetaContextMain *context_main = META_CONTEXT_MAIN (context);
-
-#ifdef HAVE_NATIVE_BACKEND
-  if (context_main->options.virtual_monitor_infos)
-    g_warning ("Ignoring added virtual monitors in X11 session");
-#endif
-
-  return g_initable_new (META_TYPE_BACKEND_X11_CM,
-                         NULL, error,
-                         "context", context,
-                         "display-name", context_main->options.x11.display_name,
-                         NULL);
-}
-#endif
-
-#if defined (HAVE_X11) && defined (HAVE_WAYLAND)
-static MetaBackend *
-create_nested_backend (MetaContext  *context,
-                       GError      **error)
-{
-  return g_initable_new (META_TYPE_BACKEND_X11_NESTED,
-                         NULL, error,
-                         "context", context,
-                         NULL);
-}
-#endif
-
-#ifdef HAVE_WAYLAND
-#ifdef HAVE_NATIVE_BACKEND
 static MetaBackend *
 create_headless_backend (MetaContext  *context,
                          GError      **error)
@@ -488,41 +257,18 @@ create_native_backend (MetaContext  *context,
                          "context", context,
                          NULL);
 }
-#endif /* HAVE_NATIVE_BACKEND */
-#endif /* HAVE_WAYLAND */
 
 static MetaBackend *
 meta_context_main_create_backend (MetaContext  *context,
                                   GError      **error)
 {
-#ifdef HAVE_WAYLAND
   MetaContextMain *context_main = META_CONTEXT_MAIN (context);
-#endif
-  MetaCompositorType compositor_type;
 
-  compositor_type = meta_context_get_compositor_type (context);
-  switch (compositor_type)
-    {
-    case META_COMPOSITOR_TYPE_X11:
-#ifdef HAVE_X11
-      return create_x11_cm_backend (context, error);
-#endif
-    case META_COMPOSITOR_TYPE_WAYLAND:
-#ifdef HAVE_WAYLAND
-#ifdef HAVE_X11
-      if (context_main->options.nested)
-        return create_nested_backend (context, error);
-#endif
-#ifdef HAVE_NATIVE_BACKEND
-      if (context_main->options.headless)
-        return create_headless_backend (context, error);
+  if (context_main->options.headless ||
+      context_main->options.devkit)
+    return create_headless_backend (context, error);
 
-      return create_native_backend (context, error);
-#endif /* HAVE_NATIVE_BACKEND */
-#else /* HAVE_WAYLAND */
-      g_assert_not_reached ();
-#endif /* HAVE_WAYLAND */
-    }
+  return create_native_backend (context, error);
 
   g_assert_not_reached ();
 }
@@ -533,33 +279,12 @@ meta_context_main_notify_ready (MetaContext *context)
   MetaContextMain *context_main = META_CONTEXT_MAIN (context);
   g_autoptr (GError) error = NULL;
 
-#ifdef HAVE_X11
-  if (!context_main->options.sm.disable)
-    {
-      meta_session_init (context,
-                         context_main->options.sm.client_id,
-                         context_main->options.sm.save_file);
-    }
-  g_clear_pointer (&context_main->options.sm.client_id, g_free);
-  g_clear_pointer (&context_main->options.sm.save_file, g_free);
-#endif
-
   context_main->session_manager =
     meta_session_manager_new (meta_context_get_nick (context), &error);
 
   if (!context_main->session_manager)
     g_critical ("Could not create session manager: %s", error->message);
 }
-
-#ifdef HAVE_X11
-static gboolean
-meta_context_main_is_x11_sync (MetaContext *context)
-{
-  MetaContextMain *context_main = META_CONTEXT_MAIN (context);
-
-  return context_main->options.x11.sync || g_getenv ("MUTTER_SYNC");
-}
-#endif
 
 static MetaSessionManager *
 meta_context_main_get_session_manager (MetaContext *context)
@@ -569,7 +294,6 @@ meta_context_main_get_session_manager (MetaContext *context)
   return context_main->session_manager;
 }
 
-#ifdef HAVE_NATIVE_BACKEND
 static gboolean
 add_virtual_monitor_cb (const char  *option_name,
                         const char  *value,
@@ -589,12 +313,13 @@ add_virtual_monitor_cb (const char  *option_name,
       n_existing_virtual_monitor_infos =
         g_list_length (context_main->options.virtual_monitor_infos);
       serial = g_strdup_printf ("0x%.2x", n_existing_virtual_monitor_infos);
-      virtual_monitor = meta_virtual_monitor_info_new (width,
-                                                       height,
-                                                       refresh_rate,
-                                                       "MetaVendor",
-                                                       "MetaVirtualMonitor",
-                                                       serial);
+      virtual_monitor =
+        meta_virtual_monitor_info_new_simple (width,
+                                              height,
+                                              refresh_rate,
+                                              "MetaVendor",
+                                              "MetaVirtualMonitor",
+                                              serial);
       context_main->options.virtual_monitor_infos =
         g_list_append (context_main->options.virtual_monitor_infos,
                        virtual_monitor);
@@ -607,65 +332,19 @@ add_virtual_monitor_cb (const char  *option_name,
       return FALSE;
     }
 }
-#endif /* HAVE_NATIVE_BACKEND */
 
 static void
 meta_context_main_add_option_entries (MetaContextMain *context_main)
 {
   MetaContext *context = META_CONTEXT (context_main);
   GOptionEntry options[] = {
-#ifdef HAVE_X11
-    {
-      "replace", 'r', 0, G_OPTION_ARG_NONE,
-      &context_main->options.x11.replace,
-      N_("Replace the running window manager"),
-      NULL
-    },
-    {
-      "display", 'd', 0, G_OPTION_ARG_STRING,
-      &context_main->options.x11.display_name,
-      N_("X Display to use"),
-      "DISPLAY"
-    },
-    {
-      "sm-disable", 0, 0, G_OPTION_ARG_NONE,
-      &context_main->options.sm.disable,
-      N_("Disable connection to session manager"),
-      NULL
-    },
-    {
-      "sm-client-id", 0, 0, G_OPTION_ARG_STRING,
-      &context_main->options.sm.client_id,
-      N_("Specify session management ID"),
-      "ID"
-    },
-    {
-      "sm-save-file", 0, 0, G_OPTION_ARG_FILENAME,
-      &context_main->options.sm.save_file,
-      N_("Initialize session from savefile"),
-      "FILE"
-    },
-    {
-      "sync", 0, 0, G_OPTION_ARG_NONE,
-      &context_main->options.x11.sync,
-      N_("Make X calls synchronous"),
-      NULL
-    },
-#endif
-#ifdef HAVE_WAYLAND
     {
       "wayland", 0, 0, G_OPTION_ARG_NONE,
       &context_main->options.wayland,
       N_("Run as a wayland compositor"),
       NULL
     },
-#ifdef HAVE_X11
-    {
-      "nested", 0, 0, G_OPTION_ARG_NONE,
-      &context_main->options.nested,
-      N_("Run as a nested compositor"),
-      NULL
-    },
+#ifdef HAVE_XWAYLAND
     {
       "no-x11", 0, 0, G_OPTION_ARG_NONE,
       &context_main->options.no_x11,
@@ -679,8 +358,6 @@ meta_context_main_add_option_entries (MetaContextMain *context_main)
       N_("Specify Wayland display name to use"),
       NULL
     },
-#endif
-#ifdef HAVE_NATIVE_BACKEND
     {
       "display-server", 0, 0, G_OPTION_ARG_NONE,
       &context_main->options.display_server,
@@ -696,19 +373,23 @@ meta_context_main_add_option_entries (MetaContextMain *context_main)
       add_virtual_monitor_cb,
       N_("Add persistent virtual monitor (WxH or WxH@R)")
     },
+#ifdef HAVE_DEVKIT
+    {
+      "devkit", 0, 0, G_OPTION_ARG_NONE,
+      &context_main->options.devkit,
+      N_("Run development kit")
+    },
+    {
+      "devkit-args", 0, 0, G_OPTION_ARG_STRING,
+      &context_main->options.devkit_args,
+      N_("Development kit arguments")
+    },
 #endif
     {
       "unsafe-mode", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_NONE,
       &context_main->options.unsafe_mode,
       "Run in unsafe mode"
     },
-#ifdef HAVE_X11
-    {
-      "x11", 0, 0, G_OPTION_ARG_NONE,
-      &context_main->options.x11.force,
-      N_("Run with X11 backend")
-    },
-#endif
     {
       "profile", 0, 0, G_OPTION_ARG_FILENAME,
       &context_main->options.trace_file,
@@ -745,7 +426,6 @@ meta_create_context (const char *name)
 static void
 meta_context_main_finalize (GObject *object)
 {
-#ifdef HAVE_NATIVE_BACKEND
   MetaContextMain *context_main = META_CONTEXT_MAIN (object);
 
   g_list_free_full (context_main->persistent_virtual_monitors, g_object_unref);
@@ -754,6 +434,9 @@ meta_context_main_finalize (GObject *object)
   if (context_main->session_manager)
     meta_session_manager_save_sync (context_main->session_manager, NULL);
   g_clear_object (&context_main->session_manager);
+
+#ifdef HAVE_DEVKIT
+  g_clear_object (&context_main->mdk);
 #endif
 
   G_OBJECT_CLASS (meta_context_main_parent_class)->finalize (object);
@@ -779,21 +462,15 @@ meta_context_main_class_init (MetaContextMainClass *klass)
   object_class->constructed = meta_context_main_constructed;
 
   context_class->configure = meta_context_main_configure;
-  context_class->get_compositor_type = meta_context_main_get_compositor_type;
   context_class->get_x11_display_policy =
     meta_context_main_get_x11_display_policy;
-  context_class->is_replacing = meta_context_main_is_replacing;
   context_class->setup = meta_context_main_setup;
   context_class->create_backend = meta_context_main_create_backend;
   context_class->notify_ready = meta_context_main_notify_ready;
-#ifdef HAVE_X11
-  context_class->is_x11_sync = meta_context_main_is_x11_sync;
-#endif
   context_class->get_session_manager = meta_context_main_get_session_manager;
 }
 
 static void
 meta_context_main_init (MetaContextMain *context_main)
 {
-  context_main->compositor_type = -1;
 }

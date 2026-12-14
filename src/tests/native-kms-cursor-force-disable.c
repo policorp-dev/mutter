@@ -31,7 +31,7 @@
 #include "tests/meta-test-utils.h"
 #include "tests/meta-wayland-test-driver.h"
 #include "tests/meta-wayland-test-utils.h"
-#include "wayland/meta-cursor-sprite-wayland.h"
+#include "wayland/meta-cursor-wayland.h"
 #include "wayland/meta-wayland-private.h"
 #include "wayland/meta-wayland-seat.h"
 
@@ -43,11 +43,11 @@ meta_test_cursor_force_disable (void)
   MetaBackend *backend = meta_context_get_backend (test_context);
   MetaMonitorManager *monitor_manager =
     meta_backend_get_monitor_manager (backend);
-  MetaCursorRenderer *cursor_renderer = meta_backend_get_cursor_renderer (backend);
+  MetaCursorRenderer *cursor_renderer;
   MetaWaylandCompositor *wayland_compositor =
     meta_context_get_wayland_compositor (test_context);
   g_autoptr (MetaWaylandTestDriver) test_driver = NULL;
-  MetaCursorSprite *cursor_sprite;
+  ClutterCursor *cursor;
   g_autoptr (MetaVirtualMonitorInfo) monitor_info = NULL;
   MetaVirtualMonitor *virtual_monitor;
   ClutterSeat *seat;
@@ -60,10 +60,10 @@ meta_test_cursor_force_disable (void)
   virtual_pointer = clutter_seat_create_virtual_device (seat,
                                                         CLUTTER_POINTER_DEVICE);
 
-  monitor_info = meta_virtual_monitor_info_new (100, 100, 60.0,
-                                                "MetaTestVendor",
-                                                "MetaVirtualMonitor",
-                                                "0x1234");
+  monitor_info = meta_virtual_monitor_info_new_simple (100, 100, 60.0,
+                                                       "MetaTestVendor",
+                                                       "MetaVirtualMonitor",
+                                                       "0x1234");
   virtual_monitor = meta_monitor_manager_create_virtual_monitor (monitor_manager,
                                                                  monitor_info,
                                                                  &error);
@@ -75,16 +75,18 @@ meta_test_cursor_force_disable (void)
                                                        g_get_monotonic_time (),
                                                        50, 50);
 
-  cursor_renderer = meta_backend_get_cursor_renderer (backend);
-
   while (TRUE)
     {
-      cursor_sprite = meta_cursor_renderer_get_cursor (cursor_renderer);
-      if (cursor_sprite)
-        break;
+      cursor_renderer = meta_backend_get_cursor_renderer (backend);
+      if (cursor_renderer)
+        {
+          cursor = meta_cursor_renderer_get_cursor (cursor_renderer);
+          if (cursor)
+            break;
+        }
       g_main_context_iteration (NULL, TRUE);
     }
-  g_assert_nonnull (cursor_sprite);
+  g_assert_nonnull (cursor);
 }
 
 static void

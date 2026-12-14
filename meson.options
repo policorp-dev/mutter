@@ -27,40 +27,11 @@ option('egl',
   value: true,
   description: 'Enable EGL support'
 )
-option('glx',
-  type: 'boolean',
-  value: true,
-  description: 'Enable GLX support'
-)
-
-option('wayland',
-  type: 'boolean',
-  value: true,
-  description: 'Enable Wayland support'
-)
 
 option('xwayland',
   type: 'boolean',
   value: true,
   description: 'Enable Xwayland support'
-)
-
-option('x11',
-  type: 'boolean',
-  value: true,
-  description: 'Enable X11 support'
-)
-
-option('logind',
-  type: 'boolean',
-  value: true,
-  description: 'Enable logind support'
-)
-
-option('native_backend',
-  type: 'boolean',
-  value: true,
-  description: 'Enable the native backend'
 )
 
 option('remote_desktop',
@@ -73,24 +44,6 @@ option('libgnome_desktop',
   type: 'boolean',
   value: true,
   description: 'Build with or without gnome-desktop'
-)
-
-option('egl_device',
-  type: 'boolean',
-  value: false,
-  description: 'Enable EGLDevice and EGLStream renderer support'
-)
-
-option('wayland_eglstream',
-  type: 'boolean',
-  value: false,
-  description: 'Enable Wayland EGLStream support client support'
-)
-
-option('udev',
-  type: 'boolean',
-  value: true,
-  description: 'Enable udev support'
 )
 
 option('udev_dir',
@@ -115,12 +68,6 @@ option('startup_notification',
   type: 'boolean',
   value: true,
   description: 'Enable startup notification support'
-)
-
-option('sm',
-  type: 'boolean',
-  value: true,
-  description: 'Enable X11 session management support'
 )
 
 option('introspection',
@@ -229,4 +176,10 @@ option('bash_completion',
   type: 'boolean',
   value: true,
   description: 'Integrate bash completion for gdctl'
+)
+
+option('devkit',
+  type: 'feature',
+  value: 'auto',
+  description: 'Compositor and shell software development kit'
 )

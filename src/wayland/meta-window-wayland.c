@@ -29,7 +29,7 @@
 
 #include "backends/meta-backend-private.h"
 #include "backends/meta-backend-private.h"
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "compositor/compositor-private.h"
 #include "compositor/meta-surface-actor-wayland.h"
 #include "compositor/meta-window-actor-private.h"
@@ -37,6 +37,7 @@
 #include "core/stack-tracker.h"
 #include "core/window-private.h"
 #include "wayland/meta-wayland-actor-surface.h"
+#include "wayland/meta-wayland-client-private.h"
 #include "wayland/meta-wayland-private.h"
 #include "wayland/meta-wayland-surface-private.h"
 #include "wayland/meta-wayland-toplevel-drag.h"
@@ -49,11 +50,17 @@ enum
   PROP_0,
 
   PROP_SURFACE,
+  PROP_CLIENT,
 
   PROP_LAST
 };
 
 static GParamSpec *obj_props[PROP_LAST];
+
+typedef struct _UnmaximizeDrag
+{
+  uint32_t serial;
+} UnmaximizeDrag;
 
 struct _MetaWindowWayland
 {
@@ -61,18 +68,13 @@ struct _MetaWindowWayland
 
   int geometry_scale;
 
+  MetaWaylandClient *client;
   MetaWaylandSurface *surface;
 
   GList *pending_configurations;
   gboolean has_pending_state_change;
 
-  gboolean has_last_sent_configuration;
-  MtkRectangle last_sent_rect;
-  int last_sent_rel_x;
-  int last_sent_rel_y;
-  int last_sent_geometry_scale;
-  MetaGravity last_sent_gravity;
-
+  MetaWaylandWindowConfiguration *last_sent_configuration;
   MetaWaylandWindowConfiguration *last_acked_configuration;
 
   gboolean has_been_shown;
@@ -86,6 +88,11 @@ struct _MetaWindowWaylandClass
 };
 
 G_DEFINE_TYPE (MetaWindowWayland, meta_window_wayland, META_TYPE_WINDOW)
+
+static GQuark unmaximize_drag_quark;
+
+static gboolean meta_window_wayland_get_oldest_pending_serial (MetaWindowWayland *wl_window,
+                                                               uint32_t          *serial);
 
 static void
 set_geometry_scale_for_window (MetaWindowWayland *wl_window,
@@ -103,9 +110,9 @@ set_geometry_scale_for_window (MetaWindowWayland *wl_window,
 static int
 get_window_geometry_scale_for_logical_monitor (MetaLogicalMonitor *logical_monitor)
 {
-  MetaMonitor *monitor =
-    meta_logical_monitor_get_monitors (logical_monitor)->data;
-  MetaBackend *backend = meta_monitor_get_backend (monitor);
+  MetaMonitorManager *monitor_manager =
+    meta_logical_monitor_get_monitor_manager (logical_monitor);
+  MetaBackend *backend = meta_monitor_manager_get_backend (monitor_manager);
 
   if (meta_backend_is_stage_views_scaled (backend))
     return 1;
@@ -165,17 +172,25 @@ meta_window_wayland_delete (MetaWindow *window,
 static void
 meta_window_wayland_kill (MetaWindow *window)
 {
-  MetaWaylandSurface *surface = meta_window_get_wayland_surface (window);
-  struct wl_resource *resource;
-
-  resource = surface->resource;
-  if (!resource)
-    return;
+  MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+  MetaWaylandSurface *surface;
+  struct wl_client *client;
 
   /* Send the client an unrecoverable error to kill the client. */
-  wl_resource_post_error (resource,
-                          WL_DISPLAY_ERROR_NO_MEMORY,
-                          "User requested that we kill you. Sorry. Don't take it too personally.");
+
+  surface = meta_window_get_wayland_surface (window);
+  if (surface->resource)
+    {
+      wl_resource_post_error (surface->resource,
+                              WL_DISPLAY_ERROR_NO_MEMORY,
+                              "User requested that we kill you. Sorry. "
+                              "Don't take it too personally.");
+      return;
+    }
+
+  client = meta_wayland_client_get_wl_client (wl_window->client);
+  if (client)
+    wl_client_post_no_memory (client);
 }
 
 static void
@@ -190,43 +205,103 @@ meta_window_wayland_focus (MetaWindow *window,
     }
 }
 
-static void
+void
 meta_window_wayland_configure (MetaWindowWayland              *wl_window,
                                MetaWaylandWindowConfiguration *configuration)
 {
   meta_wayland_surface_configure_notify (wl_window->surface, configuration);
 
   wl_window->pending_configurations =
-    g_list_prepend (wl_window->pending_configurations, configuration);
+    g_list_prepend (wl_window->pending_configurations,
+                    meta_wayland_window_configuration_ref (configuration));
+
+  g_clear_pointer (&wl_window->last_sent_configuration,
+                   meta_wayland_window_configuration_unref);
+  wl_window->last_sent_configuration =
+    meta_wayland_window_configuration_ref (configuration);
+
+  /* Clients might be waiting for frame callbacks before updating, so to
+   * unblock them even if we're not normally sending them e.g. due to being
+   * hidden, force flush any pending ones after having sent the configuration.
+   */
+  meta_wayland_surface_queue_flush_frame_callbacks (wl_window->surface);
+}
+
+static gboolean
+is_drag_resizing_window (MetaWindowDrag *window_drag,
+                         MetaWindow     *window)
+{
+  return (window_drag &&
+          meta_grab_op_is_resizing (meta_window_drag_get_grab_op (window_drag)) &&
+          (meta_window_drag_get_window (window_drag) == window ||
+           meta_window_drag_get_window (window_drag) ==
+           meta_window_config_get_tile_match (window->config)));
 }
 
 static void
 surface_state_changed (MetaWindow *window)
 {
   MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
-  MetaWaylandWindowConfiguration *configuration;
-  int bounds_width;
-  int bounds_height;
+  MetaWaylandWindowConfiguration *last_sent_configuration =
+    wl_window->last_sent_configuration;
+  MetaWaylandWindowConfiguration *last_acked_configuration;
+  g_autoptr (MetaWaylandWindowConfiguration) configuration = NULL;
+  gboolean is_configuration_up_to_date;
+  MetaWindowDrag *window_drag;
 
   /* don't send notify when the window is being unmanaged */
   if (window->unmanaging)
     return;
 
-  g_return_if_fail (wl_window->has_last_sent_configuration);
-
-  if (!meta_window_calculate_bounds (window, &bounds_width, &bounds_height))
-    {
-      bounds_width = 0;
-      bounds_height = 0;
-    }
+  g_return_if_fail (last_sent_configuration);
 
   configuration =
-    meta_wayland_window_configuration_new (window,
-                                           wl_window->last_sent_rect,
-                                           bounds_width, bounds_height,
-                                           wl_window->last_sent_geometry_scale,
-                                           META_MOVE_RESIZE_STATE_CHANGED,
-                                           wl_window->last_sent_gravity);
+    meta_wayland_window_configuration_new_from_other (last_sent_configuration);
+  configuration->flags = META_MOVE_RESIZE_STATE_CHANGED;
+  configuration->is_suspended = wl_window->is_suspended;
+
+  last_acked_configuration = wl_window->last_acked_configuration;
+
+  is_configuration_up_to_date =
+    last_acked_configuration &&
+    last_acked_configuration->serial == last_sent_configuration->serial;
+
+  if (is_configuration_up_to_date &&
+      last_sent_configuration->config)
+    {
+      if (meta_window_config_is_floating (last_sent_configuration->config))
+        {
+          configuration->has_position = FALSE;
+          configuration->x = 0;
+          configuration->y = 0;
+        }
+      else if (configuration->has_position)
+        {
+          meta_window_config_get_position (window->config,
+                                           &configuration->x,
+                                           &configuration->y);
+        }
+    }
+
+  window_drag =
+    meta_compositor_get_current_window_drag (window->display->compositor);
+  if (is_drag_resizing_window (window_drag, window))
+    {
+      configuration->has_size = TRUE;
+      meta_window_drag_calculate_window_size (window_drag,
+                                              &configuration->width,
+                                              &configuration->height);
+    }
+  else if (is_configuration_up_to_date &&
+           last_sent_configuration->config &&
+           meta_window_config_is_floating (last_sent_configuration->config))
+    {
+      MtkRectangle frame_rect = meta_window_config_get_rect (window->config);
+
+      configuration->has_size = TRUE;
+      configuration->width = frame_rect.width;
+      configuration->height = frame_rect.height;
+    }
 
   meta_window_wayland_configure (wl_window, configuration);
 }
@@ -251,6 +326,78 @@ meta_window_wayland_grab_op_ended (MetaWindow *window,
   META_WINDOW_CLASS (meta_window_wayland_parent_class)->grab_op_ended (window, op);
 }
 
+static gboolean
+should_configure (MetaWindow          *window,
+                  MtkRectangle         constrained_rect,
+                  MetaMoveResizeFlags  flags)
+{
+  MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+  MetaWaylandWindowConfiguration *last_sent_configuration =
+    wl_window->last_sent_configuration;
+  MtkRectangle frame_rect;
+
+  frame_rect = meta_window_config_get_rect (window->config);
+
+  /* Initial configuration, always need to configure. */
+  if (!last_sent_configuration)
+    return TRUE;
+
+  /* The constrained size changed from last time, also explicit, thus need to
+   * configure the new size. */
+  if (last_sent_configuration->has_size &&
+      flags & META_MOVE_RESIZE_RESIZE_ACTION &&
+      (constrained_rect.width != last_sent_configuration->width ||
+       constrained_rect.height != last_sent_configuration->height))
+    return TRUE;
+
+  /* Something wants to resize our mapped window. */
+  if (meta_wayland_surface_get_buffer (wl_window->surface) &&
+      (constrained_rect.width != frame_rect.width ||
+       constrained_rect.height != frame_rect.height))
+    return TRUE;
+
+  /* The state was changed, or the change was explicitly marked as a configure
+   * request. */
+  if (flags & META_MOVE_RESIZE_STATE_CHANGED ||
+      flags & META_MOVE_RESIZE_WAYLAND_FORCE_CONFIGURE)
+    return TRUE;
+
+  return FALSE;
+}
+
+static gboolean
+maybe_update_pending_configuration_from_drag (MetaWindowWayland  *wl_window,
+                                              const MtkRectangle *constrained_rect)
+{
+  MetaWindow *window = META_WINDOW (wl_window);
+  MetaDisplay *display = window->display;
+  MetaWindowDrag *window_drag;
+  UnmaximizeDrag *unmaximize_drag;
+  MetaWaylandWindowConfiguration *unmaximize_configuration;
+
+  window_drag =
+    meta_compositor_get_current_window_drag (display->compositor);
+  if (!window_drag)
+    return FALSE;
+
+  unmaximize_drag = g_object_get_qdata (G_OBJECT (window_drag),
+                                        unmaximize_drag_quark);
+  if (!unmaximize_drag)
+    return FALSE;
+
+  unmaximize_configuration =
+    meta_window_wayland_peek_configuration (wl_window,
+                                            unmaximize_drag->serial);
+  if (!unmaximize_configuration)
+    return FALSE;
+
+  unmaximize_configuration->has_position = TRUE;
+  unmaximize_configuration->x = constrained_rect->x;
+  unmaximize_configuration->y = constrained_rect->y;
+
+  return TRUE;
+}
+
 static void
 meta_window_wayland_move_resize_internal (MetaWindow                *window,
                                           MtkRectangle               unconstrained_rect,
@@ -262,6 +409,9 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
                                           MetaMoveResizeResultFlags *result)
 {
   MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+  MetaDisplay *display = window->display;
+  MetaWaylandWindowConfiguration *last_sent_configuration =
+    wl_window->last_sent_configuration;
   gboolean can_move_now = FALSE;
   MtkRectangle configured_rect;
   MtkRectangle frame_rect;
@@ -271,6 +421,7 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
   int new_y;
   int new_buffer_x;
   int new_buffer_y;
+  MetaWaylandWindowConfiguration *last_acked_configuration;
 
   /* don't do anything if we're dropping the window, see #751847 */
   if (window->unmanaging)
@@ -310,7 +461,9 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
       int new_width, new_height;
 
       configuration = wl_window->last_acked_configuration;
-      if (configuration && configuration->is_fullscreen)
+      if (configuration &&
+          configuration->config &&
+          meta_window_config_get_is_fullscreen (configuration->config))
         {
           new_width = constrained_rect.width;
           new_height = constrained_rect.height;
@@ -358,12 +511,14 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
             case META_PLACEMENT_STATE_CONSTRAINED_PENDING:
               {
                 if (flags & META_MOVE_RESIZE_PLACEMENT_CHANGED ||
-                    rel_x != wl_window->last_sent_rel_x ||
-                    rel_y != wl_window->last_sent_rel_y ||
+                    flags & META_MOVE_RESIZE_WAYLAND_FORCE_CONFIGURE ||
+                    !last_sent_configuration ||
+                    rel_x != last_sent_configuration->rel_x ||
+                    rel_y != last_sent_configuration->rel_y ||
                     constrained_rect.width != frame_rect.width ||
                     constrained_rect.height != frame_rect.height)
                   {
-                    MetaWaylandWindowConfiguration *configuration;
+                    g_autoptr (MetaWaylandWindowConfiguration) configuration = NULL;
 
                     configuration =
                       meta_wayland_window_configuration_new_relative (window,
@@ -372,14 +527,19 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
                                                                       configured_rect.width,
                                                                       configured_rect.height,
                                                                       geometry_scale);
-                    meta_window_wayland_configure (wl_window, configuration);
+                    if (flags & META_MOVE_RESIZE_WAYLAND_FORCE_CONFIGURE ||
+                        !meta_wayland_window_configuration_is_equivalent (
+                          configuration,
+                          wl_window->last_sent_configuration))
+                      {
+                        meta_window_wayland_configure (wl_window,
+                                                       configuration);
 
-                    wl_window->last_sent_rel_x = rel_x;
-                    wl_window->last_sent_rel_y = rel_y;
+                        window->placement.state =
+                          META_PLACEMENT_STATE_CONSTRAINED_CONFIGURED;
 
-                    window->placement.state = META_PLACEMENT_STATE_CONSTRAINED_CONFIGURED;
-
-                    can_move_now = FALSE;
+                        can_move_now = FALSE;
+                      }
                   }
                 else
                   {
@@ -395,19 +555,11 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
               break;
             }
         }
-      else if (constrained_rect.width != frame_rect.width ||
-               constrained_rect.height != frame_rect.height ||
-               flags & META_MOVE_RESIZE_STATE_CHANGED)
+      else if (should_configure (window, constrained_rect, flags))
         {
-          MetaWaylandWindowConfiguration *configuration;
+          g_autoptr (MetaWaylandWindowConfiguration) configuration = NULL;
           int bounds_width;
           int bounds_height;
-
-          if (!meta_wayland_surface_get_buffer (wl_window->surface) &&
-              !meta_window_is_maximized (window) &&
-              window->tile_mode == META_TILE_NONE &&
-              !meta_window_is_fullscreen (window))
-            return;
 
           if (!meta_window_calculate_bounds (window,
                                              &bounds_width,
@@ -424,19 +576,43 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
                                                    geometry_scale,
                                                    flags,
                                                    gravity);
-          meta_window_wayland_configure (wl_window, configuration);
-          can_move_now = FALSE;
+          if (flags & META_MOVE_RESIZE_WAYLAND_FORCE_CONFIGURE ||
+              !meta_wayland_window_configuration_is_equivalent (
+                configuration,
+                wl_window->last_sent_configuration))
+            {
+              MetaWindowDrag *window_drag;
+
+              window_drag =
+                meta_compositor_get_current_window_drag (display->compositor);
+              if (window_drag &&
+                  meta_window_drag_get_window (window_drag) == window &&
+                  meta_grab_op_is_moving (meta_window_drag_get_grab_op (window_drag)) &&
+                  meta_window_config_is_floating (window->config) &&
+                  flags & META_MOVE_RESIZE_UNMAXIMIZE)
+                {
+                  UnmaximizeDrag *unmaximize_drag;
+
+                  unmaximize_drag = g_new0 (UnmaximizeDrag, 1);
+                  g_object_set_qdata_full (G_OBJECT (window_drag),
+                                           unmaximize_drag_quark,
+                                           unmaximize_drag,
+                                           g_free);
+                  unmaximize_drag->serial = configuration->serial;
+                  g_set_object (&configuration->window_drag, window_drag);
+                }
+
+              meta_window_wayland_configure (wl_window, configuration);
+              can_move_now = FALSE;
+            }
         }
       else
         {
-          can_move_now = TRUE;
+          if (!maybe_update_pending_configuration_from_drag (wl_window,
+                                                             &constrained_rect))
+            can_move_now = TRUE;
         }
     }
-
-  wl_window->has_last_sent_configuration = TRUE;
-  wl_window->last_sent_rect = configured_rect;
-  wl_window->last_sent_geometry_scale = geometry_scale;
-  wl_window->last_sent_gravity = gravity;
 
   if (can_move_now)
     {
@@ -479,6 +655,14 @@ meta_window_wayland_move_resize_internal (MetaWindow                *window,
   if (can_move_now &&
       flags & META_MOVE_RESIZE_WAYLAND_STATE_CHANGED)
     *result |= META_MOVE_RESIZE_RESULT_STATE_CHANGED;
+
+  last_acked_configuration = wl_window->last_acked_configuration;
+  if ((last_acked_configuration &&
+       last_acked_configuration->config &&
+       meta_window_config_is_floating (last_acked_configuration->config)) ||
+      (can_move_now &&
+       !(flags & META_MOVE_RESIZE_WAYLAND_FINISH_MOVE_RESIZE)))
+    *result |= META_MOVE_RESIZE_RESULT_UPDATE_UNCONSTRAINED;
 }
 
 static void
@@ -542,14 +726,14 @@ meta_window_wayland_update_main_monitor (MetaWindow                   *window,
   if (toplevel_window != window)
     {
       meta_window_update_monitor (toplevel_window, flags);
-      window->monitor = toplevel_window->monitor;
+      g_set_object (&window->monitor, toplevel_window->monitor);
       return;
     }
 
   frame_rect = meta_window_config_get_rect (window->config);
-  if (frame_rect.width == 0 || frame_rect.height == 0 || !window->placed)
+  if (frame_rect.width == 0 || frame_rect.height == 0)
     {
-      window->monitor = meta_window_find_monitor_from_id (window);
+      g_set_object (&window->monitor, meta_window_find_monitor_from_id (window));
       return;
     }
 
@@ -565,13 +749,13 @@ meta_window_wayland_update_main_monitor (MetaWindow                   *window,
 
   if (from == NULL || to == NULL)
     {
-      window->monitor = to;
+      g_set_object (&window->monitor, to);
       return;
     }
 
   if (flags & META_WINDOW_UPDATE_MONITOR_FLAGS_FORCE)
     {
-      window->monitor = to;
+      g_set_object (&window->monitor, to);
       return;
     }
 
@@ -580,13 +764,13 @@ meta_window_wayland_update_main_monitor (MetaWindow                   *window,
 
   if (from_scale == to_scale)
     {
-      window->monitor = to;
+      g_set_object (&window->monitor, to);
       return;
     }
 
   if (meta_backend_is_stage_views_scaled (backend))
     {
-      window->monitor = to;
+      g_set_object (&window->monitor, to);
       return;
     }
 
@@ -600,7 +784,7 @@ meta_window_wayland_update_main_monitor (MetaWindow                   *window,
   if (to != scaled_new)
     return;
 
-  window->monitor = to;
+  g_set_object (&window->monitor, to);
 }
 
 static void
@@ -619,12 +803,7 @@ meta_window_wayland_main_monitor_changed (MetaWindow               *window,
 
   geometry_scale = meta_window_wayland_get_geometry_scale (window);
 
-  /* This function makes sure that window geometry, window actor geometry and
-   * surface actor geometry gets set according the old and current main monitor
-   * scale. If there either is no past or current main monitor, or if the scale
-   * didn't change, there is nothing to do. */
-  if (old == NULL ||
-      window->monitor == NULL ||
+  if (!window->monitor ||
       old_geometry_scale == geometry_scale)
     return;
 
@@ -681,16 +860,9 @@ meta_window_wayland_main_monitor_changed (MetaWindow               *window,
 static pid_t
 meta_window_wayland_get_client_pid (MetaWindow *window)
 {
-  MetaWaylandSurface *surface = meta_window_get_wayland_surface (window);
-  struct wl_resource *resource;
-  pid_t pid;
+  MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
 
-  resource = surface->resource;
-  if (!resource)
-    return 0;
-
-  wl_client_get_credentials (wl_resource_get_client (resource), &pid, NULL, NULL);
-  return pid;
+  return meta_wayland_client_get_pid (wl_window->client);
 }
 
 static void
@@ -844,16 +1016,42 @@ meta_window_wayland_set_transient_for (MetaWindow *window,
 }
 
 static void
-meta_window_wayland_stage_to_protocol (MetaWindow *window,
-                                       int         stage_x,
-                                       int         stage_y,
-                                       int        *protocol_x,
-                                       int        *protocol_y)
+meta_window_wayland_stage_to_protocol_size (MetaWindow *window,
+                                            int         stage_w,
+                                            int         stage_h,
+                                            int        *protocol_w,
+                                            int        *protocol_h)
 {
-  if (protocol_x)
-    *protocol_x = stage_x;
-  if (protocol_y)
-    *protocol_y = stage_y;
+  if (protocol_w)
+    *protocol_w = stage_w;
+  if (protocol_h)
+    *protocol_h = stage_h;
+}
+
+static void
+meta_window_wayland_stage_to_protocol (MetaWindow          *window,
+                                       int                  stage_x,
+                                       int                  stage_y,
+                                       int                 *protocol_x,
+                                       int                 *protocol_y,
+                                       MtkRoundingStrategy  rounding_strategy)
+{
+  meta_window_wayland_stage_to_protocol_size (window,
+                                              stage_x, stage_y,
+                                              protocol_x, protocol_y);
+}
+
+static void
+meta_window_wayland_protocol_to_stage_size (MetaWindow *window,
+                                            int         protocol_w,
+                                            int         protocol_h,
+                                            int        *stage_w,
+                                            int        *stage_h)
+{
+  if (stage_w)
+    *stage_w = protocol_w;
+  if (stage_h)
+    *stage_h = protocol_h;
 }
 
 static void
@@ -864,10 +1062,9 @@ meta_window_wayland_protocol_to_stage (MetaWindow          *window,
                                        int                 *stage_y,
                                        MtkRoundingStrategy  rounding_strategy)
 {
-  if (stage_x)
-    *stage_x = protocol_x;
-  if (stage_y)
-    *stage_y = protocol_y;
+  meta_window_wayland_protocol_to_stage_size (window,
+                                              protocol_x, protocol_y,
+                                              stage_x, stage_y);
 }
 
 static MetaGravity
@@ -884,6 +1081,94 @@ meta_window_wayland_get_gravity (MetaWindow *window)
     return META_GRAVITY_NORTH_WEST;
 
   return META_WINDOW_CLASS (meta_window_wayland_parent_class)->get_gravity (window);
+}
+
+static gboolean
+maybe_save_rect (MetaWindow                     *window,
+                 MetaWindowConfig               *config,
+                 MetaWaylandWindowConfiguration *configuration)
+{
+  MtkRectangle frame_rect;
+  MetaWindowDrag *window_drag;
+
+  if (!meta_window_config_is_floating (config))
+    return FALSE;
+
+  window_drag =
+    meta_compositor_get_current_window_drag (window->display->compositor);
+  if (window_drag &&
+      meta_window_drag_get_window (window_drag) == window)
+    return FALSE;
+
+  frame_rect = meta_window_config_get_rect (config);
+  if (!meta_window_config_is_maximized_horizontally (config))
+    {
+      if (configuration)
+        {
+          if (configuration->has_position)
+            window->saved_rect.x = configuration->x;
+        }
+      else
+        {
+          window->saved_rect.x = frame_rect.x;
+        }
+      if (configuration)
+        {
+          if (configuration->has_size)
+            window->saved_rect.width = configuration->width;
+        }
+      else
+        {
+          window->saved_rect.width = frame_rect.width;
+        }
+    }
+  if (!meta_window_config_is_maximized_vertically (config))
+    {
+      if (configuration)
+        {
+          if (configuration->has_position)
+            window->saved_rect.y = configuration->y;
+        }
+      else
+        {
+          window->saved_rect.y = frame_rect.y;
+        }
+      if (configuration)
+        {
+          if (configuration->has_size)
+            window->saved_rect.height = configuration->height;
+        }
+      else
+        {
+          window->saved_rect.height = frame_rect.height;
+        }
+    }
+
+  return TRUE;
+}
+
+static void
+meta_window_wayland_save_rect (MetaWindow *window)
+{
+  MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+  GList *l;
+
+  if (!meta_wayland_surface_get_buffer (wl_window->surface))
+    return;
+
+  for (l = wl_window->pending_configurations; l; l = l->next)
+    {
+      MetaWaylandWindowConfiguration *configuration = l->data;
+
+      if (maybe_save_rect (window, configuration->config, configuration))
+        return;
+    }
+
+  if (!wl_window->pending_configurations)
+    {
+      maybe_save_rect (window, window->config, NULL);
+      return;
+    }
 }
 
 static MetaStackLayer
@@ -906,8 +1191,6 @@ meta_window_wayland_constructed (GObject *object)
   window->size_hints.width = 0;
   window->size_hints.height = 0;
 
-  window->depth = 24;
-
   window->mapped = FALSE;
 
   window->decorated = FALSE;
@@ -923,10 +1206,13 @@ meta_window_wayland_finalize (GObject *object)
 {
   MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (object);
 
+  g_clear_object (&wl_window->client);
   g_clear_pointer (&wl_window->last_acked_configuration,
-                   meta_wayland_window_configuration_free);
+                   meta_wayland_window_configuration_unref);
+  g_clear_pointer (&wl_window->last_sent_configuration,
+                   meta_wayland_window_configuration_unref);
   g_list_free_full (wl_window->pending_configurations,
-                    (GDestroyNotify) meta_wayland_window_configuration_free);
+                    (GDestroyNotify) meta_wayland_window_configuration_unref);
 
   G_OBJECT_CLASS (meta_window_wayland_parent_class)->finalize (object);
 }
@@ -943,6 +1229,9 @@ meta_window_wayland_get_property (GObject    *object,
     {
     case PROP_SURFACE:
       g_value_set_object (value, window->surface);
+      break;
+    case PROP_CLIENT:
+      g_value_set_object (value, window->client);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -962,6 +1251,9 @@ meta_window_wayland_set_property (GObject      *object,
     {
     case PROP_SURFACE:
       window->surface = g_value_get_object (value);
+      break;
+    case PROP_CLIENT:
+      window->client = g_value_dup_object (value);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -1004,14 +1296,36 @@ meta_window_wayland_class_init (MetaWindowWaylandClass *klass)
   window_class->set_transient_for = meta_window_wayland_set_transient_for;
   window_class->stage_to_protocol = meta_window_wayland_stage_to_protocol;
   window_class->protocol_to_stage = meta_window_wayland_protocol_to_stage;
+  window_class->stage_to_protocol_size = meta_window_wayland_stage_to_protocol_size;
+  window_class->protocol_to_stage_size = meta_window_wayland_protocol_to_stage_size;
   window_class->get_gravity = meta_window_wayland_get_gravity;
+  window_class->save_rect = meta_window_wayland_save_rect;
 
   obj_props[PROP_SURFACE] =
     g_param_spec_object ("surface", NULL, NULL,
                          META_TYPE_WAYLAND_SURFACE,
-                         G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE);
+                         G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
+
+  obj_props[PROP_CLIENT] =
+    g_param_spec_object ("client", NULL, NULL,
+                         META_TYPE_WAYLAND_CLIENT,
+                         G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   g_object_class_install_properties (object_class, PROP_LAST, obj_props);
+
+  unmaximize_drag_quark =
+    g_quark_from_static_string ("window-wayland-drag-unmaximize-quark");
+}
+
+static void
+meta_window_wayland_maybe_apply_custom_tag (MetaWindow *window)
+{
+  MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+  const char *window_tag;
+
+  window_tag = meta_wayland_client_get_window_tag (wl_window->client);
+  if (window_tag)
+    meta_window_set_tag (window, window_tag);
 }
 
 MetaWindow *
@@ -1026,9 +1340,11 @@ meta_window_wayland_new (MetaDisplay        *display,
                            "display", display,
                            "effect", META_COMP_EFFECT_CREATE,
                            "surface", surface,
+                           "client", meta_wayland_surface_get_client (surface),
                            NULL);
   wl_window = META_WINDOW_WAYLAND (window);
   set_geometry_scale_for_window (wl_window, wl_window->geometry_scale);
+  meta_window_wayland_maybe_apply_custom_tag (window);
 
   return window;
 }
@@ -1057,6 +1373,7 @@ acquire_acked_configuration (MetaWindowWayland       *wl_window,
 {
   GList *l;
   gboolean has_pending_resize = FALSE;
+  uint32_t acked_serial = 0;
 
   /* There can be 3 different cases where a resizing configurations can be found
    * in the list of pending configurations. We consider resizes in any of these
@@ -1087,7 +1404,31 @@ acquire_acked_configuration (MetaWindowWayland       *wl_window,
   *is_client_resize = !has_pending_resize;
 
   if (!pending->has_acked_configure_serial)
-    return NULL;
+    {
+      if (meta_wayland_surface_get_buffer (wl_window->surface) &&
+          wl_window->pending_configurations &&
+          !wl_window->last_acked_configuration)
+        {
+          MetaWindow *toplevel_window;
+
+          toplevel_window =
+            meta_wayland_surface_get_toplevel_window (wl_window->surface);
+
+          g_warning ("Buggy client (%s) committed initial non-empty content "
+                     "without acknowledging configuration, working around.",
+                     toplevel_window->res_class);
+          meta_window_wayland_get_oldest_pending_serial (wl_window,
+                                                         &acked_serial);
+        }
+      else
+        {
+          return NULL;
+        }
+    }
+  else
+    {
+      acked_serial = pending->acked_configure_serial;
+    }
 
   for (l = wl_window->pending_configurations; l; l = l->next)
     {
@@ -1095,7 +1436,7 @@ acquire_acked_configuration (MetaWindowWayland       *wl_window,
       GList *tail;
       gboolean is_matching_configuration;
 
-      if (configuration->serial > pending->acked_configure_serial)
+      if (configuration->serial > acked_serial)
         continue;
 
       tail = l;
@@ -1111,12 +1452,12 @@ acquire_acked_configuration (MetaWindowWayland       *wl_window,
         }
 
       is_matching_configuration =
-        configuration->serial == pending->acked_configure_serial;
+        configuration->serial == acked_serial;
 
       if (is_matching_configuration)
         tail = g_list_delete_link (tail, l);
       g_list_free_full (tail,
-                        (GDestroyNotify) meta_wayland_window_configuration_free);
+                        (GDestroyNotify) meta_wayland_window_configuration_unref);
 
       if (is_matching_configuration)
         return configuration;
@@ -1132,13 +1473,15 @@ meta_window_wayland_is_resize (MetaWindowWayland *wl_window,
                                int                width,
                                int                height)
 {
+  MetaWaylandWindowConfiguration *last_sent_configuration =
+    wl_window->last_sent_configuration;
   int old_width;
   int old_height;
 
   if (wl_window->pending_configurations)
     {
-      old_width = wl_window->last_sent_rect.width;
-      old_height = wl_window->last_sent_rect.height;
+      old_width = last_sent_configuration->width;
+      old_height = last_sent_configuration->height;
     }
   else
     {
@@ -1146,7 +1489,7 @@ meta_window_wayland_is_resize (MetaWindowWayland *wl_window,
       meta_window_config_get_size (window->config, &old_width, &old_height);
     }
 
-  return !wl_window->has_last_sent_configuration ||
+  return !last_sent_configuration ||
          old_width != width ||
          old_height != height;
 }
@@ -1160,9 +1503,37 @@ meta_window_wayland_get_geometry_scale (MetaWindow *window)
   return get_window_geometry_scale_for_logical_monitor (window->monitor);
 }
 
+static gboolean
+maybe_derive_position_from_drag (MetaWaylandWindowConfiguration *configuration,
+                                 const MtkRectangle             *geometry,
+                                 MtkRectangle                   *rect)
+{
+  MetaWindowDrag *window_drag;
+  UnmaximizeDrag *unmaximize_drag;
+
+  window_drag = configuration->window_drag;
+  if (!window_drag)
+    return FALSE;
+
+  unmaximize_drag = g_object_get_qdata (G_OBJECT (window_drag),
+                                        unmaximize_drag_quark);
+  if (!unmaximize_drag)
+    return FALSE;
+
+  if (unmaximize_drag->serial != configuration->serial)
+    return FALSE;
+
+  meta_window_drag_calculate_window_position (window_drag,
+                                              geometry->width,
+                                              geometry->height,
+                                              &rect->x,
+                                              &rect->y);
+  return TRUE;
+}
+
 static void
 calculate_position (MetaWaylandWindowConfiguration *configuration,
-                    MtkRectangle                   *geometry,
+                    const MtkRectangle             *geometry,
                     MtkRectangle                   *rect)
 {
   int offset_x;
@@ -1203,6 +1574,7 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
                                         MetaWaylandSurfaceState *pending)
 {
   MetaWindowWayland *wl_window = META_WINDOW_WAYLAND (window);
+  gboolean has_position = FALSE;
   MetaDisplay *display = window->display;
   MetaWaylandSurface *surface = wl_window->surface;
   int dx, dy;
@@ -1216,6 +1588,9 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
   MtkRectangle frame_rect;
   MetaWindowActor *window_actor;
   MetaWaylandToplevelDrag *toplevel_drag;
+  MetaPlaceFlag place_flags = META_PLACE_FLAG_NONE;
+
+  g_return_if_fail (!mtk_rectangle_is_empty (&new_geom));
 
   /* new_geom is in the logical pixel coordinate space, but MetaWindow wants its
    * rects to represent what in turn will end up on the stage, i.e. we need to
@@ -1255,13 +1630,45 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
   acked_configuration = acquire_acked_configuration (wl_window, pending,
                                                      &is_client_resize);
 
-  window_drag = meta_compositor_get_current_window_drag (display->compositor);
+  if (meta_is_topic_enabled (META_DEBUG_WAYLAND))
+    {
+      g_autoptr (GString) string = NULL;
 
-  /* x/y are ignored when we're doing interactive resizing */
-  is_window_being_resized =
-    (window_drag &&
-     meta_grab_op_is_resizing (meta_window_drag_get_grab_op (window_drag)) &&
-     meta_window_drag_get_window (window_drag) == window);
+      string = g_string_new ("");
+      g_string_append_printf (string,
+                              "Applying window state for wl_surface#%u: ",
+                              wl_resource_get_id (surface->resource));
+      g_string_append_printf (string, "size=%dx%d",
+                              new_geom.width, new_geom.height);
+      if (acked_configuration)
+        {
+          g_string_append_printf (string, ", serial=%u",
+                                  acked_configuration->serial);
+        }
+      meta_topic (META_DEBUG_WAYLAND, "%s", string->str);
+    }
+
+  if (acked_configuration &&
+      acked_configuration->has_size &&
+      acked_configuration->config &&
+      meta_window_config_get_is_fullscreen (acked_configuration->config) &&
+      (new_geom.width > acked_configuration->width ||
+       new_geom.height > acked_configuration->height))
+    {
+      g_warning ("Window %s (wl_surface#%u) size %dx%d exceeds "
+                 "allowed maximum size %dx%d",
+                 window->desc,
+                 surface->resource
+                   ? wl_resource_get_id (surface->resource)
+                   : 0,
+                 new_geom.width / geometry_scale,
+                 new_geom.height / geometry_scale,
+                 acked_configuration->width / geometry_scale,
+                 acked_configuration->height / geometry_scale);
+    }
+
+  window_drag = meta_compositor_get_current_window_drag (display->compositor);
+  is_window_being_resized = is_drag_resizing_window (window_drag, window);
 
   frame_rect = meta_window_config_get_rect (window->config);
   rect = (MtkRectangle) {
@@ -1287,11 +1694,40 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
             }
           else
             {
-              if (acked_configuration->is_fullscreen)
-                flags |= META_MOVE_RESIZE_CONSTRAIN;
+              if (!meta_window_config_is_floating (acked_configuration->config))
+                {
+                  flags |= META_MOVE_RESIZE_CONSTRAIN;
+                }
+              else if (!window->placed && !window->minimized)
+                {
+                  place_flags |= META_PLACE_FLAG_CALCULATE;
+                  flags |= META_MOVE_RESIZE_CONSTRAIN;
+                }
+
               if (acked_configuration->has_position)
-                calculate_position (acked_configuration, &new_geom, &rect);
+                {
+                  has_position = TRUE;
+
+                  if (maybe_derive_position_from_drag (acked_configuration,
+                                                       &new_geom,
+                                                       &rect))
+                    window->placed = TRUE;
+                  else
+                    calculate_position (acked_configuration, &new_geom, &rect);
+                }
             }
+        }
+      else
+        {
+          if (!window->placed &&
+              meta_window_config_is_floating (window->config))
+            {
+              place_flags |= META_PLACE_FLAG_CALCULATE;
+              flags |= META_MOVE_RESIZE_CONSTRAIN;
+            }
+
+          if (window->placed)
+            has_position = TRUE;
         }
     }
   else
@@ -1299,6 +1735,9 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
       if (acked_configuration && acked_configuration->has_position)
         calculate_position (acked_configuration, &new_geom, &rect);
     }
+
+  if (!has_position)
+    flags |= META_MOVE_RESIZE_RECT_INVALID;
 
   toplevel_drag = get_toplevel_drag (window);
   if (toplevel_drag && !is_window_being_resized && !window->mapped &&
@@ -1331,9 +1770,13 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
         }
     }
 
-  g_clear_pointer (&wl_window->last_acked_configuration,
-                   meta_wayland_window_configuration_free);
-  wl_window->last_acked_configuration = g_steal_pointer (&acked_configuration);
+  if (acked_configuration)
+    {
+      g_clear_pointer (&wl_window->last_acked_configuration,
+                       meta_wayland_window_configuration_unref);
+      wl_window->last_acked_configuration =
+        g_steal_pointer (&acked_configuration);
+    }
 
   /* Force unconstrained move when running toplevel drags */
   if (toplevel_drag && surface == toplevel_drag->dragged_surface)
@@ -1342,7 +1785,10 @@ meta_window_wayland_finish_move_resize (MetaWindow              *window,
       meta_window_actor_set_tied_to_drag (window_actor, TRUE);
     }
 
-  meta_window_move_resize (window, flags, rect);
+  meta_window_move_resize_internal (window, flags, place_flags, rect, NULL);
+
+  if (place_flags & META_PLACE_FLAG_CALCULATE)
+    window->placed = TRUE;
 }
 
 void
@@ -1350,6 +1796,7 @@ meta_window_place_with_placement_rule (MetaWindow        *window,
                                        MetaPlacementRule *placement_rule)
 {
   gboolean first_placement;
+  MetaPlaceFlag place_flags = META_PLACE_FLAG_NONE;
 
   first_placement = !window->placement.rule;
 
@@ -1363,14 +1810,18 @@ meta_window_place_with_placement_rule (MetaWindow        *window,
   window->unconstrained_rect.width = placement_rule->width;
   window->unconstrained_rect.height = placement_rule->height;
 
-  window->calc_placement = first_placement;
-  meta_window_move_resize (window,
-                           (META_MOVE_RESIZE_MOVE_ACTION |
-                            META_MOVE_RESIZE_RESIZE_ACTION |
-                            META_MOVE_RESIZE_PLACEMENT_CHANGED |
-                            META_MOVE_RESIZE_CONSTRAIN),
-                           window->unconstrained_rect);
-  window->calc_placement = FALSE;
+  if (first_placement)
+    place_flags |= META_PLACE_FLAG_CALCULATE;
+
+  meta_window_move_resize_internal (window,
+                                    (META_MOVE_RESIZE_WAYLAND_FORCE_CONFIGURE |
+                                     META_MOVE_RESIZE_MOVE_ACTION |
+                                     META_MOVE_RESIZE_RESIZE_ACTION |
+                                     META_MOVE_RESIZE_PLACEMENT_CHANGED |
+                                     META_MOVE_RESIZE_CONSTRAIN),
+                                    place_flags,
+                                    window->unconstrained_rect,
+                                    NULL);
 }
 
 void
@@ -1519,8 +1970,18 @@ meta_window_wayland_get_max_size (MetaWindow *window,
 gboolean
 meta_window_wayland_is_acked_fullscreen (MetaWindowWayland *wl_window)
 {
-  return (wl_window->last_acked_configuration &&
-          wl_window->last_acked_configuration->is_fullscreen);
+  MetaWaylandWindowConfiguration *last_acked_configuration =
+    wl_window->last_acked_configuration;
+  MetaWindowConfig *config;
+
+  if (!last_acked_configuration)
+    return FALSE;
+
+  config = last_acked_configuration->config;
+  if (!config)
+    return FALSE;
+
+  return meta_window_config_get_is_fullscreen (config);
 }
 
 gboolean
@@ -1537,4 +1998,26 @@ meta_window_wayland_get_pending_serial (MetaWindowWayland *wl_window,
     }
 
   return FALSE;
+}
+
+static gboolean
+meta_window_wayland_get_oldest_pending_serial (MetaWindowWayland *wl_window,
+                                               uint32_t          *serial)
+{
+  if (wl_window->pending_configurations)
+    {
+      MetaWaylandWindowConfiguration *configuration =
+        g_list_last (wl_window->pending_configurations)->data;
+
+      *serial = configuration->serial;
+      return TRUE;
+    }
+
+  return FALSE;
+}
+
+MetaWaylandClient *
+meta_window_wayland_get_client (MetaWindowWayland *wl_window)
+{
+  return wl_window->client;
 }

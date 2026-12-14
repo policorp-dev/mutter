@@ -58,10 +58,6 @@ typedef struct _CoglTextureUnit
    * glActiveTexture () */
   int                index;
 
-  /* The GL target currently glEnabled or 0 if nothing is
-   * enabled. This is only used by the fixed pipeline fragend */
-  GLenum             enabled_gl_target;
-
   /* The raw GL texture object name for which we called glBindTexture when
    * we flushed the last layer. (NB: The CoglTexture associated
    * with a layer may represent more than one GL texture) */
@@ -128,9 +124,6 @@ _cogl_get_texture_unit (CoglContext *ctx,
                         int          index_);
 
 void
-_cogl_destroy_texture_units (CoglContext *ctx);
-
-void
 _cogl_set_active_texture_unit (CoglContext *ctx,
                                int          unit_index);
 
@@ -138,10 +131,6 @@ void
 _cogl_bind_gl_texture_transient (CoglContext *ctx,
                                  GLenum       gl_target,
                                  GLuint       gl_texture);
-
-void
-_cogl_delete_gl_texture (CoglContext *ctx,
-                         GLuint       gl_texture);
 
 void
 _cogl_pipeline_flush_gl_state (CoglContext *context,

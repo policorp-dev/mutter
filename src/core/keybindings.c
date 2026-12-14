@@ -30,27 +30,19 @@
 #include "config.h"
 
 #include "backends/meta-backend-private.h"
-#include "backends/meta-keymap-utils.h"
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-keymap-description-private.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "backends/meta-monitor-manager-private.h"
 #include "compositor/compositor-private.h"
 #include "core/keybindings-private.h"
 #include "core/meta-accel-parse.h"
+#include "core/meta-window-config-private.h"
 #include "core/meta-workspace-manager-private.h"
 #include "core/workspace-private.h"
 #include "meta/compositor.h"
 #include "meta/prefs.h"
 
-#ifdef HAVE_X11
-#include "backends/x11/meta-backend-x11.h"
-#include "backends/x11/meta-input-device-x11.h"
-#include "x11/meta-x11-display-private.h"
-#include "x11/meta-x11-keybindings-private.h"
-#endif
-
-#ifdef HAVE_NATIVE_BACKEND
 #include "backends/native/meta-backend-native.h"
-#endif
 
 #ifdef __linux__
 #include <linux/input.h>
@@ -245,7 +237,7 @@ key_combo_key (MetaResolvedKeyCombo *resolved_combo,
 static void
 reload_modmap (MetaKeyBindingManager *keys)
 {
-  struct xkb_keymap *keymap = meta_backend_get_keymap (keys->backend);
+  struct xkb_keymap *keymap = meta_backend_get_xkb_keymap (keys->backend);
   struct xkb_state *scratch_state;
   xkb_mod_mask_t scroll_lock_mask;
   xkb_mod_mask_t dummy_mask;
@@ -772,19 +764,24 @@ clear_active_keyboard_layouts (MetaKeyBindingManager *keys)
 static MetaKeyBindingKeyboardLayout
 create_us_layout (void)
 {
-  struct xkb_rule_names names;
+  g_autoptr (MetaKeymapDescription) keymap_description = NULL;
+  g_autoptr (GError) error = NULL;
   struct xkb_keymap *keymap;
-  struct xkb_context *context;
 
-  names.rules = DEFAULT_XKB_RULES_FILE;
-  names.model = DEFAULT_XKB_MODEL;
-  names.layout = "us";
-  names.variant = "";
-  names.options = "";
-
-  context = meta_create_xkb_context ();
-  keymap = xkb_keymap_new_from_names (context, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
-  xkb_context_unref (context);
+  keymap_description = meta_keymap_description_new_from_rules (NULL,
+                                                               "us",
+                                                               NULL,
+                                                               NULL,
+                                                               NULL,
+                                                               NULL);
+  keymap = meta_keymap_description_create_xkb_keymap (keymap_description,
+                                                      NULL, NULL,
+                                                      &error);
+  if (!keymap)
+    {
+      g_warning ("Failed to create us keybinding layout: %s", error->message);
+      return (MetaKeyBindingKeyboardLayout) {};
+    }
 
   return (MetaKeyBindingKeyboardLayout) {
     .keymap = keymap,
@@ -801,7 +798,7 @@ reload_active_keyboard_layouts (MetaKeyBindingManager *keys)
 
   clear_active_keyboard_layouts (keys);
 
-  keymap = meta_backend_get_keymap (keys->backend);
+  keymap = meta_backend_get_xkb_keymap (keys->backend);
   layout_index = meta_backend_get_keymap_layout_group (keys->backend);
   primary_layout = (MetaKeyBindingKeyboardLayout) {
     .keymap = xkb_keymap_ref (keymap),
@@ -1150,9 +1147,9 @@ reload_keybindings (MetaDisplay *display)
 {
   MetaKeyBindingManager *keys = &display->key_binding_manager;
 
-#ifdef HAVE_X11
-  meta_x11_keybindings_ungrab_key_bindings (display);
-#endif
+  meta_compositor_notify_mapping_change (display->compositor,
+                                         META_MAPPING_TYPE_KEY,
+                                         META_MAPPING_STATE_PRE_CHANGE);
 
   /* Deciphering the modmap depends on the loaded keysyms to find out
    * what modifiers is Super and so forth, so we need to reload it
@@ -1161,9 +1158,9 @@ reload_keybindings (MetaDisplay *display)
 
   reload_combos (keys);
 
-#ifdef HAVE_X11
-  meta_x11_keybindings_grab_key_bindings (display);
-#endif
+  meta_compositor_notify_mapping_change (display->compositor,
+                                         META_MAPPING_TYPE_KEY,
+                                         META_MAPPING_STATE_POST_CHANGE);
 }
 
 ClutterModifierType
@@ -1191,59 +1188,51 @@ update_window_grab_modifiers (MetaDisplay *display)
 }
 
 static void
+notify_preference_change (MetaDisplay      *display,
+                          MetaPreference    pref,
+                          MetaMappingState  state)
+{
+  switch (pref)
+    {
+    case META_PREF_LOCATE_POINTER:
+    case META_PREF_KEYBINDINGS:
+      meta_compositor_notify_mapping_change (display->compositor,
+                                             META_MAPPING_TYPE_KEY,
+                                             state);
+      break;
+    case META_PREF_MOUSE_BUTTON_MODS:
+      meta_compositor_notify_mapping_change (display->compositor,
+                                             META_MAPPING_TYPE_BUTTON,
+                                             state);
+      break;
+    default:
+      break;
+    }
+}
+
+static void
 prefs_changed_callback (MetaPreference pref,
                         void          *data)
 {
   MetaDisplay *display = data;
   MetaKeyBindingManager *keys = &display->key_binding_manager;
 
+  notify_preference_change (display, pref, META_MAPPING_STATE_PRE_CHANGE);
+
   switch (pref)
     {
-    case META_PREF_LOCATE_POINTER:
-#ifdef HAVE_X11
-      meta_x11_keybindings_maybe_update_locate_pointer_keygrab (display,
-                                                                meta_prefs_is_locate_pointer_enabled ());
-#endif
-      break;
     case META_PREF_KEYBINDINGS:
-#ifdef HAVE_X11
-      meta_x11_keybindings_ungrab_key_bindings (display);
-#endif
       rebuild_key_binding_table (keys);
       reload_combos (keys);
-#ifdef HAVE_X11
-      meta_x11_keybindings_grab_key_bindings (display);
-#endif
       break;
     case META_PREF_MOUSE_BUTTON_MODS:
-      {
-#ifdef HAVE_X11
-        GSList *windows, *l;
-        windows = meta_display_list_windows (display, META_LIST_DEFAULT);
-
-        for (l = windows; l; l = l->next)
-          {
-            MetaWindow *w = l->data;
-            meta_x11_keybindings_ungrab_window_buttons (&display->key_binding_manager, w);
-          }
-#endif
-
-        update_window_grab_modifiers (display);
-
-#ifdef HAVE_X11
-        for (l = windows; l; l = l->next)
-          {
-            MetaWindow *w = l->data;
-            if (w->type != META_WINDOW_DOCK)
-              meta_x11_keybindings_grab_window_buttons (&display->key_binding_manager, w);
-          }
-
-        g_slist_free (windows);
-#endif
-      }
+      update_window_grab_modifiers (display);
+      break;
     default:
       break;
     }
+
+  notify_preference_change (display, pref, META_MAPPING_STATE_POST_CHANGE);
 }
 
 void
@@ -1255,6 +1244,9 @@ meta_display_shutdown_keys (MetaDisplay *display)
 
   g_hash_table_destroy (keys->key_bindings_index);
   g_hash_table_destroy (keys->key_bindings);
+
+  resolved_key_combo_reset (&keys->overlay_resolved_key_combo);
+  resolved_key_combo_reset (&keys->locate_pointer_resolved_key_combo);
 
   clear_active_keyboard_layouts (keys);
 }
@@ -1306,13 +1298,9 @@ meta_display_grab_accelerator (MetaDisplay         *display,
       return META_KEYBINDING_ACTION_NONE;
     }
 
-#ifdef HAVE_X11
-  if (!meta_is_wayland_compositor ())
-    {
-      meta_x11_keybindings_change_keygrab (keys, display->x11_display->xroot,
-                                           TRUE, &resolved_combo);
-    }
-#endif
+  meta_compositor_notify_mapping_change (display->compositor,
+                                         META_MAPPING_TYPE_KEY,
+                                         META_MAPPING_STATE_PRE_CHANGE);
 
   grab = g_new0 (MetaKeyGrab, 1);
   grab->action = next_dynamic_keybinding_action ();
@@ -1331,6 +1319,10 @@ meta_display_grab_accelerator (MetaDisplay         *display,
 
   g_hash_table_add (keys->key_bindings, binding);
   index_binding (keys, binding);
+
+  meta_compositor_notify_mapping_change (display->compositor,
+                                         META_MAPPING_TYPE_KEY,
+                                         META_MAPPING_STATE_POST_CHANGE);
 
   return grab->action;
 }
@@ -1358,13 +1350,9 @@ meta_display_ungrab_accelerator (MetaDisplay *display,
     {
       int i;
 
-#ifdef HAVE_X11
-      if (!meta_is_wayland_compositor ())
-        {
-          meta_x11_keybindings_change_keygrab (keys, display->x11_display->xroot,
-                                               FALSE, &binding->resolved_combo);
-        }
-#endif
+      meta_compositor_notify_mapping_change (display->compositor,
+                                             META_MAPPING_TYPE_KEY,
+                                             META_MAPPING_STATE_PRE_CHANGE);
 
       for (i = 0; i < binding->resolved_combo.len; i++)
         {
@@ -1373,6 +1361,10 @@ meta_display_ungrab_accelerator (MetaDisplay *display,
         }
 
       g_hash_table_remove (keys->key_bindings, binding);
+
+      meta_compositor_notify_mapping_change (display->compositor,
+                                             META_MAPPING_TYPE_KEY,
+                                             META_MAPPING_STATE_POST_CHANGE);
     }
 
   g_hash_table_remove (external_grabs, key);
@@ -1413,11 +1405,14 @@ meta_key_binding_has_handler_func (MetaKeyBinding *binding)
 static ClutterModifierType
 get_modifiers (ClutterEvent *event)
 {
-  ClutterModifierType pressed, latched;
+  ClutterModifierType pressed, latched, locked;
 
-  clutter_event_get_key_state (event, &pressed, &latched, NULL);
+  clutter_event_get_key_state (event, &pressed, &latched, &locked);
 
-  return pressed | latched;
+  /* Ignore the locked Caps Lock, but accept it if pressed */
+  locked &= ~CLUTTER_LOCK_MASK;
+
+  return pressed | latched | locked;
 }
 
 static gboolean
@@ -1533,18 +1528,6 @@ process_special_modifier_key (MetaDisplay          *display,
   MetaKeyBindingManager *keys = &display->key_binding_manager;
   ClutterModifierType modifiers;
   uint32_t hardware_keycode;
-#ifdef HAVE_X11
-  ClutterInputDevice *device;
-  uint32_t time_ms;
-  Display *xdisplay;
-
-  time_ms = clutter_event_get_time (event);
-  device = clutter_event_get_device (event);
-  if (META_IS_BACKEND_X11 (keys->backend))
-    xdisplay = meta_backend_x11_get_xdisplay (META_BACKEND_X11 (keys->backend));
-  else
-    xdisplay = NULL;
-#endif
 
   hardware_keycode = clutter_event_get_key_code (event);
   modifiers = get_modifiers (event);
@@ -1555,16 +1538,6 @@ process_special_modifier_key (MetaDisplay          *display,
         {
           *modifier_press_only = FALSE;
 
-          /* If this is a wayland session, we can avoid the shenanigans
-           * about passive grabs below, and let the event continue to
-           * be processed through the regular paths.
-           */
-#ifdef HAVE_X11
-          if (!xdisplay)
-            return FALSE;
-#else
-          return FALSE;
-#endif
           /* OK, the user hit modifier+key rather than pressing and
            * releasing the modifier key alone. We want to handle the key
            * sequence "normally". Unfortunately, using
@@ -1572,39 +1545,10 @@ process_special_modifier_key (MetaDisplay          *display,
            * work, since global keybindings won't be activated ("this
            * time, however, the function ignores any passive grabs at
            * above (toward the root of) the grab_window of the grab
-           * just released.") So, we first explicitly check for one of
-           * our global keybindings, and if not found, we then replay
-           * the event. Other clients with global grabs will be out of
-           * luck.
+           * just released.") So, it must be delayed until we know
+           * it is not handled by our global keybindings.
            */
-          if (process_event (display, window, event))
-            {
-              /* As normally, after we've handled a global key
-               * binding, we unfreeze the keyboard but keep the grab
-               * (this is important for something like cycling
-               * windows */
-#ifdef HAVE_X11
-              if (xdisplay)
-                {
-                  XIAllowEvents (xdisplay,
-                                 meta_input_device_x11_get_device_id (device),
-                                 XIAsyncDevice, time_ms);
-                }
-#endif
-            }
-          else
-            {
-              /* Replay the event so it gets delivered to our
-               * per-window key bindings or to the application */
-#ifdef HAVE_X11
-              if (xdisplay)
-                {
-                  XIAllowEvents (xdisplay,
-                                 meta_input_device_x11_get_device_id (device),
-                                 XIReplayDevice, time_ms);
-                }
-#endif
-            }
+          return CLUTTER_EVENT_PROPAGATE;
         }
       else if (clutter_event_type (event) == CLUTTER_KEY_RELEASE)
         {
@@ -1612,76 +1556,32 @@ process_special_modifier_key (MetaDisplay          *display,
 
           *modifier_press_only = FALSE;
 
-          /* We want to unfreeze events, but keep the grab so that if the user
-           * starts typing into the overlay we get all the keys */
-#ifdef HAVE_X11
-          if (xdisplay)
-            {
-              XIAllowEvents (xdisplay,
-                             meta_input_device_x11_get_device_id (device),
-                             XIAsyncDevice, time_ms);
-            }
-#endif
-
           binding = get_keybinding (keys, resolved_key_combo);
-          if (binding &&
-              meta_compositor_filter_keybinding (display->compositor, binding))
-            return TRUE;
-          trigger_callback (display, NULL);
-        }
-      else
-        {
-          /* In some rare race condition, mutter might not receive the Super_L
-           * KeyRelease event because:
-           * - the compositor might end the modal mode and call XIUngrabDevice
-           *   while the key is still down
-           * - passive grabs are only activated on KeyPress and not KeyRelease.
-           *
-           * In this case, modifier_press_only might be wrong.
-           * Mutter still ought to acknowledge events, otherwise the X server
-           * will not send the next events.
-           *
-           * https://bugzilla.gnome.org/show_bug.cgi?id=666101
-           */
-#ifdef HAVE_X11
-          if (xdisplay)
-            {
-              XIAllowEvents (xdisplay,
-                             meta_input_device_x11_get_device_id (device),
-                             XIAsyncDevice, time_ms);
-            }
-#endif
+          if (!binding ||
+              !meta_compositor_filter_keybinding (display->compositor, binding))
+            trigger_callback (display, NULL);
         }
 
-      return TRUE;
+      return CLUTTER_EVENT_STOP;
     }
   else if (clutter_event_type (event) == CLUTTER_KEY_PRESS &&
            ((modifiers & ~(IGNORED_MODIFIERS)) & CLUTTER_MODIFIER_MASK) == 0 &&
            resolved_key_combo_has_keycode (resolved_key_combo, hardware_keycode))
     {
       *modifier_press_only = TRUE;
-      /* We keep the keyboard frozen - this allows us to use ReplayKeyboard
-       * on the next event if it's not the release of the modifier key */
-#ifdef HAVE_X11
-      if (xdisplay)
-        {
-          XIAllowEvents (xdisplay,
-                         meta_input_device_x11_get_device_id (device),
-                         XISyncDevice, time_ms);
-        }
-#endif
-
-      return TRUE;
+      return CLUTTER_EVENT_PROPAGATE;
     }
   else
-    return FALSE;
+    {
+      return CLUTTER_EVENT_PROPAGATE;
+    }
 }
 
 
 static gboolean
-process_overlay_key (MetaDisplay     *display,
-                     ClutterEvent    *event,
-                     MetaWindow      *window)
+process_overlay_key (MetaDisplay  *display,
+                     ClutterEvent *event,
+                     MetaWindow   *window)
 {
   MetaKeyBindingManager *keys = &display->key_binding_manager;
 
@@ -1709,9 +1609,9 @@ handle_locate_pointer (MetaDisplay *display)
 }
 
 static gboolean
-process_locate_pointer_key (MetaDisplay     *display,
-                            ClutterEvent    *event,
-                            MetaWindow      *window)
+process_locate_pointer_key (MetaDisplay  *display,
+                            ClutterEvent *event,
+                            MetaWindow   *window)
 {
   MetaKeyBindingManager *keys = &display->key_binding_manager;
 
@@ -1727,8 +1627,6 @@ static gboolean
 process_iso_next_group (MetaDisplay  *display,
                         ClutterEvent *event)
 {
-  MetaContext *context = meta_display_get_context (display);
-  MetaBackend *backend = meta_context_get_backend (context);
   MetaKeyBindingManager *keys = &display->key_binding_manager;
   uint32_t keyval = clutter_event_get_key_symbol (event);
   ClutterModifierType modifiers;
@@ -1748,12 +1646,7 @@ process_iso_next_group (MetaDisplay  *display,
     {
       if (mask == keys->iso_next_group_combos[i].mask)
         {
-          /* If the signal handler returns TRUE the keyboard will
-             remain frozen. It's the signal handler's responsibility
-             to unfreeze it. */
-          if (!meta_display_modifiers_accelerator_activate (display))
-            meta_backend_unfreeze_keyboard (backend,
-                                            clutter_event_get_time (event));
+          meta_display_modifiers_accelerator_activate (display);
           return TRUE;
         }
     }
@@ -1774,24 +1667,6 @@ process_key_event (MetaDisplay     *display,
 
   if (process_iso_next_group (display, event))
     return TRUE;
-
-#ifdef HAVE_X11
-  {
-    MetaContext *context = meta_display_get_context (display);
-    MetaBackend *backend = meta_context_get_backend (context);
-    ClutterInputDevice *device;
-
-    if (META_IS_BACKEND_X11 (backend))
-      {
-        Display *xdisplay = meta_backend_x11_get_xdisplay (META_BACKEND_X11 (backend));
-        device = clutter_event_get_device (event);
-        XIAllowEvents (xdisplay,
-                       meta_input_device_x11_get_device_id (device),
-                       XIAsyncDevice,
-                       clutter_event_get_time (event));
-      }
-  }
-#endif
 
   /* Do the normal keybindings */
   return process_event (display, window, event);
@@ -1899,10 +1774,10 @@ handle_maximize_vertically (MetaDisplay           *display,
 {
   if (window->has_resize_func)
     {
-      if (window->maximized_vertically)
-        meta_window_unmaximize (window, META_MAXIMIZE_VERTICAL);
+      if (meta_window_config_is_maximized_vertically (window->config))
+        meta_window_set_unmaximize_flags (window, META_MAXIMIZE_VERTICAL);
       else
-        meta_window_maximize (window, META_MAXIMIZE_VERTICAL);
+        meta_window_set_maximize_flags (window, META_MAXIMIZE_VERTICAL);
     }
 }
 
@@ -1915,10 +1790,10 @@ handle_maximize_horizontally (MetaDisplay           *display,
 {
   if (window->has_resize_func)
     {
-      if (window->maximized_horizontally)
-        meta_window_unmaximize (window, META_MAXIMIZE_HORIZONTAL);
+      if (meta_window_config_is_maximized_horizontally (window->config))
+        meta_window_set_unmaximize_flags (window, META_MAXIMIZE_HORIZONTAL);
       else
-        meta_window_maximize (window, META_MAXIMIZE_HORIZONTAL);
+        meta_window_set_maximize_flags (window, META_MAXIMIZE_HORIZONTAL);
     }
 }
 
@@ -2234,14 +2109,21 @@ handle_toggle_tiled (MetaDisplay           *display,
     }
   else if (meta_window_can_tile_side_by_side (window, window->monitor->number))
     {
-      window->tile_monitor_number = window->monitor->number;
+      gboolean is_maximized_vertically;
+
+      meta_window_config_set_tile_monitor_number (window->config,
+                                                  window->monitor->number);
       /* Maximization constraints beat tiling constraints, so if the window
        * is maximized, tiling won't have any effect unless we unmaximize it
        * horizontally first; rather than calling meta_window_unmaximize(),
        * we just set the flag and rely on meta_window_tile() syncing it to
        * save an additional roundtrip.
        */
-      window->maximized_horizontally = FALSE;
+      is_maximized_vertically =
+        meta_window_config_is_maximized_vertically (window->config);
+      meta_window_config_set_maximized_directions (window->config,
+                                                   FALSE,
+                                                   is_maximized_vertically);
       meta_window_tile (window, mode);
     }
 }
@@ -2254,9 +2136,9 @@ handle_toggle_maximized (MetaDisplay           *display,
                          gpointer               user_data)
 {
   if (meta_window_is_maximized (window))
-    meta_window_unmaximize (window, META_MAXIMIZE_BOTH);
+    meta_window_unmaximize (window);
   else if (window->has_maximize_func)
-    meta_window_maximize (window, META_MAXIMIZE_BOTH);
+    meta_window_maximize (window);
 }
 
 static void
@@ -2267,7 +2149,7 @@ handle_maximize (MetaDisplay           *display,
                  gpointer               user_data)
 {
   if (window->has_maximize_func)
-    meta_window_maximize (window, META_MAXIMIZE_BOTH);
+    meta_window_maximize (window);
 }
 
 static void
@@ -2277,8 +2159,8 @@ handle_unmaximize (MetaDisplay           *display,
                    MetaKeyBinding        *binding,
                    gpointer               user_data)
 {
-  if (window->maximized_vertically || window->maximized_horizontally)
-    meta_window_unmaximize (window, META_MAXIMIZE_BOTH);
+  if (meta_window_config_is_any_maximized (window->config))
+    meta_window_unmaximize (window);
 }
 
 static void
@@ -2318,14 +2200,15 @@ handle_begin_move (MetaDisplay           *display,
       MetaContext *context = meta_display_get_context (display);
       MetaBackend *backend = meta_context_get_backend (context);
       ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
-      ClutterSeat *seat = clutter_backend_get_default_seat (clutter_backend);
-      ClutterInputDevice *device;
+      ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+      ClutterSprite *sprite;
 
-      device = clutter_seat_get_pointer (seat);
+      sprite = clutter_backend_get_pointer_sprite (clutter_backend, stage);
+
       meta_window_begin_grab_op (window,
                                  META_GRAB_OP_KEYBOARD_MOVING |
                                  META_GRAB_OP_WINDOW_FLAG_UNCONSTRAINED,
-                                 device, NULL,
+                                 sprite,
                                  clutter_event_get_time (event),
                                  NULL);
     }
@@ -2343,14 +2226,14 @@ handle_begin_resize (MetaDisplay           *display,
       MetaContext *context = meta_display_get_context (display);
       MetaBackend *backend = meta_context_get_backend (context);
       ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
-      ClutterSeat *seat = clutter_backend_get_default_seat (clutter_backend);
-      ClutterInputDevice *device;
+      ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+      ClutterSprite *sprite;
 
-      device = clutter_seat_get_pointer (seat);
+      sprite = clutter_backend_get_pointer_sprite (clutter_backend, stage);
       meta_window_begin_grab_op (window,
                                  META_GRAB_OP_KEYBOARD_RESIZING_UNKNOWN |
                                  META_GRAB_OP_WINDOW_FLAG_UNCONSTRAINED,
-                                 device, NULL,
+                                 sprite,
                                  clutter_event_get_time (event),
                                  NULL);
     }
@@ -2465,7 +2348,9 @@ handle_move_to_monitor (MetaDisplay           *display,
   if (new == NULL)
     return;
 
-  meta_window_move_to_monitor (window, new->number);
+  meta_window_move_to_monitor_internal (window,
+                                        META_MOVE_RESIZE_USER_ACTION,
+                                        new->number);
 }
 
 static void
@@ -2544,7 +2429,6 @@ handle_set_spew_mark (MetaDisplay           *display,
   g_message ("-- MARK MARK MARK MARK --");
 }
 
-#ifdef HAVE_NATIVE_BACKEND
 static void
 handle_switch_vt (MetaDisplay           *display,
                   MetaWindow            *window,
@@ -2555,16 +2439,12 @@ handle_switch_vt (MetaDisplay           *display,
   MetaContext *context = meta_display_get_context (display);
   MetaBackend *backend = meta_context_get_backend (context);
   gint vt = binding->handler->data;
-  GError *error = NULL;
+  g_autoptr (GError) error = NULL;
 
   if (!meta_backend_native_activate_vt (META_BACKEND_NATIVE (backend),
                                         vt, &error))
-    {
-      g_warning ("Failed to switch VT: %s", error->message);
-      g_error_free (error);
-    }
+    g_warning ("Failed to switch VT: %s", error->message);
 }
-#endif /* HAVE_NATIVE_BACKEND */
 
 static void
 handle_switch_monitor (MetaDisplay           *display,
@@ -2781,7 +2661,6 @@ static BuiltinKeybinding WAYLAND_KEYBINDINGS[] = {
   { "restore-shortcuts", META_KEY_BINDING_NON_MASKABLE, META_KEYBINDING_ACTION_NONE, handle_restore_shortcuts, 0 },
 };
 
-#ifdef HAVE_NATIVE_BACKEND
 static BuiltinKeybinding NATIVE_KEYBINDINGS[] = {
   { "switch-to-session-1", META_KEY_BINDING_NON_MASKABLE, META_KEYBINDING_ACTION_NONE, handle_switch_vt, 1 },
   { "switch-to-session-2", META_KEY_BINDING_NON_MASKABLE, META_KEYBINDING_ACTION_NONE, handle_switch_vt, 2 },
@@ -2796,7 +2675,6 @@ static BuiltinKeybinding NATIVE_KEYBINDINGS[] = {
   { "switch-to-session-11", META_KEY_BINDING_NON_MASKABLE, META_KEYBINDING_ACTION_NONE, handle_switch_vt, 11 },
   { "switch-to-session-12", META_KEY_BINDING_NON_MASKABLE, META_KEYBINDING_ACTION_NONE, handle_switch_vt, 12 },
 };
-#endif
 
 static void
 init_builtin_key_bindings (MetaDisplay *display)
@@ -2812,7 +2690,6 @@ init_builtin_key_bindings (MetaDisplay *display)
   add_builtin_keybindings (display, mutter_wayland_keybindings, WAYLAND_KEYBINDINGS,
                            sizeof (WAYLAND_KEYBINDINGS) / sizeof (WAYLAND_KEYBINDINGS[0]));
 
-#ifdef HAVE_NATIVE_BACKEND
   MetaContext *context = meta_display_get_context (display);
   MetaBackend *backend = meta_context_get_backend (context);
   if (META_IS_BACKEND_NATIVE (backend))
@@ -2820,7 +2697,6 @@ init_builtin_key_bindings (MetaDisplay *display)
       add_builtin_keybindings (display, mutter_wayland_keybindings, NATIVE_KEYBINDINGS,
                                sizeof (NATIVE_KEYBINDINGS) / sizeof (NATIVE_KEYBINDINGS[0]));
     }
-#endif /* HAVE_NATIVE_BACKEND */
 
   g_object_unref (common_keybindings);
   g_object_unref (mutter_keybindings);
@@ -2892,8 +2768,6 @@ meta_display_init_keys (MetaDisplay *display)
   reload_combos (keys);
 
   update_window_grab_modifiers (display);
-
-  /* Keys are actually grabbed in meta_screen_grab_keys() */
 
   meta_prefs_add_listener (prefs_changed_callback, display);
 

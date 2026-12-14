@@ -49,8 +49,7 @@
 #include "backends/meta-color-device.h"
 #include "backends/meta-color-manager.h"
 #include "backends/meta-cursor-tracker-private.h"
-#include "backends/meta-gles3.h"
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "backends/native/meta-backend-native-private.h"
 #include "backends/native/meta-cursor-renderer-native.h"
 #include "backends/native/meta-crtc-kms.h"
@@ -65,17 +64,16 @@
 #include "backends/native/meta-output-kms.h"
 #include "backends/native/meta-render-device-gbm.h"
 #include "backends/native/meta-render-device-surfaceless.h"
+#include "backends/native/meta-renderer-egl.h"
 #include "backends/native/meta-renderer-native-gles3.h"
 #include "backends/native/meta-renderer-native-private.h"
 #include "backends/native/meta-renderer-view-native.h"
 #include "cogl/cogl.h"
+#include "cogl/cogl-context-private.h"
 #include "common/meta-cogl-drm-formats.h"
 #include "common/meta-drm-format-helpers.h"
 #include "core/boxes-private.h"
-
-#ifdef HAVE_EGL_DEVICE
-#include "backends/native/meta-render-device-egl-stream.h"
-#endif
+#include "mtk/mtk.h"
 
 #ifndef EGL_DRM_MASTER_FD_EXT
 #define EGL_DRM_MASTER_FD_EXT 0x333C
@@ -86,8 +84,6 @@ struct _MetaRendererNative
   MetaRenderer parent;
 
   MetaGpuKms *primary_gpu_kms;
-
-  MetaGles3 *gles3;
 
   gboolean use_modifiers;
   gboolean send_modifiers;
@@ -117,15 +113,10 @@ G_DEFINE_TYPE_WITH_CODE (MetaRendererNative,
                          G_IMPLEMENT_INTERFACE (G_TYPE_INITABLE,
                                                 initable_iface_init))
 
-static const CoglWinsysEGLVtable _cogl_winsys_egl_vtable;
-
 static gboolean
 meta_renderer_native_ensure_gpu_data (MetaRendererNative  *renderer_native,
                                       MetaGpuKms          *gpu_kms,
                                       GError             **error);
-
-static void
-meta_renderer_native_queue_modes_reset (MetaRendererNative *renderer_native);
 
 static void
 meta_renderer_native_gpu_data_free (MetaRendererNativeGpuData *renderer_gpu_data)
@@ -135,18 +126,23 @@ meta_renderer_native_gpu_data_free (MetaRendererNativeGpuData *renderer_gpu_data
   if (renderer_gpu_data->secondary.egl_context != EGL_NO_CONTEXT)
     {
       MetaRenderDevice *render_device = renderer_gpu_data->render_device;
-      EGLDisplay egl_display =
-        meta_render_device_get_egl_display (render_device);
       MetaRendererNative *renderer_native = renderer_gpu_data->renderer_native;
-      MetaEgl *egl = meta_renderer_native_get_egl (renderer_native);
+      CoglRendererEGL *renderer_egl =
+        COGL_RENDERER_EGL (meta_render_device_get_renderer_egl (render_device));
+      CoglContext *cogl_context =
+        meta_renderer_native_get_cogl_context (renderer_native);
 
-      meta_renderer_native_gles3_forget_context (renderer_native->gles3,
-                                                 renderer_gpu_data->secondary.egl_context);
+      if (cogl_context)
+        {
+          CoglDriver *driver = cogl_context_get_driver (cogl_context);
 
-      meta_egl_destroy_context (egl,
-                                egl_display,
-                                renderer_gpu_data->secondary.egl_context,
-                                NULL);
+          meta_renderer_native_gles3_forget_context (driver,
+                                                     renderer_gpu_data->secondary.egl_context);
+        }
+
+      cogl_renderer_egl_destroy_context (renderer_egl,
+                                         renderer_gpu_data->secondary.egl_context,
+                                         NULL);
     }
 
   if (renderer_gpu_data->crtc_needs_flush_handler_id)
@@ -178,12 +174,17 @@ struct gbm_device *
 meta_gbm_device_from_gpu (MetaGpuKms *gpu_kms)
 {
   MetaRendererNative *renderer_native = meta_renderer_native_from_gpu (gpu_kms);
-  MetaRendererNativeGpuData *renderer_gpu_data;
+  MetaRendererNativeGpuData *renderer_gpu_data =
+    meta_renderer_native_get_gpu_data (renderer_native, gpu_kms);
   MetaRenderDevice *render_device;
   MetaRenderDeviceGbm *render_device_gbm;
+  g_autoptr (GError) error = NULL;
 
   renderer_gpu_data = meta_renderer_native_get_gpu_data (renderer_native,
                                                          gpu_kms);
+  if (!renderer_gpu_data)
+    return NULL;
+
   render_device = renderer_gpu_data->render_device;
 
   if (!META_IS_RENDER_DEVICE_GBM (render_device))
@@ -223,14 +224,6 @@ meta_create_renderer_native_gpu_data (void)
   return renderer_gpu_data;
 }
 
-MetaEgl *
-meta_renderer_native_get_egl (MetaRendererNative *renderer_native)
-{
-  MetaRenderer *renderer = META_RENDERER (renderer_native);
-
-  return meta_backend_get_egl (meta_renderer_get_backend (renderer));
-}
-
 gboolean
 meta_renderer_native_send_modifiers (MetaRendererNative *renderer_native)
 {
@@ -249,11 +242,6 @@ meta_renderer_native_has_addfb2 (MetaRendererNative *renderer_native)
   return renderer_native->has_addfb2;
 }
 
-MetaGles3 *
-meta_renderer_native_get_gles3 (MetaRendererNative *renderer_native)
-{
-  return renderer_native->gles3;
-}
 
 gboolean
 meta_renderer_native_has_pending_mode_sets (MetaRendererNative *renderer_native)
@@ -265,25 +253,6 @@ gboolean
 meta_renderer_native_has_pending_mode_set (MetaRendererNative *renderer_native)
 {
   return renderer_native->pending_mode_set;
-}
-
-MetaRendererNativeMode
-meta_renderer_native_get_mode (MetaRendererNative *renderer_native)
-{
-  MetaGpuKms *primary_gpu = renderer_native->primary_gpu_kms;
-  MetaRendererNativeGpuData *primary_gpu_data;
-
-  primary_gpu_data = meta_renderer_native_get_gpu_data (renderer_native,
-                                                        primary_gpu);
-  return primary_gpu_data->mode;
-}
-
-static void
-meta_renderer_native_disconnect (CoglRenderer *cogl_renderer)
-{
-  CoglRendererEGL *cogl_renderer_egl = cogl_renderer->winsys;
-
-  g_free (cogl_renderer_egl);
 }
 
 static MetaKmsUpdate *
@@ -305,83 +274,20 @@ ensure_mode_set_update (MetaRendererNative *renderer_native,
 }
 
 static gboolean
-meta_renderer_native_connect (CoglRenderer *cogl_renderer,
-                              GError      **error)
-{
-  CoglRendererEGL *cogl_renderer_egl;
-  MetaRendererNative *renderer_native = cogl_renderer->custom_winsys_user_data;
-  MetaGpuKms *gpu_kms;
-  MetaRendererNativeGpuData *renderer_gpu_data;
-  MetaRenderDevice *render_device;
-
-  cogl_renderer->winsys = g_new0 (CoglRendererEGL, 1);
-  cogl_renderer_egl = cogl_renderer->winsys;
-
-  gpu_kms = meta_renderer_native_get_primary_gpu (renderer_native);
-  renderer_gpu_data = meta_renderer_native_get_gpu_data (renderer_native,
-                                                         gpu_kms);
-  render_device = renderer_gpu_data->render_device;
-
-  cogl_renderer_egl->platform_vtable = &_cogl_winsys_egl_vtable;
-  cogl_renderer_egl->platform = renderer_gpu_data;
-  cogl_renderer_egl->edpy = meta_render_device_get_egl_display (render_device);
-
-  if (!_cogl_winsys_egl_renderer_connect_common (cogl_renderer, error))
-    goto fail;
-
-  return TRUE;
-
-fail:
-  meta_renderer_native_disconnect (cogl_renderer);
-
-  return FALSE;
-}
-
-static int
-meta_renderer_native_add_egl_config_attributes (CoglDisplay *cogl_display,
-                                                EGLint      *attributes)
-{
-  CoglRendererEGL *cogl_renderer_egl = cogl_display->renderer->winsys;
-  MetaRendererNativeGpuData *renderer_gpu_data = cogl_renderer_egl->platform;
-  int i = 0;
-
-  switch (renderer_gpu_data->mode)
-    {
-    case META_RENDERER_NATIVE_MODE_GBM:
-      attributes[i++] = EGL_SURFACE_TYPE;
-      attributes[i++] = EGL_WINDOW_BIT;
-      break;
-    case META_RENDERER_NATIVE_MODE_SURFACELESS:
-      attributes[i++] = EGL_SURFACE_TYPE;
-      attributes[i++] = EGL_PBUFFER_BIT;
-      break;
-#ifdef HAVE_EGL_DEVICE
-    case META_RENDERER_NATIVE_MODE_EGL_DEVICE:
-      attributes[i++] = EGL_SURFACE_TYPE;
-      attributes[i++] = EGL_STREAM_BIT_KHR;
-      break;
-#endif
-    }
-
-  return i;
-}
-
-static gboolean
-choose_egl_config_from_gbm_format (MetaEgl       *egl,
-                                   EGLDisplay     egl_display,
-                                   const EGLint  *attributes,
-                                   uint32_t       gbm_format,
-                                   EGLConfig     *out_config,
-                                   GError       **error)
+choose_egl_config_from_gbm_format (CoglRendererEGL  *renderer_egl,
+                                   const EGLint     *attributes,
+                                   uint32_t          gbm_format,
+                                   EGLConfig        *out_config,
+                                   GError          **error)
 {
   EGLConfig *egl_configs;
   EGLint n_configs;
   EGLint i;
 
-  egl_configs = meta_egl_choose_all_configs (egl, egl_display,
-                                             attributes,
-                                             &n_configs,
-                                             error);
+  egl_configs = cogl_renderer_egl_choose_all_configs (renderer_egl,
+                                                      attributes,
+                                                      &n_configs,
+                                                      error);
   if (!egl_configs)
     return FALSE;
 
@@ -389,11 +295,11 @@ choose_egl_config_from_gbm_format (MetaEgl       *egl,
     {
       EGLint visual_id;
 
-      if (!meta_egl_get_config_attrib (egl, egl_display,
-                                       egl_configs[i],
-                                       EGL_NATIVE_VISUAL_ID,
-                                       &visual_id,
-                                       error))
+      if (!cogl_renderer_egl_get_config_attrib (renderer_egl,
+                                                egl_configs[i],
+                                                EGL_NATIVE_VISUAL_ID,
+                                                &visual_id,
+                                                error))
         {
           g_free (egl_configs);
           return FALSE;
@@ -414,15 +320,14 @@ choose_egl_config_from_gbm_format (MetaEgl       *egl,
 }
 
 gboolean
-meta_renderer_native_choose_gbm_format (MetaKmsPlane    *kms_plane,
-                                        MetaEgl         *egl,
-                                        EGLDisplay       egl_display,
-                                        EGLint          *attributes,
-                                        const uint32_t  *formats,
-                                        size_t           num_formats,
-                                        const char      *purpose,
-                                        EGLConfig       *out_config,
-                                        GError         **error)
+meta_renderer_native_choose_gbm_format (MetaKmsPlane     *kms_plane,
+                                        CoglRendererEGL  *renderer_egl,
+                                        EGLint           *attributes,
+                                        const uint32_t   *formats,
+                                        size_t            num_formats,
+                                        const char       *purpose,
+                                        EGLConfig        *out_config,
+                                        GError          **error)
 {
   int i;
 
@@ -448,8 +353,7 @@ meta_renderer_native_choose_gbm_format (MetaKmsPlane    *kms_plane,
           continue;
         }
 
-      if (choose_egl_config_from_gbm_format (egl,
-                                             egl_display,
+      if (choose_egl_config_from_gbm_format (renderer_egl,
                                              attributes,
                                              formats[i],
                                              out_config,
@@ -474,172 +378,8 @@ meta_renderer_native_choose_gbm_format (MetaKmsPlane    *kms_plane,
   return FALSE;
 }
 
-static gboolean
-meta_renderer_native_choose_egl_config (CoglDisplay  *cogl_display,
-                                        EGLint       *attributes,
-                                        EGLConfig    *out_config,
-                                        GError      **error)
-{
-  CoglRenderer *cogl_renderer = cogl_display->renderer;
-  CoglRendererEGL *cogl_renderer_egl = cogl_renderer->winsys;
-  MetaRenderer *renderer = cogl_renderer->custom_winsys_user_data;
-  MetaBackend *backend = meta_renderer_get_backend (renderer);
-  MetaEgl *egl = meta_backend_get_egl (backend);
-  MetaRendererNativeGpuData *renderer_gpu_data = cogl_renderer_egl->platform;
-  EGLDisplay egl_display = cogl_renderer_egl->edpy;
-
-  switch (renderer_gpu_data->mode)
-    {
-    case META_RENDERER_NATIVE_MODE_GBM:
-      {
-        static const uint32_t formats[] = {
-          GBM_FORMAT_XRGB8888,
-          GBM_FORMAT_ARGB8888,
-        };
-
-        return meta_renderer_native_choose_gbm_format (NULL,
-                                                       egl,
-                                                       egl_display,
-                                                       attributes,
-                                                       formats,
-                                                       G_N_ELEMENTS (formats),
-                                                       "fallback",
-                                                       out_config,
-                                                       error);
-      }
-    case META_RENDERER_NATIVE_MODE_SURFACELESS:
-      *out_config = EGL_NO_CONFIG_KHR;
-      return TRUE;
-#ifdef HAVE_EGL_DEVICE
-    case META_RENDERER_NATIVE_MODE_EGL_DEVICE:
-      return meta_egl_choose_first_config (egl,
-                                           egl_display,
-                                           attributes,
-                                           out_config,
-                                           error);
-#endif
-    }
-
-  return FALSE;
-}
-
-static gboolean
-meta_renderer_native_setup_egl_display (CoglDisplay *cogl_display,
-                                        GError     **error)
-{
-  CoglDisplayEGL *cogl_display_egl = cogl_display->winsys;
-  CoglRendererEGL *cogl_renderer_egl = cogl_display->renderer->winsys;
-  MetaRendererNativeGpuData *renderer_gpu_data = cogl_renderer_egl->platform;
-  MetaRendererNative *renderer_native = renderer_gpu_data->renderer_native;
-
-  cogl_display_egl->platform = renderer_native;
-
-#ifdef HAVE_EGL_DEVICE
-  if (renderer_gpu_data->mode == META_RENDERER_NATIVE_MODE_EGL_DEVICE)
-    cogl_renderer_egl->needs_config = TRUE;
-#endif
-
-  /* Force a full modeset / drmModeSetCrtc on
-   * the first swap buffers call.
-   */
-  meta_renderer_native_queue_modes_reset (renderer_native);
-
-  return TRUE;
-}
-
-static void
-meta_renderer_native_destroy_egl_display (CoglDisplay *cogl_display)
-{
-}
-
-static EGLSurface
-create_dummy_pbuffer_surface (CoglRenderer  *cogl_renderer,
-                              EGLDisplay     egl_display,
-                              GError       **error)
-{
-  MetaRenderer *renderer = cogl_renderer->custom_winsys_user_data;
-  MetaBackend *backend = meta_renderer_get_backend (renderer);
-  MetaEgl *egl = meta_backend_get_egl (backend);
-  EGLConfig pbuffer_config;
-  static const EGLint pbuffer_config_attribs[] = {
-    EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-    EGL_RED_SIZE, 1,
-    EGL_GREEN_SIZE, 1,
-    EGL_BLUE_SIZE, 1,
-    EGL_ALPHA_SIZE, 0,
-    EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-    EGL_NONE
-  };
-  static const EGLint pbuffer_attribs[] = {
-    EGL_WIDTH, 16,
-    EGL_HEIGHT, 16,
-    EGL_NONE
-  };
-
-  if (!meta_egl_choose_first_config (egl, egl_display, pbuffer_config_attribs,
-                                     &pbuffer_config, error))
-    return EGL_NO_SURFACE;
-
-  return meta_egl_create_pbuffer_surface (egl, egl_display,
-                                          pbuffer_config, pbuffer_attribs,
-                                          error);
-}
-
-static gboolean
-meta_renderer_native_egl_context_created (CoglDisplay *cogl_display,
-                                          GError     **error)
-{
-  CoglDisplayEGL *cogl_display_egl = cogl_display->winsys;
-  CoglRenderer *cogl_renderer = cogl_display->renderer;
-  CoglRendererEGL *cogl_renderer_egl = cogl_renderer->winsys;
-
-  if ((cogl_renderer_egl->private_features &
-       COGL_EGL_WINSYS_FEATURE_SURFACELESS_CONTEXT) == 0)
-    {
-      cogl_display_egl->dummy_surface =
-        create_dummy_pbuffer_surface (cogl_renderer,
-                                      cogl_renderer_egl->edpy,
-                                      error);
-      if (cogl_display_egl->dummy_surface == EGL_NO_SURFACE)
-        return FALSE;
-    }
-
-  if (!_cogl_winsys_egl_make_current (cogl_display,
-                                      cogl_display_egl->dummy_surface,
-                                      cogl_display_egl->dummy_surface,
-                                      cogl_display_egl->egl_context))
-    {
-      g_set_error (error, COGL_WINSYS_ERROR,
-                   COGL_WINSYS_ERROR_CREATE_CONTEXT,
-                   "Failed to make context current");
-      return FALSE;
-    }
-
-  return TRUE;
-}
-
-static void
-meta_renderer_native_egl_cleanup_context (CoglDisplay *cogl_display)
-{
-  CoglDisplayEGL *cogl_display_egl = cogl_display->winsys;
-  CoglRenderer *cogl_renderer = cogl_display->renderer;
-  CoglRendererEGL *cogl_renderer_egl = cogl_renderer->winsys;
-  MetaRendererNativeGpuData *renderer_gpu_data = cogl_renderer_egl->platform;
-  MetaRendererNative *renderer_native = renderer_gpu_data->renderer_native;
-  MetaEgl *egl = meta_renderer_native_get_egl (renderer_native);
-
-  if (cogl_display_egl->dummy_surface != EGL_NO_SURFACE)
-    {
-      meta_egl_destroy_surface (egl,
-                                cogl_renderer_egl->edpy,
-                                cogl_display_egl->dummy_surface,
-                                NULL);
-      cogl_display_egl->dummy_surface = EGL_NO_SURFACE;
-    }
-}
-
-static CoglContext *
-cogl_context_from_renderer_native (MetaRendererNative *renderer_native)
+CoglContext *
+meta_renderer_native_get_cogl_context (MetaRendererNative *renderer_native)
 {
   MetaRenderer *renderer = META_RENDERER (renderer_native);
   MetaBackend *backend = meta_renderer_get_backend (renderer);
@@ -650,76 +390,6 @@ cogl_context_from_renderer_native (MetaRendererNative *renderer_native)
     return NULL;
 
   return clutter_backend_get_cogl_context (clutter_backend);
-}
-
-CoglFramebuffer *
-meta_renderer_native_create_dma_buf_framebuffer (MetaRendererNative  *renderer_native,
-                                                 uint32_t             width,
-                                                 uint32_t             height,
-                                                 uint32_t             drm_format,
-                                                 int                  n_planes,
-                                                 int                 *fds,
-                                                 uint32_t            *strides,
-                                                 uint32_t            *offsets,
-                                                 uint64_t            *modifiers,
-                                                 GError             **error)
-{
-  CoglContext *cogl_context =
-    cogl_context_from_renderer_native (renderer_native);
-  CoglDisplay *cogl_display = cogl_context->display;
-  CoglRenderer *cogl_renderer = cogl_display->renderer;
-  CoglRendererEGL *cogl_renderer_egl = cogl_renderer->winsys;
-  EGLDisplay egl_display = cogl_renderer_egl->edpy;
-  MetaEgl *egl = meta_renderer_native_get_egl (renderer_native);
-  EGLImageKHR egl_image;
-  CoglPixelFormat cogl_format;
-  CoglEglImageFlags flags;
-  CoglTexture *cogl_tex;
-  CoglOffscreen *cogl_fbo;
-  const MetaFormatInfo *format_info;
-
-  format_info = meta_format_info_from_drm_format (drm_format);
-  g_assert (format_info);
-  cogl_format = format_info->cogl_format;
-
-  egl_image = meta_egl_create_dmabuf_image (egl,
-                                            egl_display,
-                                            width,
-                                            height,
-                                            drm_format,
-                                            n_planes,
-                                            fds,
-                                            strides,
-                                            offsets,
-                                            modifiers,
-                                            error);
-  if (egl_image == EGL_NO_IMAGE_KHR)
-    return NULL;
-
-  flags = COGL_EGL_IMAGE_FLAG_NO_GET_DATA;
-  cogl_tex = cogl_texture_2d_new_from_egl_image (cogl_context,
-                                                 width,
-                                                 height,
-                                                 cogl_format,
-                                                 egl_image,
-                                                 flags,
-                                                 error);
-
-  meta_egl_destroy_image (egl, egl_display, egl_image, NULL);
-
-  if (!cogl_tex)
-    return NULL;
-
-  cogl_fbo = cogl_offscreen_new_with_texture (cogl_tex);
-  g_object_unref (cogl_tex);
-
-  if (!cogl_framebuffer_allocate (COGL_FRAMEBUFFER (cogl_fbo), error))
-    {
-      g_object_unref (cogl_fbo);
-      return NULL;
-    }
-
-  return COGL_FRAMEBUFFER (cogl_fbo);
 }
 
 static void
@@ -777,9 +447,9 @@ meta_renderer_native_queue_power_save_page_flip (MetaRendererNative *renderer_na
   if (!renderer_native->power_save_page_flip_source_id)
     {
       renderer_native->power_save_page_flip_source_id =
-        g_timeout_add (timeout_ms,
-                       dummy_power_save_page_flip_cb,
-                       renderer_native);
+        mtk_timeout_add (timeout_ms,
+                         dummy_power_save_page_flip_cb,
+                         renderer_native);
     }
 
   renderer_native->power_save_page_flip_onscreens =
@@ -854,7 +524,7 @@ old_onscreen_freed (gpointer  user_data,
   if (!renderer_native->release_unused_gpus_idle_id)
     {
       renderer_native->release_unused_gpus_idle_id =
-        g_idle_add_once (release_unused_gpus_idle, renderer_native);
+        mtk_idle_add_once (release_unused_gpus_idle, renderer_native);
     }
 }
 
@@ -886,7 +556,7 @@ static void
 mode_sets_update_result_feedback (const MetaKmsFeedback *kms_feedback,
                                   gpointer               user_data)
 {
-  const GError *feedback_error;
+  const GError *feedback_error = NULL;
 
   feedback_error = meta_kms_feedback_get_error (kms_feedback);
   if (feedback_error &&
@@ -969,234 +639,7 @@ meta_renderer_native_queue_mode_set_update (MetaRendererNative *renderer_native,
   meta_kms_update_free (new_kms_update);
 }
 
-static GArray *
-meta_renderer_native_query_drm_modifiers (CoglRenderer           *cogl_renderer,
-                                          CoglPixelFormat         format,
-                                          CoglDrmModifierFilter   filter,
-                                          GError                **error)
-{
-  CoglRendererEGL *cogl_renderer_egl = cogl_renderer->winsys;
-  MetaRendererNativeGpuData *renderer_gpu_data = cogl_renderer_egl->platform;
-  const MetaFormatInfo *format_info;
-  uint32_t drm_format;
-  MetaRenderDevice *render_device;
-
-  format_info = meta_format_info_from_cogl_format (format);
-  if (!format_info)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
-                   "Format %s not supported",
-                   cogl_pixel_format_to_string (format));
-      return NULL;
-    }
-
-  drm_format = format_info->drm_format;
-
-  render_device = renderer_gpu_data->render_device;
-  return meta_render_device_query_drm_modifiers (render_device, drm_format,
-                                                 filter, error);
-}
-
-static uint64_t
-meta_renderer_native_get_implicit_drm_modifier (CoglRenderer *renderer)
-{
-  return DRM_FORMAT_MOD_INVALID;
-}
-
-static void
-close_fds (int *fds,
-           int  n_fds)
-{
-  int i;
-
-  for (i = 0; i < n_fds; i++)
-    close (fds[i]);
-}
-
-static CoglDmaBufHandle *
-meta_renderer_native_create_dma_buf (CoglRenderer     *cogl_renderer,
-                                     CoglPixelFormat   format,
-                                     uint64_t         *modifiers,
-                                     int               n_modifiers,
-                                     int               width,
-                                     int               height,
-                                     GError          **error)
-{
-  CoglRendererEGL *cogl_renderer_egl = cogl_renderer->winsys;
-  MetaRendererNativeGpuData *renderer_gpu_data = cogl_renderer_egl->platform;
-  MetaRendererNative *renderer_native = renderer_gpu_data->renderer_native;
-
-  switch (renderer_gpu_data->mode)
-    {
-    case META_RENDERER_NATIVE_MODE_GBM:
-      {
-        MetaRenderDevice *render_device;
-        MetaDrmBufferFlags flags;
-        g_autoptr (MetaDrmBuffer) buffer = NULL;
-        uint64_t buffer_modifier;
-        int n_planes;
-        int *fds;
-        uint32_t *offsets;
-        uint32_t *strides;
-        uint64_t *plane_modifiers = NULL;
-        uint32_t bpp;
-        uint32_t drm_format;
-        int i;
-        g_autoptr (CoglFramebuffer) dmabuf_fb = NULL;
-        CoglDmaBufHandle *dmabuf_handle;
-        const MetaFormatInfo *format_info;
-
-        format_info = meta_format_info_from_cogl_format (format);
-        if (!format_info)
-          {
-            g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
-                         "Native renderer doesn't support creating DMA buffer with format %s",
-                         cogl_pixel_format_to_string (format));
-            return NULL;
-          }
-
-        drm_format = format_info->drm_format;
-        render_device = renderer_gpu_data->render_device;
-        flags = META_DRM_BUFFER_FLAG_NONE;
-        buffer = meta_render_device_allocate_dma_buf (render_device,
-                                                      width, height,
-                                                      drm_format,
-                                                      modifiers, n_modifiers,
-                                                      flags,
-                                                      error);
-        if (!buffer)
-          return NULL;
-
-        buffer_modifier = meta_drm_buffer_get_modifier (buffer);
-        bpp = meta_drm_buffer_get_bpp (buffer);
-
-        n_planes = meta_drm_buffer_get_n_planes (buffer);
-        fds = g_newa (int, n_planes);
-        offsets = g_newa (uint32_t, n_planes);
-        strides = g_newa (uint32_t, n_planes);
-
-        if (n_modifiers > 0)
-          plane_modifiers = g_newa (uint64_t, n_planes);
-
-        for (i = 0; i < n_planes; i++)
-          {
-            fds[i] = meta_drm_buffer_export_fd_for_plane (buffer, i, error);
-            if (fds[i] == -1)
-              {
-                close_fds (fds, i);
-                return NULL;
-              }
-
-            offsets[i] = meta_drm_buffer_get_offset_for_plane (buffer, i);
-            strides[i] = meta_drm_buffer_get_stride_for_plane (buffer, i);
-            if (n_modifiers > 0)
-              plane_modifiers[i] = buffer_modifier;
-          }
-
-        dmabuf_fb =
-          meta_renderer_native_create_dma_buf_framebuffer (renderer_native,
-                                                           width,
-                                                           height,
-                                                           drm_format,
-                                                           n_planes,
-                                                           fds,
-                                                           strides,
-                                                           offsets,
-                                                           plane_modifiers,
-                                                           error);
-        if (!dmabuf_fb)
-          {
-            close_fds (fds, n_planes);
-            return NULL;
-          }
-
-        dmabuf_handle =
-          cogl_dma_buf_handle_new (dmabuf_fb,
-                                   width, height,
-                                   format,
-                                   buffer_modifier,
-                                   n_planes,
-                                   fds,
-                                   strides,
-                                   offsets,
-                                   bpp,
-                                   g_steal_pointer (&buffer),
-                                   g_object_unref);
-        return dmabuf_handle;
-      }
-      break;
-    case META_RENDERER_NATIVE_MODE_SURFACELESS:
-#ifdef HAVE_EGL_DEVICE
-    case META_RENDERER_NATIVE_MODE_EGL_DEVICE:
-#endif
-      break;
-    }
-
-  g_set_error (error, G_IO_ERROR, G_IO_ERROR_UNKNOWN,
-               "Current mode does not support exporting DMA buffers");
-
-  return NULL;
-}
-
-static gboolean
-meta_renderer_native_is_dma_buf_supported (CoglRenderer *cogl_renderer)
-{
-  CoglRendererEGL *cogl_renderer_egl = cogl_renderer->winsys;
-  MetaRendererNativeGpuData *renderer_gpu_data = cogl_renderer_egl->platform;
-  MetaRenderDevice *render_device = renderer_gpu_data->render_device;
-
-  switch (renderer_gpu_data->mode)
-    {
-    case META_RENDERER_NATIVE_MODE_GBM:
-      return meta_render_device_is_hardware_accelerated (render_device);
-    case META_RENDERER_NATIVE_MODE_SURFACELESS:
-#ifdef HAVE_EGL_DEVICE
-    case META_RENDERER_NATIVE_MODE_EGL_DEVICE:
-#endif
-      return FALSE;
-    }
-
-  g_assert_not_reached ();
-}
-
-static gboolean
-meta_renderer_native_init_egl_context (CoglContext *cogl_context,
-                                       GError     **error)
-{
-#ifdef HAVE_EGL_DEVICE
-  CoglRenderer *cogl_renderer = cogl_context->display->renderer;
-  CoglRendererEGL *cogl_renderer_egl = cogl_renderer->winsys;
-  MetaRendererNativeGpuData *renderer_gpu_data = cogl_renderer_egl->platform;
-#endif
-
-  COGL_FLAGS_SET (cogl_context->winsys_features,
-                  COGL_WINSYS_FEATURE_SWAP_BUFFERS_EVENT,
-                  TRUE);
-  COGL_FLAGS_SET (cogl_context->winsys_features,
-                  COGL_WINSYS_FEATURE_SYNC_AND_COMPLETE_EVENT,
-                  TRUE);
-
-#ifdef HAVE_EGL_DEVICE
-  if (renderer_gpu_data->mode == META_RENDERER_NATIVE_MODE_EGL_DEVICE)
-    COGL_FLAGS_SET (cogl_context->features,
-                    COGL_FEATURE_ID_TEXTURE_EGL_IMAGE_EXTERNAL, TRUE);
-#endif
-
-  return TRUE;
-}
-
-static const CoglWinsysEGLVtable
-_cogl_winsys_egl_vtable = {
-  .add_config_attributes = meta_renderer_native_add_egl_config_attributes,
-  .choose_config = meta_renderer_native_choose_egl_config,
-  .display_setup = meta_renderer_native_setup_egl_display,
-  .display_destroy = meta_renderer_native_destroy_egl_display,
-  .context_created = meta_renderer_native_egl_context_created,
-  .cleanup_context = meta_renderer_native_egl_cleanup_context,
-  .context_init = meta_renderer_native_init_egl_context
-};
-
-static void
+void
 meta_renderer_native_queue_modes_reset (MetaRendererNative *renderer_native)
 {
   MetaRenderer *renderer = META_RENDERER (renderer_native);
@@ -1260,12 +703,6 @@ meta_renderer_native_queue_modes_reset (MetaRendererNative *renderer_native)
   meta_topic (META_DEBUG_KMS, "Queue mode set");
 }
 
-void
-meta_renderer_native_notify_mode_sets_reset (MetaRendererNative *renderer_native)
-{
-  renderer_native->pending_mode_set = FALSE;
-}
-
 gboolean
 meta_renderer_native_pop_pending_mode_set (MetaRendererNative *renderer_native,
                                            MetaRendererView   *view)
@@ -1300,7 +737,7 @@ meta_renderer_native_create_offscreen (MetaRendererNative    *renderer_native,
                                        GError               **error)
 {
   CoglContext *cogl_context =
-    cogl_context_from_renderer_native (renderer_native);
+    meta_renderer_native_get_cogl_context (renderer_native);
   CoglOffscreen *fb;
   CoglTexture *tex;
 
@@ -1334,47 +771,22 @@ meta_renderer_native_create_offscreen (MetaRendererNative    *renderer_native,
   return fb;
 }
 
-static const CoglWinsysVtable *
-get_native_cogl_winsys_vtable (CoglRenderer *cogl_renderer)
-{
-  static gboolean vtable_inited = FALSE;
-  static CoglWinsysVtable vtable;
-
-  if (!vtable_inited)
-    {
-      /* The this winsys is a subclass of the EGL winsys so we
-         start by copying its vtable */
-
-      vtable = *_cogl_winsys_egl_get_vtable ();
-
-      vtable.id = COGL_WINSYS_ID_CUSTOM;
-      vtable.name = "EGL_KMS";
-
-      vtable.renderer_connect = meta_renderer_native_connect;
-      vtable.renderer_disconnect = meta_renderer_native_disconnect;
-      vtable.renderer_query_drm_modifiers = meta_renderer_native_query_drm_modifiers;
-      vtable.renderer_get_implicit_drm_modifier =
-        meta_renderer_native_get_implicit_drm_modifier;
-      vtable.renderer_create_dma_buf = meta_renderer_native_create_dma_buf;
-      vtable.renderer_is_dma_buf_supported =
-        meta_renderer_native_is_dma_buf_supported;
-
-      vtable_inited = TRUE;
-    }
-
-  return &vtable;
-}
-
 static CoglRenderer *
 meta_renderer_native_create_cogl_renderer (MetaRenderer *renderer)
 {
-  CoglRenderer *cogl_renderer;
+  MetaRendererNative *renderer_native = META_RENDERER_NATIVE (renderer);
+  MetaGpuKms *primary_gpu_kms;
+  MetaRendererNativeGpuData *renderer_gpu_data;
+  MetaRendererEgl *renderer_egl;
 
-  cogl_renderer = cogl_renderer_new ();
-  cogl_renderer_set_custom_winsys (cogl_renderer,
-                                   get_native_cogl_winsys_vtable,
-                                   renderer);
-  return cogl_renderer;
+  primary_gpu_kms = meta_renderer_native_get_primary_gpu (renderer_native);
+  renderer_gpu_data = meta_renderer_native_get_gpu_data (renderer_native,
+                                                         primary_gpu_kms);
+
+  renderer_egl = meta_render_device_get_renderer_egl (renderer_gpu_data->render_device);
+  meta_renderer_egl_set_renderer_gpu_data (renderer_egl, renderer_gpu_data);
+
+  return COGL_RENDERER (renderer_egl);
 }
 
 static MtkMonitorTransform
@@ -1402,13 +814,14 @@ should_force_shadow_fb (MetaRendererNative *renderer_native,
 {
   MetaRenderer *renderer = META_RENDERER (renderer_native);
   CoglContext *cogl_context =
-    cogl_context_from_renderer_native (renderer_native);
+    meta_renderer_native_get_cogl_context (renderer_native);
+  CoglDriver *cogl_driver = cogl_context_get_driver (cogl_context);
   MetaKmsDevice *kms_device = meta_gpu_kms_get_kms_device (primary_gpu);
 
   if (meta_renderer_is_hardware_accelerated (renderer))
     return FALSE;
 
-  if (!cogl_context_has_feature (cogl_context, COGL_FEATURE_ID_BLIT_FRAMEBUFFER))
+  if (!cogl_driver_has_feature (cogl_driver, COGL_FEATURE_ID_BLIT_FRAMEBUFFER))
     return FALSE;
 
   return meta_kms_device_prefers_shadow_buffer (kms_device);
@@ -1430,7 +843,7 @@ meta_renderer_native_create_view (MetaRenderer        *renderer,
   MetaColorDevice *color_device =
     meta_color_manager_get_color_device (color_manager, monitor);
   CoglContext *cogl_context =
-    cogl_context_from_renderer_native (renderer_native);
+    meta_renderer_native_get_cogl_context (renderer_native);
   CoglDisplay *cogl_display = cogl_context_get_display (cogl_context);
   const MetaCrtcConfig *crtc_config;
   const MetaCrtcModeInfo *crtc_mode_info;
@@ -1546,24 +959,30 @@ meta_renderer_native_create_view (MetaRenderer        *renderer,
                                      META_RENDERER_VIEW (view_native));
 
       /* Ensure we don't point to stale surfaces when creating the offscreen */
-      cogl_display_egl = cogl_display->winsys;
+      cogl_display_egl = COGL_DISPLAY_EGL (cogl_display);
       onscreen_egl = COGL_ONSCREEN_EGL (framebuffer);
       egl_surface = cogl_onscreen_egl_get_egl_surface (onscreen_egl);
-      _cogl_winsys_egl_make_current (cogl_display,
+      cogl_display_egl_make_current (cogl_display_egl,
                                      egl_surface,
                                      egl_surface,
-                                     cogl_display_egl->egl_context);
+                                     cogl_display_egl_get_egl_context (cogl_display_egl));
     }
 
   return META_RENDERER_VIEW (view_native);
 }
 
 static void
-detach_onscreens (MetaRenderer *renderer)
+maybe_detach_onscreens (MetaRenderer *renderer)
 {
   MetaRendererNative *renderer_native = META_RENDERER_NATIVE (renderer);
+  MetaBackend *backend = meta_renderer_get_backend (renderer);
+  MetaMonitorManager *monitor_manager =
+    meta_backend_get_monitor_manager (backend);
+  MetaPowerSave power_save_mode;
   GList *views;
   GList *l;
+
+  power_save_mode = meta_monitor_manager_get_power_save_mode (monitor_manager);
 
   views = meta_renderer_get_views (renderer);
   for (l = views; l; l = l->next)
@@ -1571,12 +990,17 @@ detach_onscreens (MetaRenderer *renderer)
       ClutterStageView *stage_view = l->data;
       CoglFramebuffer *onscreen = clutter_stage_view_get_onscreen (stage_view);
 
-      if (META_IS_ONSCREEN_NATIVE (onscreen))
-        meta_onscreen_native_detach (META_ONSCREEN_NATIVE (onscreen));
+      if (!META_IS_ONSCREEN_NATIVE (onscreen))
+        continue;
 
-      renderer_native->detached_onscreens =
-        g_list_prepend (renderer_native->detached_onscreens,
-                        g_object_ref (onscreen));
+      meta_onscreen_native_detach (META_ONSCREEN_NATIVE (onscreen));
+
+      if (power_save_mode == META_POWER_SAVE_ON)
+        {
+          renderer_native->detached_onscreens =
+            g_list_prepend (renderer_native->detached_onscreens,
+                            g_object_ref (onscreen));
+        }
     }
 }
 
@@ -1614,7 +1038,7 @@ meta_renderer_native_rebuild_views (MetaRenderer *renderer)
   meta_kms_discard_pending_page_flips (kms);
   g_hash_table_remove_all (renderer_native->mode_set_updates);
 
-  detach_onscreens (renderer);
+  maybe_detach_onscreens (renderer);
 
   parent_renderer_class->rebuild_views (renderer);
 
@@ -1700,41 +1124,9 @@ meta_renderer_native_finish_frame (MetaRendererNative *renderer_native,
 }
 
 static gboolean
-all_primary_planes_support_format (MetaCrtcKms *crtc_kms,
-                                   uint32_t     drm_format)
-{
-  MetaKmsCrtc *kms_crtc = meta_crtc_kms_get_kms_crtc (crtc_kms);
-  MetaKmsDevice *kms_device = meta_kms_crtc_get_device (kms_crtc);
-  gboolean supported = FALSE;
-  GList *l;
-
-  for (l = meta_kms_device_get_planes (kms_device); l; l = l->next)
-    {
-      MetaKmsPlane *kms_plane = l->data;
-
-      if (meta_kms_plane_get_plane_type (kms_plane) !=
-          META_KMS_PLANE_TYPE_PRIMARY)
-        continue;
-
-      if (!meta_kms_plane_is_usable_with (kms_plane, kms_crtc))
-        continue;
-
-      supported = TRUE;
-
-      if (!meta_kms_plane_is_format_supported (kms_plane, drm_format))
-        return FALSE;
-    }
-
-  return supported;
-}
-
-
-static gboolean
-create_secondary_egl_config (MetaEgl                    *egl,
-                             MetaRendererNativeGpuData  *renderer_gpu_data,
-                             EGLDisplay                  egl_display,
-                             EGLConfig                  *egl_config,
-                             GError                    **error)
+create_secondary_egl_config (CoglRendererEGL  *renderer_egl,
+                             EGLConfig        *egl_config,
+                             GError          **error)
 {
   EGLint attributes[] = {
     EGL_RED_SIZE, 1,
@@ -1747,79 +1139,10 @@ create_secondary_egl_config (MetaEgl                    *egl,
     EGL_NONE
   };
 
-  switch (renderer_gpu_data->mode)
-    {
-    case META_RENDERER_NATIVE_MODE_GBM:
-    case META_RENDERER_NATIVE_MODE_SURFACELESS:
-      {
-        MetaGpuKms *gpu_kms = renderer_gpu_data->gpu_kms;
-        static const uint32_t gles3_formats[] = {
-          GBM_FORMAT_ARGB2101010,
-          GBM_FORMAT_ABGR2101010,
-          GBM_FORMAT_RGBA1010102,
-          GBM_FORMAT_BGRA1010102,
-          GBM_FORMAT_XRGB8888,
-          GBM_FORMAT_ARGB8888,
-        };
-        int i;
-
-        for (i = 0; i < G_N_ELEMENTS (gles3_formats); i++)
-          {
-            g_clear_error (error);
-
-            if (gpu_kms)
-              {
-                GList *l;
-
-                for (l = meta_gpu_get_crtcs (META_GPU (gpu_kms)); l; l = l->next)
-                  {
-                    MetaCrtcKms *crtc_kms = META_CRTC_KMS (l->data);
-
-                    if (!all_primary_planes_support_format (crtc_kms,
-                                                            gles3_formats[i]))
-                      break;
-                  }
-
-                /* If any CRTC doesn't support the format, we can't use it */
-                if (l)
-                  {
-                    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                                 "KMS CRTC doesn't support GBM format");
-                    continue;
-                  }
-              }
-
-            if (choose_egl_config_from_gbm_format (egl,
-                                                   egl_display,
-                                                   attributes,
-                                                   gles3_formats[i],
-                                                   egl_config,
-                                                   error))
-              {
-                MetaDrmFormatBuf format_string;
-
-                meta_drm_format_to_string (&format_string, gles3_formats[i]);
-                meta_topic (META_DEBUG_KMS,
-                            "Using GBM format %s for secondary GPU EGL",
-                            format_string.s);
-
-                return TRUE;
-              }
-          }
-
-        return FALSE;
-      }
-#ifdef HAVE_EGL_DEVICE
-    case META_RENDERER_NATIVE_MODE_EGL_DEVICE:
-      return meta_egl_choose_first_config (egl,
-                                           egl_display,
-                                           attributes,
-                                           egl_config,
-                                           error);
-#endif
-    }
-
-  return FALSE;
+  return cogl_renderer_egl_choose_first_config (renderer_egl,
+                                                attributes,
+                                                egl_config,
+                                                error);
 }
 
 static const char *
@@ -1839,10 +1162,9 @@ egl_context_priority_to_string (EGLint priority)
 }
 
 static EGLContext
-create_secondary_egl_context (MetaEgl   *egl,
-                              EGLDisplay egl_display,
-                              EGLConfig  egl_config,
-                              GError   **error)
+create_secondary_egl_context (CoglRendererEGL  *renderer_egl,
+                              EGLConfig         egl_config,
+                              GError          **error)
 {
   EGLint attributes[5];
   int i = 0;
@@ -1852,9 +1174,9 @@ create_secondary_egl_context (MetaEgl   *egl,
   attributes[i++] = EGL_CONTEXT_CLIENT_VERSION;
   attributes[i++] = 3;
 
-  if (meta_egl_has_extensions (egl, egl_display,
-                               NULL,
-                               "EGL_IMG_context_priority", NULL))
+  if (cogl_renderer_egl_has_extensions (renderer_egl,
+                                        NULL,
+                                        "EGL_IMG_context_priority", NULL))
     {
       attributes[i++] = EGL_CONTEXT_PRIORITY_LEVEL_IMG;
       attributes[i++] = EGL_CONTEXT_PRIORITY_HIGH_IMG;
@@ -1864,15 +1186,16 @@ create_secondary_egl_context (MetaEgl   *egl,
 
   attributes[i++] = EGL_NONE;
 
-  egl_context = meta_egl_create_context (egl,
-                                         egl_display,
-                                         egl_config,
-                                         EGL_NO_CONTEXT,
-                                         attributes,
-                                         error);
+  egl_context = cogl_renderer_egl_create_context (renderer_egl,
+                                                  egl_config,
+                                                  EGL_NO_CONTEXT,
+                                                  attributes,
+                                                  error);
 
   if (supports_priority)
     {
+      EGLDisplay egl_display =
+        cogl_renderer_egl_get_edisplay (renderer_egl);
       EGLint value = EGL_CONTEXT_PRIORITY_MEDIUM_IMG;
 
       eglQueryContext (egl_display, egl_context,
@@ -1888,24 +1211,13 @@ create_secondary_egl_context (MetaEgl   *egl,
 }
 
 static void
-meta_renderer_native_ensure_gles3 (MetaRendererNative *renderer_native)
-{
-  MetaEgl *egl = meta_renderer_native_get_egl (renderer_native);
-
-  if (renderer_native->gles3)
-    return;
-
-  renderer_native->gles3 = meta_gles3_new (egl);
-}
-
-static void
 maybe_restore_cogl_egl_api (MetaRendererNative *renderer_native)
 {
   CoglContext *cogl_context;
   CoglDisplay *cogl_display;
   CoglRenderer *cogl_renderer;
 
-  cogl_context = cogl_context_from_renderer_native (renderer_native);
+  cogl_context = meta_renderer_native_get_cogl_context (renderer_native);
   if (!cogl_context)
     return;
 
@@ -1915,12 +1227,12 @@ maybe_restore_cogl_egl_api (MetaRendererNative *renderer_native)
 }
 
 static void
-set_default_secondary_gpu_copy_mode (MetaRendererNativeGpuData *gpu_data)
+set_copy_mode (MetaRendererNativeGpuData     *gpu_data,
+               MetaSharedFramebufferCopyMode  default_copy_mode)
 {
   const char *copy_mode;
 
-  gpu_data->secondary.copy_mode =
-    META_SHARED_FRAMEBUFFER_COPY_MODE_SECONDARY_GPU;
+  gpu_data->secondary.copy_mode = default_copy_mode;
 
   copy_mode = getenv ("MUTTER_DEBUG_MULTI_GPU_FORCE_COPY_MODE");
   if (!copy_mode || *copy_mode == '\0')
@@ -1947,14 +1259,13 @@ init_secondary_gpu_data_gpu (MetaRendererNativeGpuData *renderer_gpu_data,
 {
   MetaRendererNative *renderer_native = renderer_gpu_data->renderer_native;
   MetaRenderDevice *render_device = renderer_gpu_data->render_device;
-  MetaEgl *egl = meta_renderer_native_get_egl (renderer_native);
+  CoglRendererEGL *renderer_egl =
+    COGL_RENDERER_EGL (meta_render_device_get_renderer_egl (render_device));
   gboolean ret = FALSE;
   EGLDisplay egl_display;
   EGLConfig egl_config;
   EGLContext egl_context;
   CoglContext *cogl_context;
-  CoglDisplay *cogl_display;
-  const char **missing_gl_extensions;
   const char *egl_vendor;
 
   egl_display = meta_render_device_get_egl_display (render_device);
@@ -1972,94 +1283,85 @@ init_secondary_gpu_data_gpu (MetaRendererNativeGpuData *renderer_gpu_data,
       goto out;
     }
 
-  meta_egl_bind_api (egl, EGL_OPENGL_ES_API, NULL);
+  eglBindAPI (EGL_OPENGL_ES_API);
 
-  if (!create_secondary_egl_config (egl, renderer_gpu_data, egl_display,
-                                    &egl_config, error))
+  if (!create_secondary_egl_config (renderer_egl, &egl_config, error))
     goto out;
 
-  egl_context = create_secondary_egl_context (egl, egl_display, egl_config,
-                                              error);
+  egl_context = create_secondary_egl_context (renderer_egl, egl_config, error);
   if (egl_context == EGL_NO_CONTEXT)
     goto out;
 
-  meta_renderer_native_ensure_gles3 (renderer_native);
-
-  if (!meta_egl_make_current (egl,
-                              egl_display,
-                              EGL_NO_SURFACE,
-                              EGL_NO_SURFACE,
-                              egl_context,
-                              error))
+  if (!cogl_renderer_egl_make_current (renderer_egl,
+                                       EGL_NO_SURFACE,
+                                       EGL_NO_SURFACE,
+                                       egl_context,
+                                       error))
     {
-      meta_egl_destroy_context (egl, egl_display, egl_context, NULL);
+      cogl_renderer_egl_destroy_context (renderer_egl, egl_context, NULL);
       goto out;
     }
 
-  if (!meta_gles3_has_extensions (renderer_native->gles3,
-                                  &missing_gl_extensions,
-                                  "GL_OES_EGL_image_external",
-                                  NULL))
+  cogl_context = meta_renderer_native_get_cogl_context (renderer_native);
+  if (cogl_context)
     {
-      char *missing_gl_extensions_str;
+      CoglDriver *driver = cogl_context_get_driver (cogl_context);
+      CoglRenderer *cogl_renderer =
+        cogl_display_get_renderer (cogl_context_get_display (cogl_context));
+      g_auto (GStrv) gl_extensions =
+        cogl_driver_gl_get_gl_extensions (COGL_DRIVER_GL (driver),
+                                          cogl_renderer);
 
-      missing_gl_extensions_str = g_strjoinv (", ",
-                                              (char **) missing_gl_extensions);
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "Missing OpenGL ES extensions: %s",
-                   missing_gl_extensions_str);
-      g_free (missing_gl_extensions_str);
-      g_free (missing_gl_extensions);
-
-      goto out;
+      if (!cogl_check_extension ("GL_OES_EGL_image_external",
+                                 gl_extensions))
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "Missing OpenGL ES extensions: GL_OES_EGL_image_external");
+          goto out;
+        }
     }
 
   renderer_gpu_data->secondary.egl_context = egl_context;
-  renderer_gpu_data->secondary.egl_config = egl_config;
-  set_default_secondary_gpu_copy_mode (renderer_gpu_data);
+
+  set_copy_mode (renderer_gpu_data,
+                 META_SHARED_FRAMEBUFFER_COPY_MODE_SECONDARY_GPU);
 
   renderer_gpu_data->secondary.has_EGL_EXT_image_dma_buf_import_modifiers =
-    meta_egl_has_extensions (egl, egl_display, NULL,
-                             "EGL_EXT_image_dma_buf_import_modifiers",
-                             NULL);
+    cogl_renderer_egl_has_extensions (renderer_egl, NULL,
+                                      "EGL_EXT_image_dma_buf_import_modifiers",
+                                      NULL);
 
-  egl_vendor = meta_egl_query_string (egl, egl_display, EGL_VENDOR);
+  egl_vendor = cogl_renderer_egl_query_string (renderer_egl, EGL_VENDOR);
   if (!g_strcmp0 (egl_vendor, "NVIDIA"))
-    renderer_gpu_data->secondary.needs_explicit_sync = TRUE;
+    renderer_gpu_data->secondary.is_nvidia = TRUE;
 
   ret = TRUE;
 out:
   maybe_restore_cogl_egl_api (renderer_native);
-  cogl_context = cogl_context_from_renderer_native (renderer_native);
+  cogl_context = meta_renderer_native_get_cogl_context (renderer_native);
   if (cogl_context)
     {
-      cogl_display = cogl_context_get_display (cogl_context);
-      _cogl_winsys_egl_ensure_current (cogl_display);
+      CoglDisplay *cogl_display = cogl_context_get_display (cogl_context);
+
+      cogl_display_egl_ensure_current (COGL_DISPLAY_EGL (cogl_display));
     }
   return ret;
 }
 
 static void
-init_secondary_gpu_data_cpu (MetaRendererNativeGpuData *renderer_gpu_data)
-{
-  /* First try ZERO, it automatically falls back to PRIMARY as needed */
-  renderer_gpu_data->secondary.copy_mode =
-    META_SHARED_FRAMEBUFFER_COPY_MODE_ZERO;
-}
-
-static void
 init_secondary_gpu_data (MetaRendererNativeGpuData *renderer_gpu_data)
 {
-  GError *error = NULL;
+  g_autoptr (GError) error = NULL;
 
   if (init_secondary_gpu_data_gpu (renderer_gpu_data, &error))
     return;
 
   g_message ("Failed to initialize accelerated iGPU/dGPU framebuffer sharing: %s",
              error->message);
-  g_error_free (error);
 
-  init_secondary_gpu_data_cpu (renderer_gpu_data);
+  /* First try ZERO, it automatically falls back to PRIMARY as needed */
+  set_copy_mode (renderer_gpu_data,
+                 META_SHARED_FRAMEBUFFER_COPY_MODE_ZERO);
 }
 
 static gboolean
@@ -2112,24 +1414,6 @@ create_renderer_gpu_data_surfaceless (MetaRendererNative  *renderer_native,
   return renderer_gpu_data;
 }
 
-#ifdef HAVE_EGL_DEVICE
-static MetaRendererNativeGpuData *
-create_renderer_gpu_data_egl_device (MetaRendererNative  *renderer_native,
-                                     MetaRenderDevice    *render_device,
-                                     MetaGpuKms          *gpu_kms)
-{
-  MetaRendererNativeGpuData *renderer_gpu_data;
-
-  renderer_gpu_data = meta_create_renderer_native_gpu_data ();
-  renderer_gpu_data->renderer_native = renderer_native;
-  renderer_gpu_data->mode = META_RENDERER_NATIVE_MODE_EGL_DEVICE;
-  renderer_gpu_data->render_device = render_device;
-  renderer_gpu_data->gpu_kms = gpu_kms;
-
-  return renderer_gpu_data;
-}
-#endif /* HAVE_EGL_DEVICE */
-
 static void
 on_crtc_needs_flush (MetaKmsDevice *kms_device,
                      MetaKmsCrtc   *kms_crtc,
@@ -2140,7 +1424,12 @@ on_crtc_needs_flush (MetaKmsDevice *kms_device,
 
   view = meta_renderer_get_view_for_crtc (renderer, crtc);
   if (view)
-    clutter_stage_view_schedule_update (CLUTTER_STAGE_VIEW (view));
+    {
+      ClutterFrameClock *frame_clock =
+        clutter_stage_view_get_frame_clock (CLUTTER_STAGE_VIEW (view));
+
+      clutter_frame_clock_schedule_flush_update (frame_clock);
+    }
 }
 
 static MetaRendererNativeGpuData *
@@ -2159,9 +1448,9 @@ meta_renderer_native_create_renderer_gpu_data (MetaRendererNative  *renderer_nat
     return create_renderer_gpu_data_surfaceless (renderer_native, error);
 
   device_path = meta_gpu_kms_get_file_path (gpu_kms);
-  render_device = meta_backend_native_take_render_device (backend_native,
-                                                          device_path,
-                                                          error);
+  render_device = meta_backend_native_get_render_device (backend_native,
+                                                         device_path,
+                                                         error);
   if (!render_device)
     {
       return NULL;
@@ -2173,14 +1462,6 @@ meta_renderer_native_create_renderer_gpu_data (MetaRendererNative  *renderer_nat
                                                         render_device,
                                                         gpu_kms);
     }
-#ifdef HAVE_EGL_DEVICE
-  else if (META_IS_RENDER_DEVICE_EGL_STREAM (render_device))
-    {
-      renderer_gpu_data = create_renderer_gpu_data_egl_device (renderer_native,
-                                                               render_device,
-                                                               gpu_kms);
-    }
-#endif
   else
     {
       g_assert_not_reached ();
@@ -2204,10 +1485,6 @@ renderer_data_mode_to_string (MetaRendererNativeMode mode)
       return "gbm";
     case META_RENDERER_NATIVE_MODE_SURFACELESS:
       return "surfaceless";
-#ifdef HAVE_EGL_DEVICE
-    case META_RENDERER_NATIVE_MODE_EGL_DEVICE:
-      return "egldevice";
-#endif
     }
 
   g_assert_not_reached ();
@@ -2265,10 +1542,6 @@ on_gpu_added (MetaBackendNative  *backend_native,
               MetaGpu            *gpu,
               MetaRendererNative *renderer_native)
 {
-  MetaBackend *backend = META_BACKEND (backend_native);
-  ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
-  CoglContext *cogl_context = clutter_backend_get_cogl_context (clutter_backend);
-  CoglDisplay *cogl_display = cogl_context_get_display (cogl_context);
   MetaGpuKms *gpu_kms;
   GError *error = NULL;
 
@@ -2283,8 +1556,6 @@ on_gpu_added (MetaBackendNative  *backend_native,
                  meta_gpu_kms_get_file_path (gpu_kms), error->message);
       g_clear_error (&error);
     }
-
-  _cogl_winsys_egl_ensure_current (cogl_display);
 }
 
 static void
@@ -2301,9 +1572,14 @@ on_power_save_mode_changed (MetaMonitorManager        *monitor_manager,
   power_save_mode = meta_monitor_manager_get_power_save_mode (monitor_manager);
   if (power_save_mode == META_POWER_SAVE_ON &&
       reason == META_POWER_SAVE_CHANGE_REASON_MODE_CHANGE)
-    meta_renderer_native_queue_modes_reset (renderer_native);
+    {
+      meta_renderer_native_queue_modes_reset (renderer_native);
+    }
   else
-    meta_kms_discard_pending_page_flips (kms);
+    {
+      clear_detached_onscreens (renderer_native);
+      meta_kms_discard_pending_page_flips (kms);
+    }
 }
 
 void
@@ -2567,16 +1843,15 @@ meta_renderer_native_finalize (GObject *object)
   g_clear_list (&renderer_native->power_save_page_flip_onscreens,
                 g_object_unref);
   g_clear_handle_id (&renderer_native->power_save_page_flip_source_id,
-                     g_source_remove);
+                     mtk_source_remove);
 
   g_list_free (renderer_native->pending_mode_set_views);
   g_hash_table_unref (renderer_native->mode_set_updates);
 
   g_clear_handle_id (&renderer_native->release_unused_gpus_idle_id,
-                     g_source_remove);
+                     mtk_source_remove);
 
-  g_hash_table_destroy (renderer_native->gpu_datas);
-  g_clear_object (&renderer_native->gles3);
+  g_clear_pointer (&renderer_native->gpu_datas, g_hash_table_destroy);
 
   G_OBJECT_CLASS (meta_renderer_native_parent_class)->finalize (object);
 }

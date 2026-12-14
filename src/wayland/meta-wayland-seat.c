@@ -98,10 +98,10 @@ bind_seat (struct wl_client *client,
   wl_resource_set_implementation (resource, &seat_interface, seat, unbind_resource);
   wl_list_insert (&seat->base_resource_list, wl_resource_get_link (resource));
 
-  wl_seat_send_capabilities (resource, seat->capabilities);
-
   if (version >= WL_SEAT_NAME_SINCE_VERSION)
     wl_seat_send_name (resource, "seat0");
+
+  wl_seat_send_capabilities (resource, seat->capabilities);
 }
 
 static uint32_t
@@ -115,13 +115,6 @@ lookup_device_capabilities (ClutterSeat *seat)
   for (l = devices; l; l = l->next)
     {
       ClutterInputCapabilities device_capabilities;
-
-      /* Only look for physical devices, logical devices have rather generic
-       * keyboard/pointer device types, which is not truly representative of
-       * the physical devices connected to them.
-       */
-      if (clutter_input_device_get_device_mode (l->data) == CLUTTER_INPUT_MODE_LOGICAL)
-        continue;
 
       device_capabilities = clutter_input_device_get_capabilities (l->data);
 
@@ -194,39 +187,54 @@ meta_wayland_seat_devices_updated (ClutterSeat        *clutter_seat,
 
 static MetaWaylandSurface *
 default_get_focus_surface (MetaWaylandEventHandler *handler,
-                           ClutterInputDevice      *device,
-                           ClutterEventSequence    *sequence,
+                           ClutterFocus            *focus,
                            gpointer                 user_data)
 {
   MetaWaylandSeat *seat = user_data;
+  MetaWaylandSurface *surface = NULL;
+  ClutterSpriteRole role;
 
-  return meta_wayland_seat_get_current_surface (seat,
-                                                device,
-                                                sequence);
+  if (CLUTTER_IS_SPRITE (focus))
+    {
+      role = clutter_sprite_get_role (CLUTTER_SPRITE (focus));
+
+      if (role == CLUTTER_SPRITE_ROLE_POINTER)
+        {
+          surface = meta_wayland_pointer_get_implicit_grab_surface (seat->pointer);
+        }
+      else if (role == CLUTTER_SPRITE_ROLE_TABLET)
+        {
+          ClutterInputDevice *device;
+
+          device = clutter_sprite_get_sprite_device (CLUTTER_SPRITE (focus));
+          surface = meta_wayland_tablet_seat_get_implicit_grab_surface (seat->tablet_seat,
+                                                                        device);
+        }
+      else if (role == CLUTTER_SPRITE_ROLE_TOUCHPOINT)
+        {
+          ClutterEventSequence *sequence;
+
+          sequence = clutter_sprite_get_sequence (CLUTTER_SPRITE (focus));
+          surface = meta_wayland_touch_get_focus_surface (seat->touch, sequence);
+        }
+    }
+
+  if (!surface)
+    surface = meta_wayland_seat_get_current_surface (seat, focus);
+
+  return surface;
 }
 
 static void
 default_focus (MetaWaylandEventHandler *handler,
-               ClutterInputDevice      *device,
-               ClutterEventSequence    *sequence,
+               ClutterFocus            *focus,
                MetaWaylandSurface      *surface,
                gpointer                 user_data)
 {
   MetaWaylandSeat *seat = user_data;
-  ClutterInputCapabilities caps;
+  ClutterSpriteRole role;
 
-  if (sequence)
-    {
-      if (surface != meta_wayland_touch_get_surface (seat->touch, sequence))
-        meta_wayland_touch_cancel (seat->touch);
-      return;
-    }
-
-  caps = clutter_input_device_get_capabilities (device);
-
-  if (caps &
-      (CLUTTER_INPUT_CAPABILITY_KEYBOARD |
-       CLUTTER_INPUT_CAPABILITY_TABLET_PAD))
+  if (CLUTTER_IS_KEY_FOCUS (focus))
     {
       if (meta_wayland_seat_has_keyboard (seat))
         meta_wayland_keyboard_set_focus (seat->keyboard, surface);
@@ -236,21 +244,39 @@ default_focus (MetaWaylandEventHandler *handler,
                                                   surface);
       meta_wayland_tablet_seat_set_pad_focus (seat->tablet_seat, surface);
       meta_wayland_text_input_set_focus (seat->text_input, surface);
+      return;
     }
 
-  if (caps & CLUTTER_INPUT_CAPABILITY_TABLET_TOOL)
+  g_assert (CLUTTER_IS_SPRITE (focus));
+  role = clutter_sprite_get_role (CLUTTER_SPRITE (focus));
+
+  switch (role)
     {
-      meta_wayland_tablet_seat_focus_surface (seat->tablet_seat,
-                                              device,
-                                              surface);
-    }
+    case CLUTTER_SPRITE_ROLE_TOUCHPOINT:
+      {
+        ClutterEventSequence *sequence;
 
-  if (caps &
-      (CLUTTER_INPUT_CAPABILITY_POINTER |
-       CLUTTER_INPUT_CAPABILITY_TOUCHPAD |
-       CLUTTER_INPUT_CAPABILITY_TRACKBALL |
-       CLUTTER_INPUT_CAPABILITY_TRACKPOINT))
-    meta_wayland_pointer_focus_surface (seat->pointer, surface);
+        sequence = clutter_sprite_get_sequence (CLUTTER_SPRITE (focus));
+
+        if (surface != meta_wayland_touch_get_focus_surface (seat->touch, sequence))
+          meta_wayland_touch_cancel (seat->touch);
+
+        break;
+      }
+    case CLUTTER_SPRITE_ROLE_TABLET:
+      {
+        ClutterInputDevice *device;
+
+        device = clutter_sprite_get_sprite_device (CLUTTER_SPRITE (focus));
+        meta_wayland_tablet_seat_focus_surface (seat->tablet_seat,
+                                                device,
+                                                surface);
+        break;
+      }
+    case CLUTTER_SPRITE_ROLE_POINTER:
+      meta_wayland_pointer_focus_surface (seat->pointer, surface);
+      break;
+    }
 }
 
 static gboolean
@@ -301,6 +327,7 @@ meta_wayland_seat_new (MetaWaylandCompositor *compositor,
                               NULL);
 
   seat->text_input = meta_wayland_text_input_new (seat);
+  seat->pointer_warp = meta_wayland_pointer_warp_new (seat);
 
   meta_wayland_data_device_init (&seat->data_device, seat);
   meta_wayland_data_device_primary_init (&seat->primary_data_device, seat);
@@ -346,23 +373,9 @@ meta_wayland_seat_free (MetaWaylandSeat *seat)
   g_object_unref (seat->touch);
 
   meta_wayland_text_input_destroy (seat->text_input);
+  meta_wayland_pointer_warp_destroy (seat->pointer_warp);
 
   g_free (seat);
-}
-
-static gboolean
-event_is_synthesized_crossing (const ClutterEvent *event)
-{
-  ClutterInputDevice *device;
-  ClutterEventType event_type;
-
-  event_type = clutter_event_type (event);
-
-  if (event_type != CLUTTER_ENTER && event_type != CLUTTER_LEAVE)
-    return FALSE;
-
-  device = clutter_event_get_source_device (event);
-  return clutter_input_device_get_device_mode (device) == CLUTTER_INPUT_MODE_LOGICAL;
 }
 
 static gboolean
@@ -370,7 +383,6 @@ event_from_supported_hardware_device (MetaWaylandSeat    *seat,
                                       const ClutterEvent *event)
 {
   ClutterInputDevice *input_device;
-  ClutterInputMode input_mode;
   ClutterInputCapabilities capabilities;
   gboolean hardware_device = FALSE;
   gboolean supported_device = FALSE;
@@ -378,11 +390,6 @@ event_from_supported_hardware_device (MetaWaylandSeat    *seat,
   input_device = clutter_event_get_source_device (event);
 
   if (input_device == NULL)
-    goto out;
-
-  input_mode = clutter_input_device_get_device_mode (input_device);
-
-  if (input_mode != CLUTTER_INPUT_MODE_PHYSICAL)
     goto out;
 
   hardware_device = TRUE;
@@ -407,6 +414,9 @@ is_tablet_event (MetaWaylandSeat    *seat,
   ClutterInputCapabilities capabilities;
 
   device = clutter_event_get_source_device (event);
+  if (device == NULL)
+    return FALSE;
+
   capabilities = clutter_input_device_get_capabilities (device);
 
   if (capabilities & CLUTTER_INPUT_CAPABILITY_TABLET_TOOL)
@@ -434,8 +444,7 @@ meta_wayland_seat_update (MetaWaylandSeat    *seat,
     }
 
   if (!(clutter_event_get_flags (event) & CLUTTER_EVENT_FLAG_INPUT_METHOD) &&
-      !event_from_supported_hardware_device (seat, event) &&
-      !event_is_synthesized_crossing (event))
+      !event_from_supported_hardware_device (seat, event))
     return;
 
   switch (clutter_event_type (event))
@@ -552,6 +561,14 @@ void
 meta_wayland_seat_set_input_focus (MetaWaylandSeat    *seat,
                                    MetaWaylandSurface *surface)
 {
+  MetaContext *context =
+    meta_wayland_compositor_get_context (seat->compositor);
+  MetaBackend *backend = meta_context_get_backend (context);
+  ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+  ClutterBackend *clutter_backend =
+    meta_backend_get_clutter_backend (backend);
+  ClutterKeyFocus *key_focus;
+
   if (seat->input_focus == surface)
     return;
 
@@ -572,9 +589,10 @@ meta_wayland_seat_set_input_focus (MetaWaylandSeat    *seat,
                           seat);
     }
 
+  key_focus = clutter_backend_get_key_focus (clutter_backend, stage);
+
   meta_wayland_input_invalidate_focus (seat->input_handler,
-                                       clutter_seat_get_keyboard (seat->clutter_seat),
-                                       NULL);
+                                       CLUTTER_FOCUS (key_focus));
 }
 
 MetaWaylandSurface *
@@ -588,8 +606,7 @@ meta_wayland_seat_get_grab_info (MetaWaylandSeat       *seat,
                                  MetaWaylandSurface    *surface,
                                  uint32_t               serial,
                                  gboolean               require_pressed,
-                                 ClutterInputDevice   **device_out,
-                                 ClutterEventSequence **sequence_out,
+                                 ClutterSprite        **sprite_out,
                                  float                 *x,
                                  float                 *y)
 {
@@ -599,14 +616,10 @@ meta_wayland_seat_get_grab_info (MetaWaylandSeat       *seat,
 
       sequence = meta_wayland_touch_find_grab_sequence (seat->touch,
                                                         surface,
-                                                        serial);
+                                                        serial,
+                                                        sprite_out);
       if (sequence)
         {
-          if (device_out)
-            *device_out = clutter_seat_get_pointer (seat->clutter_seat);
-          if (sequence_out)
-            *sequence_out = sequence;
-
           meta_wayland_touch_get_press_coords (seat->touch, sequence, x, y);
           return TRUE;
         }
@@ -617,25 +630,17 @@ meta_wayland_seat_get_grab_info (MetaWaylandSeat       *seat,
                                           surface,
                                           serial,
                                           require_pressed,
-                                          device_out,
+                                          sprite_out,
                                           x, y))
-    {
-      if (sequence_out)
-        *sequence_out = NULL;
-      return TRUE;
-    }
+    return TRUE;
 
   if (meta_wayland_tablet_seat_get_grab_info (seat->tablet_seat,
                                               surface,
                                               serial,
                                               require_pressed,
-                                              device_out,
+                                              sprite_out,
                                               x, y))
-    {
-      if (sequence_out)
-        *sequence_out = NULL;
-      return TRUE;
-    }
+    return TRUE;
 
   return FALSE;
 }
@@ -688,50 +693,53 @@ meta_wayland_seat_get_input (MetaWaylandSeat *seat)
 }
 
 MetaWaylandSurface *
-meta_wayland_seat_get_current_surface (MetaWaylandSeat      *seat,
-                                       ClutterInputDevice   *device,
-                                       ClutterEventSequence *sequence)
+meta_wayland_seat_get_current_surface (MetaWaylandSeat *seat,
+                                       ClutterFocus    *focus)
 {
-  if (sequence)
+  ClutterSpriteRole role;
+
+  if (CLUTTER_IS_KEY_FOCUS (focus))
+    return seat->input_focus;
+
+  g_assert (CLUTTER_IS_SPRITE (focus));
+  role = clutter_sprite_get_role (CLUTTER_SPRITE (focus));
+
+  switch (role)
     {
-      return meta_wayland_touch_get_surface (seat->touch, sequence);
-    }
-  else
-    {
-      ClutterInputCapabilities caps;
+    case CLUTTER_SPRITE_ROLE_TOUCHPOINT:
+      {
+        ClutterEventSequence *sequence;
 
-      caps = clutter_input_device_get_capabilities (device);
+        sequence = clutter_sprite_get_sequence (CLUTTER_SPRITE (focus));
 
-      if (caps &
-          (CLUTTER_INPUT_CAPABILITY_KEYBOARD |
-           CLUTTER_INPUT_CAPABILITY_TABLET_PAD))
-        return seat->input_focus;
+        return meta_wayland_touch_get_current_surface (seat->touch, sequence);
+      }
+    case CLUTTER_SPRITE_ROLE_TABLET:
+      {
+        ClutterInputDevice *device;
 
-      if (caps & CLUTTER_INPUT_CAPABILITY_TABLET_TOOL)
-        {
-          return meta_wayland_tablet_seat_get_current_surface (seat->tablet_seat,
-                                                               device);
-        }
+        device = clutter_sprite_get_sprite_device (CLUTTER_SPRITE (focus));
 
-      if (caps &
-          (CLUTTER_INPUT_CAPABILITY_POINTER |
-           CLUTTER_INPUT_CAPABILITY_TOUCHPAD |
-           CLUTTER_INPUT_CAPABILITY_TRACKBALL |
-           CLUTTER_INPUT_CAPABILITY_TRACKPOINT))
-        {
-          MetaWaylandSurface *implicit_grab_surface;
-
-          implicit_grab_surface =
-            meta_wayland_pointer_get_implicit_grab_surface (seat->pointer);
-
-          if (implicit_grab_surface &&
-              meta_wayland_input_is_current_handler (seat->input_handler,
-                                                     seat->default_handler))
-            return implicit_grab_surface;
-          else
-            return meta_wayland_pointer_get_current_surface (seat->pointer);
-        }
+        return meta_wayland_tablet_seat_get_current_surface (seat->tablet_seat,
+                                                             device);
+      }
+    case CLUTTER_SPRITE_ROLE_POINTER:
+      return meta_wayland_pointer_get_current_surface (seat->pointer);
     }
 
   return NULL;
+}
+
+ClutterCursor *
+meta_wayland_seat_get_cursor (MetaWaylandSeat *seat,
+                              ClutterSprite   *sprite)
+{
+  ClutterSpriteRole role = clutter_sprite_get_role (sprite);
+
+  if (role == CLUTTER_SPRITE_ROLE_POINTER)
+    return meta_wayland_pointer_get_cursor (seat->pointer);
+  else if (role == CLUTTER_SPRITE_ROLE_TABLET)
+    return meta_wayland_tablet_seat_get_cursor (seat->tablet_seat, sprite);
+  else
+    return NULL;
 }

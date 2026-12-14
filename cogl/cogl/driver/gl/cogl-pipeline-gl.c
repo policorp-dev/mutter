@@ -36,13 +36,16 @@
 #include "cogl/cogl-debug.h"
 #include "cogl/cogl-pipeline-private.h"
 #include "cogl/cogl-context-private.h"
+#include "cogl/cogl-context-egl-private.h"
 #include "cogl/cogl-texture-private.h"
 #include "cogl/cogl-framebuffer-private.h"
 #include "cogl/cogl-offscreen.h"
-#include "cogl/driver/gl/cogl-util-gl-private.h"
+#include "cogl/driver/gl/cogl-driver-gl-private.h"
 #include "cogl/driver/gl/cogl-pipeline-gl-private.h"
 #include "cogl/driver/gl/cogl-texture-gl-private.h"
 
+#include "cogl/driver/gl/cogl-pipeline-fragend-glsl-private.h"
+#include "cogl/driver/gl/cogl-pipeline-vertend-glsl-private.h"
 #include "cogl/driver/gl/cogl-pipeline-progend-glsl-private.h"
 #include "cogl/driver/gl/cogl-driver-gl-private.h"
 
@@ -70,7 +73,6 @@ texture_unit_init (CoglContext *ctx,
                    int index_)
 {
   unit->index = index_;
-  unit->enabled_gl_target = 0;
   unit->gl_texture = 0;
   unit->gl_target = 0;
   unit->dirty_gl_texture = FALSE;
@@ -85,7 +87,8 @@ CoglTextureUnit *
 _cogl_get_texture_unit (CoglContext *ctx,
                         int          index_)
 {
-  CoglDriverGL *driver_gl = COGL_DRIVER_GL (ctx->driver);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
+  CoglDriverGL *driver_gl = COGL_DRIVER_GL (driver);
   CoglDriverGLPrivate *priv = cogl_driver_gl_get_private (driver_gl);
 
   if (priv->texture_units->len < (index_ + 1))
@@ -110,12 +113,13 @@ void
 _cogl_set_active_texture_unit (CoglContext *ctx,
                                int          unit_index)
 {
-  CoglDriverGL *driver_gl = COGL_DRIVER_GL (ctx->driver);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
+  CoglDriverGL *driver_gl = COGL_DRIVER_GL (driver);
   CoglDriverGLPrivate *priv = cogl_driver_gl_get_private (driver_gl);
 
   if (priv->active_texture_unit != unit_index)
     {
-      GE (ctx, glActiveTexture (GL_TEXTURE0 + unit_index));
+      GE (driver, glActiveTexture (GL_TEXTURE0 + unit_index));
       priv->active_texture_unit = unit_index;
     }
 }
@@ -146,6 +150,7 @@ _cogl_bind_gl_texture_transient (CoglContext *ctx,
                                  GLuint       gl_texture)
 {
   CoglTextureUnit *unit;
+  CoglDriver *driver = cogl_context_get_driver (ctx);
 
   /* We choose to always make texture unit 1 active for transient
    * binds so that in the common case where multitexturing isn't used
@@ -160,33 +165,9 @@ _cogl_bind_gl_texture_transient (CoglContext *ctx,
   if (unit->gl_texture == gl_texture && !unit->dirty_gl_texture)
     return;
 
-  GE (ctx, glBindTexture (gl_target, gl_texture));
+  GE (driver, glBindTexture (gl_target, gl_texture));
 
   unit->dirty_gl_texture = TRUE;
-}
-
-void
-_cogl_delete_gl_texture (CoglContext *ctx,
-                         GLuint       gl_texture)
-{
-  CoglDriverGL *driver_gl = COGL_DRIVER_GL (ctx->driver);
-  CoglDriverGLPrivate *priv = cogl_driver_gl_get_private (driver_gl);
-  int i;
-
-  for (i = 0; i < priv->texture_units->len; i++)
-    {
-      CoglTextureUnit *unit =
-        &g_array_index (priv->texture_units, CoglTextureUnit, i);
-
-      if (unit->gl_texture == gl_texture)
-        {
-          unit->gl_texture = 0;
-          unit->gl_target = 0;
-          unit->dirty_gl_texture = FALSE;
-        }
-    }
-
-  GE (ctx, glDeleteTextures (1, &gl_texture));
 }
 
 /* Whenever the underlying GL texture storage of a CoglTexture is
@@ -198,7 +179,8 @@ void
 _cogl_pipeline_texture_storage_change_notify (CoglTexture *texture)
 {
   CoglContext *ctx = cogl_texture_get_context (texture);
-  CoglDriverGL *driver_gl = COGL_DRIVER_GL (ctx->driver);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
+  CoglDriverGL *driver_gl = COGL_DRIVER_GL (driver);
   CoglDriverGLPrivate *priv = cogl_driver_gl_get_private (driver_gl);
   int i;
 
@@ -229,53 +211,59 @@ static void
 flush_depth_state (CoglContext *ctx,
                    CoglDepthState *depth_state)
 {
+  CoglContextEGL *ctx_egl = COGL_CONTEXT_EGL (ctx);
+  CoglFramebuffer *current_draw_buffer =
+    cogl_context_get_current_draw_buffer (ctx);
   gboolean depth_writing_enabled = depth_state->write_enabled;
+  CoglDriver *driver = cogl_context_get_driver (ctx);
 
-  if (ctx->current_draw_buffer)
+  if (current_draw_buffer)
     {
       depth_writing_enabled &=
-        cogl_framebuffer_get_depth_write_enabled (ctx->current_draw_buffer);
+        cogl_framebuffer_get_depth_write_enabled (current_draw_buffer);
     }
 
-  if (ctx->depth_test_enabled_cache != depth_state->test_enabled)
+  if (cogl_context_egl_get_depth_test_enabled_cache (ctx_egl) != depth_state->test_enabled)
     {
       if (depth_state->test_enabled == TRUE)
         {
-          GE (ctx, glEnable (GL_DEPTH_TEST));
-          if (ctx->current_draw_buffer)
-            cogl_framebuffer_set_depth_buffer_clear_needed (ctx->current_draw_buffer);
+          GE (driver, glEnable (GL_DEPTH_TEST));
+          if (current_draw_buffer)
+            cogl_framebuffer_set_depth_buffer_clear_needed (current_draw_buffer);
         }
       else
-        GE (ctx, glDisable (GL_DEPTH_TEST));
-      ctx->depth_test_enabled_cache = depth_state->test_enabled;
+        GE (driver, glDisable (GL_DEPTH_TEST));
+      cogl_context_egl_set_depth_test_enabled_cache (ctx_egl, depth_state->test_enabled);
     }
 
-  if (ctx->depth_test_function_cache != depth_state->test_function &&
+  if (cogl_context_egl_get_depth_test_function_cache (ctx_egl) != depth_state->test_function &&
       depth_state->test_enabled == TRUE)
     {
-      GE (ctx, glDepthFunc (depth_state->test_function));
-      ctx->depth_test_function_cache = depth_state->test_function;
+      GE (driver, glDepthFunc (depth_state->test_function));
+      cogl_context_egl_set_depth_test_function_cache (ctx_egl, depth_state->test_function);
     }
 
-  if (ctx->depth_writing_enabled_cache != depth_writing_enabled)
+  if (cogl_context_egl_get_depth_writing_enabled_cache (ctx_egl) != depth_writing_enabled)
     {
-      GE (ctx, glDepthMask (depth_writing_enabled ?
-                            GL_TRUE : GL_FALSE));
-      ctx->depth_writing_enabled_cache = depth_writing_enabled;
+      GE (driver, glDepthMask (depth_writing_enabled ?
+                               GL_TRUE : GL_FALSE));
+      cogl_context_egl_set_depth_writing_enabled_cache (ctx_egl, depth_writing_enabled);
     }
 
-  if ((ctx->depth_range_near_cache != depth_state->range_near ||
-       ctx->depth_range_far_cache != depth_state->range_far))
+  if ((cogl_context_egl_get_depth_range_near_cache (ctx_egl) != depth_state->range_near ||
+       cogl_context_egl_get_depth_range_far_cache (ctx_egl) != depth_state->range_far))
     {
-      if (ctx->driver_id == COGL_DRIVER_ID_GLES2)
-        GE (ctx, glDepthRangef (depth_state->range_near,
-                                depth_state->range_far));
+      CoglRenderer *renderer = cogl_context_get_renderer (ctx);
+
+      if (cogl_renderer_get_driver_id (renderer) == COGL_DRIVER_ID_GLES2)
+        GE (driver, glDepthRangef (depth_state->range_near,
+                                   depth_state->range_far));
       else
-        GE (ctx, glDepthRange (depth_state->range_near,
-                               depth_state->range_far));
+        GE (driver, glDepthRange (depth_state->range_near,
+                                  depth_state->range_far));
 
-      ctx->depth_range_near_cache = depth_state->range_near;
-      ctx->depth_range_far_cache = depth_state->range_far;
+      cogl_context_egl_set_depth_range_near_cache (ctx_egl, depth_state->range_near);
+      cogl_context_egl_set_depth_range_far_cache (ctx_egl, depth_state->range_far);
     }
 }
 
@@ -286,6 +274,7 @@ _cogl_pipeline_flush_color_blend_alpha_depth_state (
                                             gboolean      with_color_attrib)
 {
   CoglContext *ctx = pipeline->context;
+  CoglDriver *driver = cogl_context_get_driver (ctx);
 
   if (pipelines_difference & COGL_PIPELINE_STATE_BLEND)
     {
@@ -306,16 +295,16 @@ _cogl_pipeline_flush_color_blend_alpha_depth_state (
           float alpha = cogl_color_get_alpha (&blend_state->blend_constant);
 
 
-          GE (ctx, glBlendColor (red, green, blue, alpha));
+          GE (driver, glBlendColor (red, green, blue, alpha));
         }
 
-      GE (ctx, glBlendEquationSeparate (blend_state->blend_equation_rgb,
-                                        blend_state->blend_equation_alpha));
+      GE (driver, glBlendEquationSeparate (blend_state->blend_equation_rgb,
+                                           blend_state->blend_equation_alpha));
 
-      GE (ctx, glBlendFuncSeparate (blend_state->blend_src_factor_rgb,
-                                    blend_state->blend_dst_factor_rgb,
-                                    blend_state->blend_src_factor_alpha,
-                                    blend_state->blend_dst_factor_alpha));
+      GE (driver, glBlendFuncSeparate (blend_state->blend_src_factor_rgb,
+                                       blend_state->blend_dst_factor_rgb,
+                                       blend_state->blend_src_factor_alpha,
+                                       blend_state->blend_dst_factor_alpha));
     }
 
   if (pipelines_difference & COGL_PIPELINE_STATE_DEPTH)
@@ -335,12 +324,12 @@ _cogl_pipeline_flush_color_blend_alpha_depth_state (
         = &authority->big_state->cull_face_state;
 
       if (cull_face_state->mode == COGL_PIPELINE_CULL_FACE_MODE_NONE)
-        GE( ctx, glDisable (GL_CULL_FACE) );
+        GE (driver, glDisable (GL_CULL_FACE));
       else
         {
           gboolean invert_winding;
 
-          GE( ctx, glEnable (GL_CULL_FACE) );
+          GE (driver, glEnable (GL_CULL_FACE));
 
           switch (cull_face_state->mode)
             {
@@ -348,92 +337,44 @@ _cogl_pipeline_flush_color_blend_alpha_depth_state (
               g_assert_not_reached ();
 
             case COGL_PIPELINE_CULL_FACE_MODE_FRONT:
-              GE( ctx, glCullFace (GL_FRONT) );
+              GE (driver, glCullFace (GL_FRONT));
               break;
 
             case COGL_PIPELINE_CULL_FACE_MODE_BACK:
-              GE( ctx, glCullFace (GL_BACK) );
+              GE (driver, glCullFace (GL_BACK));
               break;
 
             case COGL_PIPELINE_CULL_FACE_MODE_BOTH:
-              GE( ctx, glCullFace (GL_FRONT_AND_BACK) );
+              GE (driver, glCullFace (GL_FRONT_AND_BACK));
               break;
             }
 
           invert_winding =
-            cogl_framebuffer_is_y_flipped (ctx->current_draw_buffer);
+            cogl_framebuffer_is_y_flipped (cogl_context_get_current_draw_buffer (ctx));
 
           switch (cull_face_state->front_winding)
             {
             case COGL_WINDING_CLOCKWISE:
-              GE( ctx, glFrontFace (invert_winding ? GL_CCW : GL_CW) );
+              GE (driver, glFrontFace (invert_winding ? GL_CCW : GL_CW));
               break;
 
             case COGL_WINDING_COUNTER_CLOCKWISE:
-              GE( ctx, glFrontFace (invert_winding ? GL_CW : GL_CCW) );
+              GE (driver, glFrontFace (invert_winding ? GL_CW : GL_CCW));
               break;
             }
         }
     }
 
-  if (pipeline->real_blend_enable != ctx->gl_blend_enable_cache)
+  if (pipeline->real_blend_enable != cogl_context_egl_get_gl_blend_enable_cache (COGL_CONTEXT_EGL (ctx)))
     {
       if (pipeline->real_blend_enable)
-        GE (ctx, glEnable (GL_BLEND));
+        GE (driver, glEnable (GL_BLEND));
       else
-        GE (ctx, glDisable (GL_BLEND));
+        GE (driver, glDisable (GL_BLEND));
       /* XXX: we shouldn't update any other blend state if blending
        * is disabled! */
-      ctx->gl_blend_enable_cache = pipeline->real_blend_enable;
+      cogl_context_egl_set_gl_blend_enable_cache (COGL_CONTEXT_EGL (ctx), pipeline->real_blend_enable);
     }
-}
-
-static int
-get_max_activateable_texture_units (CoglContext *ctx)
-{
-  if (G_UNLIKELY (ctx->max_activateable_texture_units == -1))
-    {
-      GLint values[3];
-      int n_values = 0;
-      int i;
-
-#ifdef HAVE_GL
-      if (ctx->driver_id != COGL_DRIVER_ID_GLES2)
-        {
-          /* GL_MAX_TEXTURE_COORDS defines the number of texture coordinates
-           * that can be uploaded (but doesn't necessarily relate to how many
-           * texture images can be sampled) */
-          GE (ctx, glGetIntegerv (GL_MAX_TEXTURE_COORDS, values + n_values++));
-
-          GE (ctx, glGetIntegerv (GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS,
-                                  values + n_values++));
-        }
-#endif /* HAVE_GL */
-
-#ifdef HAVE_GLES2
-      if (ctx->driver_id == COGL_DRIVER_ID_GLES2)
-        {
-          GE (ctx, glGetIntegerv (GL_MAX_VERTEX_ATTRIBS, values + n_values));
-          /* Two of the vertex attribs need to be used for the position
-             and color */
-          values[n_values++] -= 2;
-
-          GE (ctx, glGetIntegerv (GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS,
-                                  values + n_values++));
-        }
-#endif
-
-      g_assert (n_values <= G_N_ELEMENTS (values) &&
-                n_values > 0);
-
-      /* Use the maximum value */
-      ctx->max_activateable_texture_units = values[0];
-      for (i = 1; i < n_values; i++)
-        ctx->max_activateable_texture_units =
-          MAX (values[i], ctx->max_activateable_texture_units);
-    }
-
-  return ctx->max_activateable_texture_units;
 }
 
 typedef struct
@@ -443,10 +384,14 @@ typedef struct
 } CoglPipelineFlushLayerState;
 
 static gboolean
-flush_layers_common_gl_state_cb (CoglPipelineLayer *layer, void *user_data)
+flush_layers_common_gl_state_cb (CoglPipelineLayer *layer,
+                                 void              *user_data)
 {
   CoglPipelineFlushLayerState *flush_state = user_data;
   CoglContext *ctx = layer->owner->context;
+  CoglDriver *driver = cogl_context_get_driver (ctx);
+  GLint max_activateable_texture_units =
+    cogl_driver_gl_get_max_activateable_texture_units (COGL_DRIVER_GL (driver));
   int unit_index = flush_state->i;
   CoglTextureUnit *unit = _cogl_get_texture_unit (ctx, unit_index);
   unsigned long layers_difference =
@@ -455,7 +400,7 @@ flush_layers_common_gl_state_cb (CoglPipelineLayer *layer, void *user_data)
   /* There may not be enough texture units so we can bail out if
    * that's the case...
    */
-  if (G_UNLIKELY (unit_index >= get_max_activateable_texture_units (ctx)))
+  if (G_UNLIKELY (unit_index >= max_activateable_texture_units))
     {
       static gboolean shown_warning = FALSE;
 
@@ -475,7 +420,7 @@ flush_layers_common_gl_state_cb (CoglPipelineLayer *layer, void *user_data)
       GLenum gl_target;
 
       if (texture == NULL)
-        texture = ctx->default_gl_texture_2d_tex;
+        texture = cogl_context_get_default_2d_texture (ctx);
 
       cogl_texture_get_gl_texture (texture,
                                    &gl_texture,
@@ -495,7 +440,7 @@ flush_layers_common_gl_state_cb (CoglPipelineLayer *layer, void *user_data)
        * _cogl_pipeline_flush_gl_state().
        *
        * NB: we get notified whenever glDeleteTextures is used (see
-       * _cogl_delete_gl_texture()) where we invalidate
+       * cogl_texture_2d_gl_dispose()) where we invalidate
        * unit->gl_texture references to deleted textures so it's safe
        * to compare unit->gl_texture with gl_texture.  (Without the
        * hook it would be possible to delete a GL texture and create a
@@ -513,7 +458,7 @@ flush_layers_common_gl_state_cb (CoglPipelineLayer *layer, void *user_data)
           if (unit_index == 1)
             unit->dirty_gl_texture = TRUE;
           else
-            GE (ctx, glBindTexture (gl_target, gl_texture));
+            GE (driver, glBindTexture (gl_target, gl_texture));
           unit->gl_texture = gl_texture;
           unit->gl_target = gl_target;
         }
@@ -526,13 +471,13 @@ flush_layers_common_gl_state_cb (CoglPipelineLayer *layer, void *user_data)
     }
 
   if ((layers_difference & COGL_PIPELINE_LAYER_STATE_SAMPLER) &&
-      _cogl_has_private_feature (ctx, COGL_PRIVATE_FEATURE_SAMPLER_OBJECTS))
+      cogl_driver_has_feature (driver, COGL_FEATURE_ID_SAMPLER_OBJECTS))
     {
       const CoglSamplerCacheEntry *sampler_state;
 
       sampler_state = _cogl_pipeline_layer_get_sampler_state (layer);
 
-      GE( ctx, glBindSampler (unit_index, sampler_state->sampler_object) );
+      GE (driver, glBindSampler (unit_index, sampler_state->sampler_object));
     }
 
   g_object_ref (layer);
@@ -624,7 +569,8 @@ _cogl_pipeline_layer_forward_wrap_modes (CoglPipelineLayer *layer,
 static void
 foreach_texture_unit_update_filter_and_wrap_modes (CoglContext *ctx)
 {
-  CoglDriverGL *driver_gl = COGL_DRIVER_GL (ctx->driver);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
+  CoglDriverGL *driver_gl = COGL_DRIVER_GL (driver);
   CoglDriverGLPrivate *priv = cogl_driver_gl_get_private (driver_gl);
   int i;
 
@@ -695,12 +641,9 @@ compare_layer_differences_cb (CoglPipelineLayer *layer, void *user_data)
 typedef struct
 {
   CoglFramebuffer *framebuffer;
-  const CoglPipelineVertend *vertend;
-  const CoglPipelineFragend *fragend;
   CoglPipeline *pipeline;
   unsigned long *layer_differences;
   gboolean error_adding_layer;
-  gboolean added_layer;
 } CoglPipelineAddLayerState;
 
 static gboolean
@@ -708,18 +651,15 @@ vertend_add_layer_cb (CoglPipelineLayer *layer,
                       void *user_data)
 {
   CoglPipelineAddLayerState *state = user_data;
-  const CoglPipelineVertend *vertend = state->vertend;
   CoglPipeline *pipeline = state->pipeline;
   int unit_index = _cogl_pipeline_layer_get_unit_index (layer);
 
   /* Either generate per layer code snippets or setup the
    * fixed function glTexEnv for each layer... */
-  if (G_LIKELY (vertend->add_layer (pipeline,
-                                    layer,
-                                    state->layer_differences[unit_index],
-                                    state->framebuffer)))
-    state->added_layer = TRUE;
-  else
+  if (!G_LIKELY (cogl_pipeline_vertend_glsl_add_layer (pipeline,
+                                                       layer,
+                                                       state->layer_differences[unit_index],
+                                                       state->framebuffer)))
     {
       state->error_adding_layer = TRUE;
       return FALSE;
@@ -733,17 +673,14 @@ fragend_add_layer_cb (CoglPipelineLayer *layer,
                       void *user_data)
 {
   CoglPipelineAddLayerState *state = user_data;
-  const CoglPipelineFragend *fragend = state->fragend;
   CoglPipeline *pipeline = state->pipeline;
   int unit_index = _cogl_pipeline_layer_get_unit_index (layer);
 
   /* Either generate per layer code snippets or setup the
    * fixed function glTexEnv for each layer... */
-  if (G_LIKELY (fragend->add_layer (pipeline,
-                                    layer,
-                                    state->layer_differences[unit_index])))
-    state->added_layer = TRUE;
-  else
+  if (!G_LIKELY (cogl_pipeline_fragend_glsl_add_layer (pipeline,
+                                                       layer,
+                                                       state->layer_differences[unit_index])))
     {
       state->error_adding_layer = TRUE;
       return FALSE;
@@ -809,12 +746,12 @@ _cogl_pipeline_flush_gl_state (CoglContext *ctx,
                                gboolean with_color_attrib,
                                gboolean unknown_color_alpha)
 {
-  CoglPipeline *current_pipeline = ctx->current_pipeline;
+  CoglPipeline *current_pipeline = cogl_context_get_current_pipeline (ctx);
+  CoglDriver *driver = cogl_context_get_driver (ctx);
   unsigned long pipelines_difference;
   int n_layers;
   unsigned long *layer_differences;
   CoglTextureUnit *unit1;
-  const CoglPipelineProgend *progend;
 
   COGL_STATIC_TIMER (pipeline_flush_timer,
                      "Mainloop", /* parent */
@@ -827,9 +764,9 @@ _cogl_pipeline_flush_gl_state (CoglContext *ctx,
   /* Bail out asap if we've been asked to re-flush the already current
    * pipeline and we can see the pipeline hasn't changed */
   if (current_pipeline == pipeline &&
-      ctx->current_pipeline_age == pipeline->age &&
-      ctx->current_pipeline_with_color_attrib == with_color_attrib &&
-      ctx->current_pipeline_unknown_color_alpha == unknown_color_alpha)
+      cogl_context_get_current_pipeline_age (ctx) == pipeline->age &&
+      cogl_context_get_current_pipeline_with_color_attrib (ctx) == with_color_attrib &&
+      cogl_context_get_current_pipeline_unknown_color_alpha (ctx) == unknown_color_alpha)
     goto done;
   else
     {
@@ -844,7 +781,7 @@ _cogl_pipeline_flush_gl_state (CoglContext *ctx,
 
       if (current_pipeline == pipeline)
         {
-          pipelines_difference = ctx->current_pipeline_changes_since_flush;
+          pipelines_difference = cogl_context_get_current_pipeline_changes_since_flush (ctx);
 
           if (pipelines_difference & COGL_PIPELINE_STATE_AFFECTS_BLENDING ||
               pipeline->unknown_color_alpha != unknown_color_alpha)
@@ -860,13 +797,13 @@ _cogl_pipeline_flush_gl_state (CoglContext *ctx,
         }
       else if (current_pipeline)
         {
-          pipelines_difference = ctx->current_pipeline_changes_since_flush;
+          pipelines_difference = cogl_context_get_current_pipeline_changes_since_flush (ctx);
 
           _cogl_pipeline_update_real_blend_enable (pipeline,
                                                    unknown_color_alpha);
 
           pipelines_difference |=
-            _cogl_pipeline_compare_differences (ctx->current_pipeline,
+            _cogl_pipeline_compare_differences (current_pipeline,
                                                 pipeline);
         }
       else
@@ -930,11 +867,7 @@ _cogl_pipeline_flush_gl_state (CoglContext *ctx,
 
   do
     {
-      const CoglPipelineVertend *vertend;
-      const CoglPipelineFragend *fragend;
       CoglPipelineAddLayerState state;
-
-      progend = _cogl_pipeline_progend;
 
       if (G_UNLIKELY (COGL_DEBUG_ENABLED (COGL_DEBUG_SHOW_SOURCE)))
         {
@@ -945,21 +878,17 @@ _cogl_pipeline_flush_gl_state (CoglContext *ctx,
                      pipeline->name ? pipeline->name : "N\\A");
         }
 
-      if (G_UNLIKELY (!progend->start (pipeline)))
+      if (G_UNLIKELY (!cogl_pipeline_progend_glsl_start (pipeline)))
         continue;
 
-      vertend = _cogl_pipeline_vertend;
-
-      vertend->start (pipeline,
-                      n_layers,
-                      pipelines_difference);
+      cogl_pipeline_vertend_glsl_start (pipeline,
+                                        n_layers,
+                                        pipelines_difference);
 
       state.framebuffer = framebuffer;
-      state.vertend = vertend;
       state.pipeline = pipeline;
       state.layer_differences = layer_differences;
       state.error_adding_layer = FALSE;
-      state.added_layer = FALSE;
 
       _cogl_pipeline_foreach_layer_internal (pipeline,
                                              vertend_add_layer_cb,
@@ -968,7 +897,7 @@ _cogl_pipeline_flush_gl_state (CoglContext *ctx,
       if (G_UNLIKELY (state.error_adding_layer))
         continue;
 
-      if (G_UNLIKELY (!vertend->end (pipeline, pipelines_difference)))
+      if (G_UNLIKELY (!cogl_pipeline_vertend_glsl_end (pipeline, pipelines_difference)))
         continue;
 
       /* Now prepare the fragment processing state (fragend)
@@ -978,12 +907,9 @@ _cogl_pipeline_flush_gl_state (CoglContext *ctx,
        * ctx->codegen_source_buffer as a scratch buffer.
        */
 
-      fragend = _cogl_pipeline_fragend;
-      state.fragend = fragend;
-
-      fragend->start (pipeline,
-                      n_layers,
-                      pipelines_difference);
+      cogl_pipeline_fragend_glsl_start (pipeline,
+                                        n_layers,
+                                        pipelines_difference);
 
       _cogl_pipeline_foreach_layer_internal (pipeline,
                                              fragend_add_layer_cb,
@@ -992,11 +918,10 @@ _cogl_pipeline_flush_gl_state (CoglContext *ctx,
       if (G_UNLIKELY (state.error_adding_layer))
         continue;
 
-      if (G_UNLIKELY (!fragend->end (pipeline, pipelines_difference)))
+      if (G_UNLIKELY (!cogl_pipeline_fragend_glsl_end (pipeline, pipelines_difference)))
         continue;
 
-      if (progend->end)
-        progend->end (pipeline, pipelines_difference);
+      cogl_pipeline_progend_glsl_end (pipeline, pipelines_difference);
       break;
     }
   while (0);
@@ -1009,18 +934,13 @@ _cogl_pipeline_flush_gl_state (CoglContext *ctx,
    * XXX: The issue should largely go away when we switch to using
    * weak pipelines for overrides.
    */
-  g_object_ref (pipeline);
-  if (ctx->current_pipeline != NULL)
-    g_object_unref (ctx->current_pipeline);
-  ctx->current_pipeline = pipeline;
-  ctx->current_pipeline_changes_since_flush = 0;
-  ctx->current_pipeline_with_color_attrib = with_color_attrib;
-  ctx->current_pipeline_unknown_color_alpha = unknown_color_alpha;
-  ctx->current_pipeline_age = pipeline->age;
+  cogl_context_set_current_pipeline (ctx, pipeline);
+  cogl_context_set_current_pipeline_changes_since_flush (ctx, 0);
+  cogl_context_set_current_pipeline_with_color_attrib (ctx, with_color_attrib);
+  cogl_context_set_current_pipeline_unknown_color_alpha (ctx, unknown_color_alpha);
+  cogl_context_set_current_pipeline_age (ctx, pipeline->age);
 
 done:
-
-  progend = _cogl_pipeline_progend;
 
   /* We can't assume the color will be retained between flushes when
    * using the glsl progend because the generic attribute values are
@@ -1036,7 +956,7 @@ done:
       attribute =
         _cogl_pipeline_progend_glsl_get_attrib_location (pipeline, name_index);
       if (attribute != -1)
-        GE (ctx,
+        GE (driver,
             glVertexAttrib4f (attribute,
                               cogl_color_get_red (&authority->color),
                               cogl_color_get_green (&authority->color),
@@ -1047,12 +967,11 @@ done:
   /* Give the progend a chance to update any uniforms that might not
    * depend on the pipeline state. This is used on GLES2 to update the
    * matrices */
-  if (progend->pre_paint)
-    progend->pre_paint (pipeline, framebuffer);
+  cogl_pipeline_progend_glsl_pre_paint (pipeline, framebuffer);
 
   /* Handle the fact that OpenGL associates texture filter and wrap
    * modes with the texture objects not the texture units... */
-  if (!_cogl_has_private_feature (ctx, COGL_PRIVATE_FEATURE_SAMPLER_OBJECTS))
+  if (!cogl_driver_has_feature (driver, COGL_FEATURE_ID_SAMPLER_OBJECTS))
     foreach_texture_unit_update_filter_and_wrap_modes (ctx);
 
   /* If this pipeline has more than one layer then we always need
@@ -1067,7 +986,7 @@ done:
   if (cogl_pipeline_get_n_layers (pipeline) > 1 && unit1->dirty_gl_texture)
     {
       _cogl_set_active_texture_unit (ctx, 1);
-      GE (ctx, glBindTexture (unit1->gl_target, unit1->gl_texture));
+      GE (driver, glBindTexture (unit1->gl_target, unit1->gl_texture));
       unit1->dirty_gl_texture = FALSE;
     }
 

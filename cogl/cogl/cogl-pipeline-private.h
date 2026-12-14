@@ -57,7 +57,6 @@ typedef enum
   COGL_PIPELINE_STATE_ALPHA_FUNC_INDEX,
   COGL_PIPELINE_STATE_ALPHA_FUNC_REFERENCE_INDEX,
   COGL_PIPELINE_STATE_BLEND_INDEX,
-  COGL_PIPELINE_STATE_USER_SHADER_INDEX,
   COGL_PIPELINE_STATE_DEPTH_INDEX,
   COGL_PIPELINE_STATE_NON_ZERO_POINT_SIZE_INDEX,
   COGL_PIPELINE_STATE_POINT_SIZE_INDEX,
@@ -98,8 +97,6 @@ typedef enum _CoglPipelineState
     1L<<COGL_PIPELINE_STATE_ALPHA_FUNC_REFERENCE_INDEX,
   COGL_PIPELINE_STATE_BLEND =
     1L<<COGL_PIPELINE_STATE_BLEND_INDEX,
-  COGL_PIPELINE_STATE_USER_SHADER =
-    1L<<COGL_PIPELINE_STATE_USER_SHADER_INDEX,
   COGL_PIPELINE_STATE_DEPTH =
     1L<<COGL_PIPELINE_STATE_DEPTH_INDEX,
   COGL_PIPELINE_STATE_NON_ZERO_POINT_SIZE =
@@ -137,7 +134,6 @@ typedef enum _CoglPipelineState
   (COGL_PIPELINE_STATE_COLOR | \
    COGL_PIPELINE_STATE_LAYERS | \
    COGL_PIPELINE_STATE_BLEND | \
-   COGL_PIPELINE_STATE_USER_SHADER | \
    COGL_PIPELINE_STATE_VERTEX_SNIPPETS | \
    COGL_PIPELINE_STATE_FRAGMENT_SNIPPETS)
 
@@ -145,7 +141,6 @@ typedef enum _CoglPipelineState
   (COGL_PIPELINE_STATE_ALPHA_FUNC | \
    COGL_PIPELINE_STATE_ALPHA_FUNC_REFERENCE | \
    COGL_PIPELINE_STATE_BLEND | \
-   COGL_PIPELINE_STATE_USER_SHADER | \
    COGL_PIPELINE_STATE_DEPTH | \
    COGL_PIPELINE_STATE_NON_ZERO_POINT_SIZE | \
    COGL_PIPELINE_STATE_POINT_SIZE | \
@@ -207,7 +202,6 @@ typedef struct
 {
   CoglPipelineAlphaFuncState alpha_state;
   CoglPipelineBlendState blend_state;
-  CoglProgram *user_program;
   CoglDepthState depth_state;
   float point_size;
   unsigned int non_zero_point_size : 1;
@@ -217,12 +211,6 @@ typedef struct
   CoglPipelineSnippetList vertex_snippets;
   CoglPipelineSnippetList fragment_snippets;
 } CoglPipelineBigState;
-
-typedef struct
-{
-  CoglPipeline *owner;
-  CoglPipelineLayer *layer;
-} CoglPipelineLayerCacheEntry;
 
 typedef struct _CoglPipelineHashState
 {
@@ -382,66 +370,6 @@ struct _CoglPipeline
   const char *name;
 };
 
-typedef struct _CoglPipelineFragend
-{
-  void (*start) (CoglPipeline *pipeline,
-                 int n_layers,
-                 unsigned long pipelines_difference);
-  gboolean (*add_layer) (CoglPipeline *pipeline,
-                         CoglPipelineLayer *layer,
-                         unsigned long layers_difference);
-  gboolean (*end) (CoglPipeline *pipeline,
-                   unsigned long pipelines_difference);
-
-  void (*pipeline_pre_change_notify) (CoglPipeline *pipeline,
-                                      CoglPipelineState change,
-                                      const CoglColor *new_color);
-  void (*layer_pre_change_notify) (CoglPipeline *owner,
-                                   CoglPipelineLayer *layer,
-                                   CoglPipelineLayerState change);
-} CoglPipelineFragend;
-
-typedef struct _CoglPipelineVertend
-{
-  void (*start) (CoglPipeline *pipeline,
-                 int n_layers,
-                 unsigned long pipelines_difference);
-  gboolean (*add_layer) (CoglPipeline *pipeline,
-                         CoglPipelineLayer *layer,
-                         unsigned long layers_difference,
-                         CoglFramebuffer *framebuffer);
-  gboolean (*end) (CoglPipeline *pipeline,
-                   unsigned long pipelines_difference);
-
-  void (*pipeline_pre_change_notify) (CoglPipeline *pipeline,
-                                      CoglPipelineState change,
-                                      const CoglColor *new_color);
-  void (*layer_pre_change_notify) (CoglPipeline *owner,
-                                   CoglPipelineLayer *layer,
-                                   CoglPipelineLayerState change);
-} CoglPipelineVertend;
-
-typedef struct
-{
-  gboolean (*start) (CoglPipeline *pipeline);
-  void (*end) (CoglPipeline *pipeline,
-               unsigned long pipelines_difference);
-  void (*pipeline_pre_change_notify) (CoglPipeline *pipeline,
-                                      CoglPipelineState change,
-                                      const CoglColor *new_color);
-  void (*layer_pre_change_notify) (CoglPipeline *owner,
-                                   CoglPipelineLayer *layer,
-                                   CoglPipelineLayerState change);
-  /* This is called after all of the other functions whenever the
-     pipeline is flushed, even if the pipeline hasn't changed since
-     the last flush */
-  void (* pre_paint) (CoglPipeline *pipeline, CoglFramebuffer *framebuffer);
-} CoglPipelineProgend;
-
-extern const CoglPipelineFragend *_cogl_pipeline_fragend;
-extern const CoglPipelineVertend *_cogl_pipeline_vertend;
-extern const CoglPipelineProgend *_cogl_pipeline_progend;
-
 void
 _cogl_pipeline_init_default_pipeline (CoglContext *ctx);
 
@@ -527,15 +455,12 @@ _cogl_pipeline_pre_paint_for_layer (CoglPipeline *pipeline,
  *      textures where you will need to point to each of the texture slices in
  *      turn when drawing your geometry.  Passing a value of 0 is the same as
  *      not passing the option at all.
- * @COGL_PIPELINE_FLUSH_SKIP_GL_COLOR: When flushing the GL state for the
- *      pipeline don't call glColor.
  */
 typedef enum _CoglPipelineFlushFlag
 {
   COGL_PIPELINE_FLUSH_FALLBACK_MASK       = 1L<<0,
   COGL_PIPELINE_FLUSH_DISABLE_MASK        = 1L<<1,
   COGL_PIPELINE_FLUSH_LAYER0_OVERRIDE     = 1L<<2,
-  COGL_PIPELINE_FLUSH_SKIP_GL_COLOR       = 1L<<3
 } CoglPipelineFlushFlag;
 
 /*
@@ -732,9 +657,6 @@ _cogl_pipeline_set_static_breadcrumb (CoglPipeline *pipeline,
                                       const char *breadcrumb);
 #endif
 
-unsigned long
-_cogl_pipeline_get_age (CoglPipeline *pipeline);
-
 void
 _cogl_pipeline_add_layer_difference (CoglPipeline *pipeline,
                                      CoglPipelineLayer *layer,
@@ -774,10 +696,6 @@ _cogl_pipeline_foreach_layer_internal (CoglPipeline *pipeline,
 gboolean
 _cogl_pipeline_layer_numbers_equal (CoglPipeline *pipeline0,
                                     CoglPipeline *pipeline1);
-
-gboolean
-_cogl_pipeline_layer_and_unit_numbers_equal (CoglPipeline *pipeline0,
-                                             CoglPipeline *pipeline1);
 
 void
 _cogl_pipeline_init_state_hash_functions (void);

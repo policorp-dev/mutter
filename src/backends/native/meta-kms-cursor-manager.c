@@ -34,6 +34,7 @@ typedef struct _MetaKmsCursorManagerImpl
 
   MetaKmsCursorQueryInImpl cursor_query_in_impl_func;
   gpointer cursor_query_in_impl_func_user_data;
+  GDestroyNotify cursor_query_in_impl_func_user_data_free;
 
   MetaKmsUpdateFilter *update_filter;
 } MetaKmsCursorManagerImpl;
@@ -41,8 +42,6 @@ typedef struct _MetaKmsCursorManagerImpl
 typedef struct _CrtcStateImpl
 {
   gatomicrefcount ref_count;
-
-  MetaKmsCursorManagerImpl *cursor_manager_impl;
 
   MetaKmsCrtc *crtc;
   MetaKmsPlane *cursor_plane;
@@ -53,10 +52,8 @@ typedef struct _CrtcStateImpl
   graphene_point_t hotspot;
 
   gboolean cursor_invalidated;
-  gboolean force_update;
   gboolean has_cursor;
 
-  graphene_point_t pending_hotspot;
   MetaDrmBuffer *pending_buffer;
   MetaDrmBuffer *active_buffer;
   MetaDrmBuffer *presenting_buffer;
@@ -107,7 +104,6 @@ crtc_state_impl_new (MetaKmsCursorManagerImpl *cursor_manager_impl,
 
   crtc_state_impl = g_new0 (CrtcStateImpl, 1);
   g_atomic_ref_count_init (&crtc_state_impl->ref_count);
-  crtc_state_impl->cursor_manager_impl = cursor_manager_impl;
   crtc_state_impl->crtc = crtc;
   crtc_state_impl->cursor_plane = cursor_plane;
   crtc_state_impl->layout = layout;
@@ -491,7 +487,7 @@ update_filter_cb (MetaKmsImpl       *impl,
       if (old_buffers)
         {
           meta_thread_queue_callback (meta_thread_impl_get_thread (thread_impl),
-                                      g_main_context_default (),
+                                      NULL,
                                       NULL,
                                       old_buffers,
                                       (GDestroyNotify) free_old_buffers);
@@ -507,7 +503,7 @@ update_filter_cb (MetaKmsImpl       *impl,
       if (old_buffer)
         {
           meta_thread_queue_callback (meta_thread_impl_get_thread (thread_impl),
-                                      g_main_context_default (),
+                                      NULL,
                                       NULL,
                                       old_buffer, g_object_unref);
         }
@@ -560,6 +556,14 @@ finalize_in_impl (MetaThreadImpl  *thread_impl,
   if (cursor_manager_impl)
     {
       GPtrArray *crtc_states;
+
+      if (cursor_manager_impl->cursor_query_in_impl_func_user_data &&
+          cursor_manager_impl->cursor_query_in_impl_func_user_data_free)
+        {
+          GDestroyNotify free_func =
+            cursor_manager_impl->cursor_query_in_impl_func_user_data_free;
+          free_func (cursor_manager_impl->cursor_query_in_impl_func_user_data);
+        }
 
       meta_kms_impl_remove_update_filter (impl,
                                           cursor_manager_impl->update_filter);
@@ -618,6 +622,7 @@ typedef struct
 {
   MetaKmsCursorQueryInImpl func;
   gpointer user_data;
+  GDestroyNotify free_func;
 } SetQueryFuncData;
 
 static gpointer
@@ -629,8 +634,17 @@ set_query_func_in_impl (MetaThreadImpl  *thread_impl,
   MetaKmsCursorManagerImpl *cursor_manager_impl =
     ensure_cursor_manager_impl (META_KMS_IMPL (thread_impl));
 
+  if (cursor_manager_impl->cursor_query_in_impl_func_user_data &&
+      cursor_manager_impl->cursor_query_in_impl_func_user_data_free)
+    {
+      GDestroyNotify free_func =
+        cursor_manager_impl->cursor_query_in_impl_func_user_data_free;
+      free_func (cursor_manager_impl->cursor_query_in_impl_func_user_data);
+    }
+
   cursor_manager_impl->cursor_query_in_impl_func = data->func;
   cursor_manager_impl->cursor_query_in_impl_func_user_data = data->user_data;
+  cursor_manager_impl->cursor_query_in_impl_func_user_data_free = data->free_func;
 
   return NULL;
 }
@@ -638,13 +652,15 @@ set_query_func_in_impl (MetaThreadImpl  *thread_impl,
 void
 meta_kms_cursor_manager_set_query_func (MetaKmsCursorManager     *cursor_manager,
                                         MetaKmsCursorQueryInImpl  func,
-                                        gpointer                  user_data)
+                                        gpointer                  user_data,
+                                        GDestroyNotify            free_func)
 {
   SetQueryFuncData *data;
 
   data = g_new0 (SetQueryFuncData, 1);
   data->func = func;
   data->user_data = user_data;
+  data->free_func = free_func;
 
   meta_thread_post_impl_task (META_THREAD (cursor_manager->kms),
                               set_query_func_in_impl,

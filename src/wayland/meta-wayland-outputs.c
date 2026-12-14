@@ -26,9 +26,10 @@
 
 #include <string.h>
 
-#include "backends/meta-logical-monitor.h"
-#include "backends/meta-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
+#include "backends/meta-monitor-private.h"
 #include "backends/meta-monitor-manager-private.h"
+#include "mtk/mtk.h"
 #include "wayland/meta-wayland-private.h"
 
 #ifdef HAVE_XWAYLAND
@@ -62,13 +63,16 @@ struct _MetaWaylandOutput
 
   /* Protocol state */
   MtkRectangle layout;
-  MetaSubpixelOrder subpixel_order;
   MtkMonitorTransform transform;
   MetaMonitorMode *mode;
   MetaMonitorMode *preferred_mode;
   float scale;
 
   MetaMonitor *monitor;
+
+#ifdef HAVE_XWAYLAND
+  int xwayland_scale;
+#endif
 };
 
 G_DEFINE_TYPE (MetaWaylandOutput, meta_wayland_output, G_TYPE_OBJECT)
@@ -180,6 +184,24 @@ is_xwayland_resource (MetaWaylandOutput  *wayland_output,
 }
 #endif
 
+static gboolean
+xwayland_scale_changed (MetaWaylandOutput  *wayland_output,
+                        struct wl_resource *resource)
+{
+#ifdef HAVE_XWAYLAND
+  if (is_xwayland_resource (wayland_output, resource))
+    {
+      MetaXWaylandManager *xwayland_manager =
+        &wayland_output->compositor->xwayland_manager;
+
+      return wayland_output->xwayland_scale !=
+             meta_xwayland_get_effective_scale (xwayland_manager);
+    }
+#endif
+
+  return FALSE;
+}
+
 static void
 maybe_scale_for_xwayland (MetaWaylandOutput  *wayland_output,
                           struct wl_resource *resource,
@@ -262,7 +284,8 @@ send_output_events (struct wl_resource *resource,
 
   if (need_all_events ||
       old_layout.x != layout.x || old_layout.y != layout.y ||
-      old_transform != transform)
+      old_transform != transform ||
+      xwayland_scale_changed (wayland_output, resource))
     {
       const char *vendor;
       const char *product;
@@ -400,6 +423,21 @@ bind_output (struct wl_client *client,
 }
 
 static void
+meta_wayland_output_update_xwayland_effective_scale (MetaWaylandOutput *wayland_output)
+{
+#ifdef HAVE_XWAYLAND
+  MetaXWaylandManager *xwayland_manager =
+    &wayland_output->compositor->xwayland_manager;
+
+  if (xwayland_manager->compositor)
+    {
+      wayland_output->xwayland_scale =
+        meta_xwayland_get_effective_scale (xwayland_manager);
+    }
+#endif
+}
+
+static void
 meta_wayland_output_set_monitor (MetaWaylandOutput *wayland_output,
                                  MetaMonitor       *monitor)
 {
@@ -409,12 +447,13 @@ meta_wayland_output_set_monitor (MetaWaylandOutput *wayland_output,
 
   logical_monitor = meta_monitor_get_logical_monitor (monitor);
   wayland_output->layout = meta_logical_monitor_get_layout (logical_monitor);
-  wayland_output->subpixel_order = meta_monitor_get_subpixel_order (monitor);
   wayland_output->transform =
     meta_logical_monitor_get_transform (logical_monitor);
-  wayland_output->mode = meta_monitor_get_current_mode (monitor);
-  wayland_output->preferred_mode = meta_monitor_get_preferred_mode (monitor);
+  g_set_object (&wayland_output->mode, meta_monitor_get_current_mode (monitor));
+  g_set_object (&wayland_output->preferred_mode,
+                meta_monitor_get_preferred_mode (monitor));
   wayland_output->scale = meta_logical_monitor_get_scale (logical_monitor);
+  meta_wayland_output_update_xwayland_effective_scale (wayland_output);
 }
 
 static void
@@ -476,7 +515,6 @@ meta_wayland_output_new (MetaWaylandCompositor *compositor,
                                              &wl_output_interface,
                                              META_WL_OUTPUT_VERSION,
                                              wayland_output, bind_output);
-  meta_wayland_compositor_flush_clients (compositor);
   meta_wayland_output_set_monitor (wayland_output, monitor);
 
   return wayland_output;
@@ -495,8 +533,7 @@ make_output_resources_inert (MetaWaylandOutput *wayland_output)
 
       wl_resource_set_user_data (output_resource, NULL);
     }
-  g_list_free (wayland_output->resources);
-  wayland_output->resources = NULL;
+  g_clear_list (&wayland_output->resources, NULL);
 
   for (l = wayland_output->xdg_output_resources; l; l = l->next)
     {
@@ -504,8 +541,7 @@ make_output_resources_inert (MetaWaylandOutput *wayland_output)
 
       wl_resource_set_user_data (xdg_output_resource, NULL);
     }
-  g_list_free (wayland_output->xdg_output_resources);
-  wayland_output->xdg_output_resources = NULL;
+  g_clear_list (&wayland_output->xdg_output_resources, NULL);
 }
 
 static void
@@ -527,11 +563,12 @@ delayed_destroy_outputs (gpointer data)
   g_hash_table_destroy (data);
 }
 
-static GHashTable *
+static void
 meta_wayland_compositor_update_outputs (MetaWaylandCompositor *compositor,
                                         MetaMonitorManager    *monitor_manager)
 {
-  GHashTable *new_table;
+  g_autoptr (GHashTable) new_table = NULL;
+  g_autoptr (GHashTable) old_table = NULL;
   GList *monitors, *l;
 
   monitors = meta_monitor_manager_get_monitors (monitor_manager);
@@ -539,6 +576,7 @@ meta_wayland_compositor_update_outputs (MetaWaylandCompositor *compositor,
                                      (GEqualFunc) meta_monitor_spec_equals,
                                      (GDestroyNotify) meta_monitor_spec_free,
                                      g_object_unref);
+  old_table = g_steal_pointer (&compositor->outputs);
 
   for (l = monitors; l; l = l->next)
     {
@@ -550,8 +588,8 @@ meta_wayland_compositor_update_outputs (MetaWaylandCompositor *compositor,
       if (!meta_monitor_is_active (monitor))
         continue;
 
-      if (!compositor->outputs ||
-          !g_hash_table_steal_extended (compositor->outputs, lookup_monitor_spec,
+      if (!old_table ||
+          !g_hash_table_steal_extended (old_table, lookup_monitor_spec,
                                         (gpointer *) &monitor_spec,
                                         (gpointer *) &wayland_output))
         {
@@ -565,20 +603,21 @@ meta_wayland_compositor_update_outputs (MetaWaylandCompositor *compositor,
                            g_steal_pointer (&wayland_output));
     }
 
-  if (compositor->outputs)
-    {
-      g_hash_table_foreach (compositor->outputs, make_output_inert, NULL);
-      g_timeout_add_seconds_once (10, delayed_destroy_outputs, compositor->outputs);
-    }
+  compositor->outputs = g_steal_pointer (&new_table);
 
-  return new_table;
+  if (old_table)
+    {
+      g_hash_table_foreach (old_table, make_output_inert, NULL);
+      mtk_timeout_add_seconds_once (10, delayed_destroy_outputs,
+                                    g_steal_pointer (&old_table));
+    }
 }
 
 static void
-on_monitors_changed (MetaMonitorManager    *monitors,
-                     MetaWaylandCompositor *compositor)
+on_monitors_changing (MetaMonitorManager    *monitors,
+                      MetaWaylandCompositor *compositor)
 {
-  compositor->outputs = meta_wayland_compositor_update_outputs (compositor, monitors);
+  meta_wayland_compositor_update_outputs (compositor, monitors);
 }
 
 static void
@@ -593,6 +632,9 @@ meta_wayland_output_finalize (GObject *object)
 
   g_warn_if_fail (!wayland_output->resources);
   g_warn_if_fail (!wayland_output->xdg_output_resources);
+
+  g_clear_object (&wayland_output->mode);
+  g_clear_object (&wayland_output->preferred_mode);
 
   wl_global_destroy (wayland_output->global);
 
@@ -665,7 +707,8 @@ send_xdg_output_events (struct wl_resource *resource,
   old_layout = wayland_output->layout;
 
   if (need_all_events ||
-      old_layout.x != layout.x || old_layout.y != layout.y)
+      old_layout.x != layout.x || old_layout.y != layout.y ||
+      xwayland_scale_changed (wayland_output, resource))
     {
       maybe_scale_for_xwayland (wayland_output, resource, &layout.x, &layout.y);
       zxdg_output_v1_send_logical_position (resource, layout.x, layout.y);
@@ -673,7 +716,8 @@ send_xdg_output_events (struct wl_resource *resource,
     }
 
   if (need_all_events ||
-      old_layout.width != layout.width || old_layout.height != layout.height)
+      old_layout.width != layout.width || old_layout.height != layout.height ||
+      xwayland_scale_changed (wayland_output, resource))
     {
       maybe_scale_for_xwayland (wayland_output, resource, &layout.width, &layout.height);
       zxdg_output_v1_send_logical_size (resource, layout.width, layout.height);
@@ -784,7 +828,7 @@ meta_wayland_outputs_finalize (MetaWaylandCompositor *compositor)
   MetaMonitorManager *monitor_manager =
     meta_backend_get_monitor_manager (backend);
 
-  g_signal_handlers_disconnect_by_func (monitor_manager, on_monitors_changed,
+  g_signal_handlers_disconnect_by_func (monitor_manager, on_monitors_changing,
                                         compositor);
 
   g_hash_table_destroy (compositor->outputs);
@@ -798,11 +842,10 @@ meta_wayland_outputs_init (MetaWaylandCompositor *compositor)
   MetaMonitorManager *monitor_manager =
     meta_backend_get_monitor_manager (backend);
 
-  g_signal_connect (monitor_manager, "monitors-changed",
-                    G_CALLBACK (on_monitors_changed), compositor);
+  g_signal_connect_after (monitor_manager, "monitors-changing",
+                          G_CALLBACK (on_monitors_changing), compositor);
 
-  compositor->outputs =
-    meta_wayland_compositor_update_outputs (compositor, monitor_manager);
+  meta_wayland_compositor_update_outputs (compositor, monitor_manager);
 
   wl_global_create (compositor->wayland_display,
                     &zxdg_output_manager_v1_interface,

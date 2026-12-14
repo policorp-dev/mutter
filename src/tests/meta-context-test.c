@@ -18,7 +18,7 @@
 
 #include "config.h"
 
-#include "meta-test/meta-context-test.h"
+#include "tests/meta-context-test-private.h"
 
 #include <glib.h>
 #include <gio/gio.h>
@@ -37,9 +37,7 @@
 #include "wayland/meta-wayland.h"
 #include "wayland/meta-xwayland.h"
 
-#ifdef HAVE_NATIVE_BACKEND
 #include "backends/native/meta-backend-native.h"
-#endif
 
 enum
 {
@@ -57,6 +55,7 @@ typedef struct _MetaContextTestPrivate
   MetaContextTestFlag flags;
   MetaSessionManager *session_manager;
   CoglColor *background_color;
+  UMockdevTestbed *udev_testbed;
 } MetaContextTestPrivate;
 
 struct _MetaContextTestClass
@@ -100,6 +99,7 @@ meta_context_test_finalize (GObject *object)
 
   g_clear_pointer (&priv->background_color, cogl_color_free);
   g_clear_object (&priv->session_manager);
+  g_clear_object (&priv->udev_testbed);
 
   G_OBJECT_CLASS (meta_context_test_parent_class)->finalize (object);
 }
@@ -139,12 +139,6 @@ meta_context_test_configure (MetaContext   *context,
   return TRUE;
 }
 
-static MetaCompositorType
-meta_context_test_get_compositor_type (MetaContext *context)
-{
-  return META_COMPOSITOR_TYPE_WAYLAND;
-}
-
 static MetaX11DisplayPolicy
 meta_context_test_get_x11_display_policy (MetaContext *context)
 {
@@ -158,34 +152,6 @@ meta_context_test_get_x11_display_policy (MetaContext *context)
     return META_X11_DISPLAY_POLICY_ON_DEMAND;
 }
 
-static gboolean
-meta_context_test_is_replacing (MetaContext *context)
-{
-  return FALSE;
-}
-
-static gboolean
-meta_context_test_setup (MetaContext  *context,
-                         GError      **error)
-{
-  MetaBackend *backend;
-  MetaSettings *settings;
-
-  if (!META_CONTEXT_CLASS (meta_context_test_parent_class)->setup (context,
-                                                                   error))
-    return FALSE;
-
-  backend = meta_context_get_backend (context);
-  settings = meta_backend_get_settings (backend);
-  meta_settings_override_experimental_features (settings);
-  meta_settings_enable_experimental_feature (
-    settings,
-    META_EXPERIMENTAL_FEATURE_SCALE_MONITOR_FRAMEBUFFER);
-
-  return TRUE;
-}
-
-#ifdef HAVE_NATIVE_BACKEND
 static MetaBackend *
 create_headless_backend (MetaContext  *context,
                          GError      **error)
@@ -218,7 +184,6 @@ create_test_headless_backend (MetaContext  *context,
                          "mode", META_BACKEND_NATIVE_MODE_TEST_HEADLESS,
                          NULL);
 }
-#endif /* HAVE_NATIVE_BACKEND */
 
 static MetaBackend *
 meta_context_test_create_backend (MetaContext  *context,
@@ -230,14 +195,12 @@ meta_context_test_create_backend (MetaContext  *context,
 
   switch (priv->type)
     {
-#ifdef HAVE_NATIVE_BACKEND
     case META_CONTEXT_TEST_TYPE_HEADLESS:
       return create_headless_backend (context, error);
     case META_CONTEXT_TEST_TYPE_VKMS:
       return create_test_vkms_backend (context, error);
     case META_CONTEXT_TEST_TYPE_TEST:
       return create_test_headless_backend (context, error);
-#endif /* HAVE_NATIVE_BACKEND */
     }
 
   g_assert_not_reached ();
@@ -275,14 +238,6 @@ meta_context_test_get_session_manager (MetaContext *context)
   return priv->session_manager;
 }
 
-#ifdef HAVE_X11
-static gboolean
-meta_context_test_is_x11_sync (MetaContext *context)
-{
-  return !!g_getenv ("MUTTER_SYNC");
-}
-#endif
-
 static gboolean
 run_tests_idle (gpointer user_data)
 {
@@ -303,7 +258,7 @@ run_tests_idle (gpointer user_data)
 
   if (ret != 0)
     {
-      GError *error;
+      GError *error = NULL;
 
       error = g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
                            "One or more tests failed");
@@ -329,6 +284,7 @@ meta_context_test_run_tests (MetaContextTest  *context_test,
   MetaPluginManager *plugin_manager;
   MetaPlugin *plugin;
   g_autoptr (GError) error = NULL;
+  g_autoptr (MetaVirtualMonitor) virtual_monitor = NULL;
 
   if (!meta_context_setup (context, &error))
     {
@@ -368,6 +324,29 @@ meta_context_test_run_tests (MetaContextTest  *context_test,
   if (priv->flags & META_CONTEXT_TEST_FLAG_NO_ANIMATIONS)
     meta_test_shell_disable_animations (META_TEST_SHELL (plugin));
 
+  if (priv->flags & META_CONTEXT_TEST_FLAG_ADD_MONITOR)
+    {
+      MetaBackend *backend = meta_context_get_backend (context);
+      MetaMonitorManager *monitor_manager =
+        meta_backend_get_monitor_manager (backend);
+      g_autoptr (MetaVirtualMonitorInfo) info = NULL;
+
+      info = meta_virtual_monitor_info_new_simple (800, 600, 60.0f,
+                                                   "Test vendor",
+                                                   "Test monitor",
+                                                   "0x7357");
+      virtual_monitor =
+        meta_monitor_manager_create_virtual_monitor (monitor_manager,
+                                                     info,
+                                                     &error);
+      if (!virtual_monitor)
+        {
+          g_printerr ("Failed to create test monitor: %s", error->message);
+          return EXIT_FAILURE;
+        }
+      meta_monitor_manager_reload (monitor_manager);
+    }
+
   g_idle_add (run_tests_idle, context_test);
 
   meta_context_notify_ready (context);
@@ -395,6 +374,18 @@ meta_context_test_wait_for_x11_display (MetaContextTest *context_test)
 }
 
 /**
+ * meta_context_test_get_udev_testbed: (skip)
+ */
+UMockdevTestbed *
+meta_context_test_get_udev_testbed (MetaContextTest *context_test)
+{
+  MetaContextTestPrivate *priv =
+    meta_context_test_get_instance_private (context_test);
+
+  return priv->udev_testbed;
+}
+
+/**
  * meta_create_test_context: (skip)
  */
 MetaContext *
@@ -410,6 +401,7 @@ meta_create_test_context (MetaContextTestType type,
   priv = meta_context_test_get_instance_private (context_test);
   priv->type = type;
   priv->flags = flags;
+  priv->udev_testbed = umockdev_testbed_new ();
 
   return META_CONTEXT (context_test);
 }
@@ -423,16 +415,11 @@ meta_context_test_class_init (MetaContextTestClass *klass)
   object_class->finalize = meta_context_test_finalize;
 
   context_class->configure = meta_context_test_configure;
-  context_class->get_compositor_type = meta_context_test_get_compositor_type;
   context_class->get_x11_display_policy =
     meta_context_test_get_x11_display_policy;
-  context_class->is_replacing = meta_context_test_is_replacing;
-  context_class->setup = meta_context_test_setup;
   context_class->create_backend = meta_context_test_create_backend;
   context_class->notify_ready = meta_context_test_notify_ready;
-#ifdef HAVE_X11
-  context_class->is_x11_sync = meta_context_test_is_x11_sync;
-#endif
+
   context_class->get_session_manager = meta_context_test_get_session_manager;
 
   signals[BEFORE_TESTS] =

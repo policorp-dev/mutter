@@ -1,37 +1,593 @@
-48.3.1
-======
-* Fix Xwayland windows becoming unresponsive to events [Jonas; !4475]
-* Fix drag and drop of tabs into tiled/maximized state [Carlos; !4468]
-
-Contributors:
-  Carlos Garnacho, Jonas Ådahl
-
-48.3
+51.0
 ====
-* Use opaque dma-buf formats substitutes for scanout [Robert; !4320]
-* Restore tiled/maximized windows to the correct monitor [Nick; !4411]
-* Do not leak session manager file to launched processes [Sebastian K.; !4405]
-* Use frame-sync candidate that likely matches scanout candidate [Robert; !4412]
-* Propagate all touchpad gesture events to apps [Carlos; !4417]
-* Update window decorations on override-redirect attribute [Rémi; !4287]
-* Load initial _NET_WM_FULLSCREEN_MONITORS value [Zhiyi; !4389]
-* Fix race when registering implicit grab [Alessandro; !4399]
-* Skip multiple refresh intervals if necessary [Michel; !4406]
-* box-layout: Update actor-request-mode on orientation changes [Jonas D.; !4339]
-* Do not take control of logind session on Xorg [Madhu; !4391]
-* Fixed crashes [Sebastian W., Jonas Å.; !4423, !4431]
-* Plugged leaks [Michel; !4432]
-* Misc. bug fixes and cleanups [Chris, Maxim, Michel, Carlos, Florian, Rémi;
-  !4409, !4388, !4039, !4390, !4439, !4446]
+* Fix giving some X11 clients a wrong empty input mask [Jonas; !5296]
+* Return correct xdg-shell error for illegal size requests [cfmc30; !5303]
+* Improve backlight detection [Sebastian, W.; !5258]
+* Fix dma-buf screencasting with primary GPU FBO path [Michel; !5277]
+* Support custom acceleration profiles [Dallas; !4296]
+* Add builtin key controller to handle binding pools [Carlos; !5304]
+* Fix background blur in offscreen and clone paints [Jonas, Kristof; !5220]
+* Fix invisible cursor when magnified [Carlos; !5311]
+* Fix assigning some X11 clients a wrong initial size [Jonas; !5290]
+* Fix partial unmaximization [Aleksandr, Jonas; !5314]
+* Make WindowConfig maximize flag setters public [Aleksandr; !5323]
+* Fixed crashes [Pavel, Jonas; !5298, !5316, !5324]
+* Plugged leaks [Michel, Sebastian K.; !5285, !5275]
+* Misc. bug fixes and cleanups [Michel, Pavel, Renjith, Conn, Jonas, Florian,
+  Olivier, Sebastian W.; !5292, !5274, !5294, !5278, !5297, !5286, !5283,
+  !5310, !5312, !5317, !5301, !5319, !5313, !5315, !5320, !5327]
 
 Contributors:
-  Alessandro Astone, Rémi Bernon, Maxim Cournoyer, Nick Diego Yamane,
-  Jonas Dreßler, Michel Dänzer, Carlos Garnacho, Sebastian Keller,
-  Robert Mader, Madhu, Chris Mayo, Florian Müllner, Sebastian Wick,
+  cfmc30, Michel Dänzer, Olivier Fourdan, Carlos Garnacho, Prasanta Hembram,
+  Kristof Imeri, Sebastian Keller, Aleksandr Mezin, Florian Müllner,
+  Conn O'Griofa, Pavel Ondračka, Renjith Pananchikkal, Dallas Strouse,
+  Sebastian Wick, Jonas Ådahl
+
+Translators:
+  Salvatore Cocuzza [it], Artur S0 [ru], acey dot [sr], Balázs Úr [hu],
+  Daniel Mustieles [es], Ask Hjorth Larsen [da], Prasanta Hembram [sat],
+  Roy-Magne Mo [nn]
+
+51.rc
+=====
+* Hook up stylus eraser button configuration [Peter; !4819]
+* Fix using hardware cursor for SVG cursors [Michel; !5217]
+* Do not require EDID to generate device color profile [Christian; !4961]
+* Fix auto-rotate on phones without tablet mode switch [Christian; !4962]
+* Decouple timelines from expected presentation times [Michel; !5157]
+* Add background effect policy [Kristof; !5160]
+* Prevent modifier release from stopping key repeat [muzaffarmhd; !4974]
+* Align drag icon coordinates to pixel grid [Juan; !5212]
+* Handle cross GPU buffer scanout [Tyler; !5219]
+* Fix multiple monitors being reported as primary [liuyingjie; !5228]
+* Fix desaturated SDR content in HDR mode [Boogie61; !5230]
+* Add primary GPU rendering path using FBOs [Michel; !4921]
+* Remove clutter_get_default_backend() [Bilal; !4981]
+* Fix offscreen effect glitches on resource scale changes [Victor; !5233]
+* Fix hang on external monitor hotplug [Michel; !5255]
+* Throttle timelines that don't produce a frame every cycle [Michel; !5252]
+* Consider key alias for binding pool bindings [Sebastian K.; !5268]
+* Allow overriding client initial config [Jonas; !5033]
+* Fix direct scanout handling for captures without dma-buf [Michel; !5276]
+* Make binding pool key activation case-insensitive [DaPigGuy; !5264]
+* Support Night Light on hardware without GAMMA_LUT [onetr1ck; !5205]
+* Fix listing all supported fallback resolutions [Yella; !5238]
+* Make software cursor overlay visibility per-view [Victor; !5207]
+* Fixed crashes [onetr1ck, Jonas, Michel; !5216, !5028, !5226, !5242]
+* Plugged leaks [Sebastian K., Jonas, Toluwaleke, Michel, mohansur, Nathan,
+  Gamblit; !4934, !5225, !5235, !5237, !5239, !5222, !5041, !5197]
+* Misc. bug fixes and cleanups [Sebastian W., Bilal, Michel, Carlos, Jonas,
+  Tyler, Marco, onetr1ck, Renjith, Nicolas; !5208, !4980, !5201, !5142, !5229,
+  !5240, !5218, !5246, !5136, !5250, !5253, !5256, !5243, !5148, !5261, !5269,
+  !5270, !5281, !5257, !5280]
+
+Contributors:
+  Boogie61, Victor C., DaPigGuy, Michel Dänzer, Bilal Elmoussaoui,
+  Nicolas Fella, Gamblit, Carlos Garnacho, Christian Glombek, Peter Hutterer,
+  Kristof Imeri, Sebastian Keller, liuyingjie, mohansur, muzaffarmhd,
+  Toluwaleke Ogundipe, onetr1ck, Juan Pablo Ugarte, Renjith Pananchikkal,
+  Yella Ramya Krishna, Nathan Saslavsky, Tyler Schicke,
+  Marco Trevisan (Treviño), Sebastian Wick, Jonas Ådahl
+
+Translators:
+  luming zh [zh_CN], Yuri Chornoivan [uk], Martin [sl], Ekaterine Papava [ka],
+  Quentin PAGÈS [oc], Antonio Marin [ro], Yaron Shahrabani [he],
+  Danial Behzadi [fa], Asier Saratsua Garmendia [eu], burns [pt_BR],
+  Xavi Ivars [ca], Nathan Follens [nl], Francisco Diéguez Souto [gl],
+  Aurimas Černius [lt], Abduqadir Abliz [ug], Alexander Alexandrov Shopov [bg],
+  Jiri Grönroos [fi], Baurzhan Muftakhidinov [kk], Anders Jonsson [sv],
+  Emin Tufan Çetin [tr], Patrik Sivek [cs], Guillaume Bernard [fr]
+
+51.beta
+=======
+* Allow to get last input device from backend [Sergio; !5084]
+* Send sprite object with grab-op-begin signal [Alessandro; !5135]
+* Hook up disable-while-typing timeout setting [Peter; !4795]
+* Hide cursor while input capture is active [KoljaFrahm; !5113]
+* Add ext-background-effect-v1 blur support [Kristof; !5071]
+* Fix blurred rendering with non-pixel-aligned monitors [James; !5115]
+* Use staging xdg_session_management_v1 protocol [Carlos; !4806]
+* Allow for button scrolling on mice [Peter; !4993]
+* Allow external cursor implementations [Carlos; !5104]
+* Do not add unsuported fallback monitor modes [ramyayella; !5110]
+* Improve frame scheduling [Michel; !5138, !5131, !5183, !5167, !5156]
+* Add dedicated "input panel" group [Carlos; !5171]
+* Fix reapplying shader snippet after resize/scale operations [Kristof; !5165]
+* Fill in mastering display metadata for HDR output [Boogie61; !5199]
+* Add transition-removed signal on ClutterActor [Joan; !4925]
+* Fix invalid redraw clips on rotated monitors [Marco; !5203]
+* Avoid using cairo in public screenshot API [Bilal; !4172]
+* Split experimental features into separate settings [Sebastian K.; !4893]
+* Use MetaWindowConfig to process window state changes [Jonas; !4988]
+* Allow global shortcut inhibitors to inhibit a11y shortcuts [Lukáš; !4926]
+* Fixed crashes [Jonas, Carlos, Sundeep, Michel; !5143, !5153, !5151,
+  !5163, !5169, !5170]
+* Misc. bug fixes and cleanups [Jonas, Daniel, Toluwaleke, Carlos, Michel,
+  Bilal, Florian, Cleo, Maximiliano, Sergio, Sebastian W.; !4711, !5152, !5141,
+  !5014, !5121, !5056, !5137, !5166, !5159, !5168, !5164, !5106, !5173, !5184,
+  !5187, !5162, !5193, !5176, !5158, !5206, !5175, !4991, !5145, !5209, !5210]
+
+Contributors:
+  AnonymouX47, Alessandro Astone, Boogie61, Sergio Costas Rodriguez,
+  Michel Dänzer, Bilal Elmoussaoui, Carlos Garnacho, Peter Hutterer,
+  Kristof Imeri, Sebastian Keller, KoljaFrahm, Sundeep Mediratta,
+  Cleo Menezes Jr., Florian Müllner, Toluwaleke Ogundipe, James Railton,
+  ramyayella, Maximiliano Sandoval, Joan Torres Lopez,
+  Marco Trevisan (Treviño), Lukáš Tyrychtr, Daniel van Vugt, Sebastian Wick,
+  Jonas Ådahl
+
+Translators:
+  Emin Tufan Çetin [tr], Vasil Pupkin [be], Daniel Rusek [cs],
+  Baurzhan Muftakhidinov [kk], Yuri Chornoivan [uk], luming zh [zh_CN],
+  Ekaterine Papava [ka]
+
+51.alpha
+========
+* Fix size increases when quickly unmaximizing window by drag [Jonas; !4856]
+* Fix cursor position hint for Xwayland if scaling is used [Olivier; !4989]
+* Fix fullscreening of edge tiled windows [Jonas; !4960]
+* Scale the hotspot location for tablet tool cursors [Olivier; !5026]
+* Fix moving maximized windows to another monitor via keyboard [Jonas; !4852]
+* Fix alt-tab with sloppy/mouse focus [Jonas; !5036]
+* Allow input capture portal to integrate with clipboard [Jonas; !4767]
+* Implement support for version 2 of text_input_v3 protocol [Carlos; !3600]
+* Fix DND data offers on touch [Alessandro; !5057]
+* Ignore repeated events for double click counting [Lukáš; !4883]
+* Fix broken switch-monitor mapping on stylus buttons [Peter; !5073]
+* Do not unfullscreen fullscreened window on unmaximize [Zhiyi; !5069]
+* Add format-aware window_actor_paint_to_content() variant [Christopher; !5077]
+* Make DND with tablets work across surfaces [Carlos; !5043]
+* Ensure preferred_scale event is sent to clients [Michel; !5103]
+* Remove support for legacy NVIDIA drivers [Jonas; !5079]
+* De-prioritize focusing desktop windows [Marco; !5016]
+* Minimize stage paints and buffer copies in screencasts [Michel; !5046, !5119]
+* Remove CoglProgram/Shader API [Bilal; !5094]
+* Fix erroneous stack order changes on workspace switches [AnonymouX47; !4992]
+* Allow creating Devkit monitors from the command line [Jonas; !4975]
+* Fix triggering OSK for text_input_v3 version 1 clients [Sebastian K.; !5117]
+* Fixed crashes [Marco, Carlos, Jonas, Michel, Zander; !5038, !5064, !5063,
+  !5074, !5072, !5061, !5076, !5097, !5107]
+* Misc. bug fixes and cleanups [Jonas, Marco, Gert-dev, Denis, Sebastian K.,
+  AnonymouX47, Bilal, Zhiyi, Christian, Michel, Florian, Vasiliy, Sebastian W.,
+  Michael, Daniel, Alessandro, Carlos, Andre, Abderrahim, Marius; !5027, !4984,
+  !5037, !5025, !5034, !4998, !5015, !5035, !5011, !5054, !5052, !5053, !4963,
+  !5060, !5062, !4853, !4866, !5040, !4751, !4814, !5070, !5012, !4875, !4949,
+  !5101, !5102, !5080, !5075, !4977, !5096, !4995, !5082, !5108, !5081, !5105,
+  !5013, !5112, !5116, !5114, !5058, !5124, !5128, !5127, !5118, !5048, !5085,
+  !5139, !5107, !5140, !5126, !5134]
+
+Contributors:
+  AnonymouX47, Alessandro Astone, Zander Brown, Michael Catanzaro,
+  Marius Cirsta, Michel Dänzer, Bilal Elmoussaoui, Olivier Fourdan,
+  Denis Garaev, Carlos Garnacho, Gert-dev, Christian Glombek, Peter Hutterer,
+  Saikeo Kavhanxay, Sebastian Keller, Abderrahim Kitouni, Florian Müllner,
+  Andre Nijman, Christopher Snowhill, Vasiliy Stelmachenok,
+  Marco Trevisan (Treviño), Lukáš Tyrychtr, Daniel van Vugt, Sebastian Wick,
   Zhiyi Zhang, Jonas Ådahl
 
 Translators:
-  Vasil Pupkin [be], Peter Mráz [sk]
+  Nathan Follens [nl], Jose Riha [sk], Danial Behzadi [fa],
+  Saikeo Kavhanxay [lo], Christian Kirbach [de], Aefgh Threenine [th],
+  Kjartan Maraas [nb], Davide Ferracin [it], Cas Pascal [vi],
+  Victoria Niedzielska [pl], Martin [sl], Antonio Marin [ro]
+
+50.1
+====
+* Allow setting paint debug flags from environment [Jonas; !4973]
+* Fix applying pango scale attributes to text [AnonymouX47; !4964]
+* Fix moving minimized maximized windows to a different monitor [Jonas; !4958]
+* Configure primary GPU in headless mode if it does't support KMS [Vivek; !4561]
+* Use fewer buffers for screencast streams [Georges; !4983]
+* Only queue clipped redraws when mapped [Sebastian; !4990]
+* Fix XReconfigureWMWindow() resizing window when not requested [Robert; !5010]
+* Fix DND sometimes failing with reused data sources [Sebastian; !5009]
+* Fix performance regression with some nvidia driver versions [Michel; !5018]
+* Use modifiers for secondary GPU FBOs [Michel; !5019]
+* Fix freeze with nvidia driver [Michel; !5021]
+* Fixed crash [Jonas; !4982]
+* Misc. bug fixes and cleanups [Carlos, Daniel, Jonas, Florian, Bilal, Naveen,
+  Sebastian; !4976, !4985, !4979, !4978, !4987, !5004, !5005, !5006, !5003,
+  !5017]
+
+Contributors:
+  AnonymouX47, Georges Basile Stavracas Neto, Robert Brown, Michel Dänzer,
+  Bilal Elmoussaoui, Carlos Garnacho, Vivek Kasireddy, Sebastian Keller,
+  Naveen Kumar, Florian Müllner, Daniel van Vugt, Jonas Ådahl
+
+Translators:
+  Марко Костић [sr], Baptiste Darthenay [eo], Artur S0 [ru],
+  Christian Kirbach [de]
+
+50.0
+====
+* Ensure DnD cursor offset is applied correctly [Carlos; !4947]
+* Introduce API to get window min/max sizes [Cleo; !4917]
+* Add simple "controller" API for common patterns [Carlos; !4943]
+* Fixed crashes [Michel, Sebastian, cong, Jonas; !4941, !4945, !4950,
+  !4938, !4918, !4956]
+* Misc. bug fixes and cleanups [Carlos, Sebastian, Michel, Nicolas, Jonas;
+  !4944, !4942, !4939, !4948, !4936, !4954, !4957, !4959, !4969]
+
+Contributors:
+  cong, Michel Dänzer, Nicolas Fella, Carlos Garnacho, Sebastian Keller,
+  Cleo Menezes Jr., Jonas Ådahl
+
+Translators:
+  Baurzhan Muftakhidinov [kk], Rafael Fontenelle [pt_BR],
+  Francisco Diéguez Souto [gl], Seong-ho Cho [ko],
+  Asier Saratsua Garmendia [eu], Victor Dargallo [ca], Victoria [pl],
+  Guillaume Bernard [fr], Yaron Shahrabani [he], Efstathios Iosifidis [el],
+  Ask Hjorth Larsen [da], Bruce Cowan [en_GB], Sabri Ünal [tr],
+  Emin Tufan Çetin [tr]
+
+50.rc
+=====
+* Fix monitor state after closing some fullscreen windows [mohansur; !4876]
+* Fix misbehaving cursor when crossing windows [Carlos; !4887]
+* Make wp_commit_timing work with variable refresh rate [Michel; !4836]
+* Disable tone mapping with HDR [Michel; !4897]
+* Add clipboard integration to devkit [Jonas; !4633]
+* Fix re-enabling touchscreen after power save mode [Lorenzo; !4899]
+* Fix cursors when using gnome-shell magnifier [Carlos; !4907]
+* Add "sdr-native" color mode [Michel; !4900]
+* Support wp-color-management v2 [Sebastian W., Joan; !4905]
+* Blend content with gamma 2.2 transfer by default [Michel; !4584]
+* Fix direct scanout when using SW cursors [Robert; !4916]
+* Fix unexpected cursor changes during window drag operations [Carlos; !4922]
+* Add multi monitor support to devkit [Jonas; !4828]
+* Improve performance with nvidia driver by working around driver quirks
+  [Jonas, Daniel; !4725]
+* Use FBOs for secondary GPU rendering [Michel; !4908]
+* Fix touch input being delivered to the wrong surface [Lorenzo; !4914]
+* Add HDR screen sharing support [Jonas; !4928]
+* Implement a11y interface to query pointer position [Carlos; !4542]
+* Prevent directly switching planes across CRTCs [Stephan; !4850]
+* Fix screen sharing of monitors with no framerate [Jonas; !4798]
+* Fixed crash [Carlos; !4886]
+* Plugged leaks [Sebastian K., Carlos; !4885, !4931, !4932, !4937]
+* Misc. bug fixes and cleanups [Jonas, Michel, Carlos, Florian, FeRD,
+  Alessandro, Frank, Sebastian K.; !4891, !4818, !4862, !4906, !4874, !4909,
+  !4910, !4838, !4919, !4882, !4923, !4915, !4930, !4929, !4927, !4913, !4912,
+  !4911, !4933, !4935]
+
+Contributors:
+  FeRD (Frank Dana), Alessandro Astone, Michel Dänzer, Carlos Garnacho,
+  Stephan Gerhold, Lorenzo Ianotto, Sebastian Keller, Robert Mader, mohansur,
+  Florian Müllner, Frank Praznik, Joan Torres, Daniel van Vugt, Sebastian Wick,
+  Jonas Ådahl
+
+Translators:
+  Daniel Rusek [cs], Quentin PAGÈS [oc], Artur S0 [ru],
+  Aurimas Aurimas Černius [lt], Efstathios Iosifidis [el],
+  Yosef Or Boczko [he], Victor Dargallo [ca], luming zh [zh_CN],
+  Asier Saratsua Garmendia [eu], Fran Diéguez [gl], Balázs Úr [hu],
+  Julien Humbert [fr], Juliano de Souza Camargo [pt_BR], Daniel Mustieles [es],
+  Kristjan ESPERANTO [eo], Yaron Shahrabani [he], Anders Jonsson [sv],
+  Antonio Marin [ro], twlvnn kraftwerk [bg], Martin [sl], Ekaterine Papava [ka],
+  Yuri Chornoivan [uk], Hugo Carvalho [pt], 小山田 純 - Oyamada Jun [ja],
+  Abduqadir Abliz [ug], Guillaume Bernard [fr], Ahmed Najmawi [ar]
+
+50.beta
+=======
+* Fix moving windows to smaller monitors [Jonas; !4851]
+* Make the HW cursor plane able to move between devices [Carlos; !4745]
+* Consider override-redirect windows for monitor fullscreen [mohansur; !4820]
+* Improve frame scheduling [Michel; !4821]
+* Add "target" event propagation phase [Carlos; !4830, !4854]
+* Fix keyboard layout switching with grp:caps_switch [Sebastian; !4858]
+* Don't use invisible cursor for unfocusable windows [Carlos; !4860]
+* Support PanGesture with non-primary buttons [Carlos; !4831]
+* Allow creating uninhibitable idle watches [Sebastian; !4422]
+* Allow remote desktop to set active keyboard layout [Jonas; !4699]
+* Make VRR and fractional scaling non-experimental [Michel, Jonas; !4863, !4877]
+* Add HiDPI and monitor mode emulation for screencasts/devkit [Jonas; !4727]
+* Plugged leaks [Jonas; !4843]
+* Misc. bug fixes and cleanups [Jonas, Michel, Daniel, Xi, Carlos, Olivier,
+  Bilal, Florian, Robert; !4832, !4845, !4844, !4847, !4848, !4835, !4829,
+  !4857, !4839, !4861, !4639, !4865, !4849, !4869, !4870, !4878, !4880,
+  !4867]
+
+Contributors:
+  Michel Dänzer, Bilal Elmoussaoui, Olivier Fourdan, Carlos Garnacho,
+  Sebastian Keller, Robert Mader, mohansur, Florian Müllner, Xi Ruoyao,
+  Daniel van Vugt, Jonas Ådahl
+
+Translators:
+  Antonio Marin [ro], Andika Triwidada [id], Ekaterine Papava [ka],
+  Quentin PAGÈS [oc], Juliano de Souza Camargo [pt_BR], Yuri Chornoivan [uk],
+  Abduqadir Abliz [ug], Sabri Ünal [tr], Martin [sl],
+  Baurzhan Muftakhidinov [kk], Yaron Shahrabani [he], Álvaro Burns [pt_BR],
+  Victor Dargallo [ca], Aurimas Aurimas Černius [lt], Artur S0 [ru],
+  Fran Diéguez [gl], twlvnn kraftwerk [bg], Alexander Alexandrov Shopov [bg]
+
+50.alpha
+========
+* Fix delay in applying KMS property changes [Marco; !4610]
+* Fix broken menus in some Xwayland clients [Carlos; !4729]
+* Avoid processing the same key event twice during keybindings [Carlos; !4724]
+* Drop the X11 backend [Bilal; !4505]
+* Improve tiled monitor handling [Rahul; !4685]
+* Improve sticky keys handling [Alessandro A.; !4728]
+* Fix global shortcut keys getting stuck in Xwayland windows [Carlos; !4737]
+* Drop logical devices from Clutter [Carlos; !4644]
+* Fix hang with libxcb without support for abstract sockets [Michel; !4762]
+* Fix some backlights not being detected [Will; !4763]
+* Add support for RGBA16, RGBX16 and XB48 formats [Mario; !4773, !4775]
+* Fix Xwayland clients becoming unresponsive on 2nd monitor [Michel; !4766]
+* Improve native Xwayland scaling support [Michel; !4731]
+* Improve support for tablet devices [Carlos, Peter; !4781, !4601]
+* Add support for external window constraints [Olivier; !4692]
+* Initialize libinput plugin system [Peter; !4739]
+* Do not spin cursor for startup sequences with no app ID [Sebastian K; !4774]
+* Let gestures influence other gesture before state change [Sebastian K.; !4760]
+* Improve secondary GPU blitting path performance [Gert-dev; !4073]
+* Fix activation or popup from button release events [Jonas; !4792]
+* Make devkit window optionally resizable [Jonas; !4621]
+* Fix cases of spurious tone mapping [Michel; !4804]
+* Introduce support for CRTC KMS color properties [Naveen; !4558]
+* Fix reporing damage region in pipewire streams [Michel; !4793]
+* Initialize all luminance fields for CICP [Michel; !4824]
+* Fix subsurface geometry calculation [Julian; !4826]
+* Send color management image description target volume events [Michel; !4823]
+* Use KMS ready time for frame clock update duration [Daniel, Michel; !4825]
+* Fixed crashes [Michel, Marco, Jonas; !4720, !4742, !4740, !4761, !4801, !4810]
+* Plugged leak [Lukáš; !4684]
+* Misc. bug fixes and cleanups [Florian, Marco, Carlos, Jonas, Michel, Bilal,
+  Fraetor, Joan, Alessandro B., Alessandro A., Serhii, Daniel, Sebastian W.,
+  Robert, Peter; !4718, !4717, !4670, !4722, !4726, !4623, !4735, !4750, !4749,
+  !4753, !4736, !4754, !4752, !4669, !4764, !4765, !4730, !4666, !4779, !4707,
+  !4646, !4759, !4782, !4783, !4778, !4788, !4748, !4790, !4785, !4616, !4559,
+  !4802, !4600, !4797, !4803, !4805, !4813, !4827, !4808, !4817, !3882, !4837,
+  !4842]
+
+Contributors:
+  Alessandro Astone, Alessandro Bono, Michel Dänzer, Bilal Elmoussaoui,
+  Will Fancher, Olivier Fourdan, Fraetor, Carlos Garnacho, Gert-dev,
+  Peter Hutterer, Sebastian Keller, Mario Kleiner, Naveen Kumar, Robert Mader,
+  Florian Müllner, Julian Orth, Rahul Rameshbabu, Serhii Tereshchenko,
+  Joan Torres Lopez, Marco Trevisan (Treviño), Lukáš Tyrychtr,
+  Daniel van Vugt, Sebastian Wick, Jonas Ådahl
+
+Translators:
+  Quentin PAGÈS [oc], Efstathios Iosifidis [el], Милош Поповић [sr,
+  sr@latin], Martin [sl], Artur S0 [ru], Antonio Marin [ro],
+  Kjartan Maraas [nb], Baurzhan Muftakhidinov [kk]
+
+49.1
+====
+* Fix various glitches during resize/move drags [Jonas; !4607]
+* Fix lost keyboard focus in overview with some devices [Carlos; !4667]
+* Fix popup constraint rule and work around broken clients [Jonas; !4628]
+* Require pointer interaction prior to allowing pointer warp [Carlos; !4678]
+* Fix GTK apps locking up after entering popover submenu [Alessandro; !4691]
+* Fix presentation timings with commit-timing-v1 [Mario; !4645]
+* Be more robust against clients providing bogus window geometry [Jonas; !4648]
+* Fix maximized windows extending under panel [Alessandro; !4695]
+* Fix switching keyboard layout via xkb-options [Carlos; !4693]
+* Advertise explicit sync only for dmabufs screencasts [Jan; !4629]
+* Fix multi-touch handling on X11 [Carlos; !4706]
+* Fix keyboard driven resize drags [Jonas; !4673]
+* Fix DND actions not working reliably in some X11 clients [Jonas; !4650]
+* Do not force pointer focus on popups [Carlos; !4703]
+* Fixes for cancelling and restoring sizes after drags [Jonas; !4674]
+* Fix windows reverting to previous size after client resizes [Jonas; !4712]
+* Fix pointer constraints for some fullscreen X11 clients [Michel; !4689]
+* Fixed crashes [Jonas, Sebastian, Carlos, Eduard, Milan, Marco; !4677, !4682,
+  !4676, !4679, !4592, !4696, !4705]
+* Plugged leak [Guido; !4687]
+* Misc. bug fixes and cleanups [Jonas, Carlos, Alessandro, Florian, Sebastian,
+  Raihan, Devilish; !4632, !4672, !4668, !4675, !4683, !4694, !4686, !4634,
+  !4671, !4700, !4697, !4698, !4688, !4713, !4714, !4701, !4716]
+
+Contributors:
+  Raihan Ahamed, Alessandro Astone, Milan Crha, Michel Dänzer, Carlos Garnacho,
+  Jan Grulich, Guido Günther, Sebastian Keller, Mario Kleiner,
+  Florian Müllner, Devilish Spirits, Eduard Tolosa, Marco Trevisan (Treviño),
+  Jonas Ådahl
+
+Translators:
+  Antonio Marin [ro], Abduqadir Abliz [ug], Hugo Carvalho [pt],
+  twlvnn kraftwerk [bg], Fabio Tomat [fur]
+
+49.0
+====
+* Improve compliance of pointer-warp protocol implementation [Vadim; !4626]
+* Fix unminimizing in multi-monitor setups [Jonas; !4627]
+* Fix coordinates in crossing events [Carlos; !4640]
+* Update viewport after virtual monitor size changes [Jonas; !4622]
+* Fix "ghost" modifier key presses in clients [Carlos; !4653]
+* Fixed crashes [Jonas, Sebastian, Daniel; !4654, !4638, !4612]
+* Misc. bug fixes and cleanups [Jonas, Daniel, Olivier, Alexandre, Florian;
+  !4625, !4624, !4630, !4631, !4636, !4620, !4642, !4641, !4637, !4656,
+  !4649, !4657, !4658]
+
+Contributors:
+  Olivier Fourdan, Carlos Garnacho, Alexandre Janniaux, Florian Müllner,
+  Daniel van Vugt, Sebastian Wick, Vadim Zeitlin, Jonas Ådahl
+
+Translators:
+  Balázs Úr [hu], Jiri Grönroos [fi], Asier Saratsua Garmendia [eu],
+  Ekaterine Papava [ka], Artur S0 [ru], luming zh [zh_CN], Danial Behzadi [fa],
+  Yuri Chornoivan [uk], Aurimas Aurimas Černius [lt], Anders Jonsson [sv],
+  Nilton Perim Neto [pt_BR], Francisco Diéguez Souto [gl],
+  Ask Hjorth Larsen [da], Bruce Cowan [en_GB], Sabri Ünal [tr],
+  Daniel Mustieles [es], Jordi Mas [ca], Gwan-gyeong Mun [ko],
+  Kristjan SCHMIDT [eo], Nathan Follens [nl]
+
+49.rc
+=====
+* Fix windows sometimes not unmaximizing on drag [Jonas Å.; !4533]
+* Add ICtCp Tone Mapping [Joan; !4332]
+* Add custom service client [Olivier; !4539]
+* Add support for ICC profiles [Joan; !4102]
+* Ensure input capture sessions have the requested devices [Peter; !4273]
+* Advertise Broadcast RGB support [voidanix; !4489]
+* Support wl_seat v10 [Carlos; !4552]
+* Use glycin for loading background images [Matthias, Sebastian W.; !4554]
+* Improve picking fractional scaling factors [Daniel; !4503]
+* Flip wayland popups even if they won't fully fit afterwards [Jonas D.; !4350]
+* Add color calibration D-Bus API [Jonas Å.; !4523]
+* Improve consistency of keyboard modifier state [Carlos; !4546]
+* Make meta_window_{get,set}_maximize_flags() public again [Aleksandr; !4573]
+* Fix fd leak during screencasting [Georges; !4577]
+* Fix captured devices getting stuck when client disconnects [Peter; !4420]
+* Allow the cursor to move at maximum refresh rate with VRR [Michel; !4551]
+* Still constrain fullscreen wayland windows with size limits [Jonas Å.; !4587]
+* Add launchers to devkit [Jonas Å.; !4527]
+* Revamp initial wayland window configuration [Jonas Å., Olivier; !4582]
+* Add support for variations of YCbCr formats [Robert; !4594]
+* Do not switch from tablet cursor to pointer on keyboard events [Tim; !4597]
+* Place initially-maximized windows on the correct monitor [Jonas Å.; !4599]
+* Replace click/tap/pan actions with gesture-based actions [Jonas D.; !2857]
+* Drop logical ClutterInputDevice from public API [Carlos; !4458]
+* Fix reading and updating the privacy screen property [Marco; !4603]
+* Release the accelerometer from iio-sensor-proxy when unused [Jonas D.; !4119]
+* Always respect position hint when mapping as fullscreen [Jonas Å.; !4605]
+* Add pure MRU order stragegy to tab list [jovo.lopez; !4589]
+* Don't constrain size limits when applying wayland commits [Jonas Å.; !4593]
+* Suspend windows when screen shield is active [Jonas Å.; !4588]
+* Use the right PID for wayland clients [Sebastian W.; !4585]
+* Use extended sRGB for blending by default [Michel; !4387]
+* Fixed crashes [Daniel, Sebastian K., Carlos, Sebastian W., Florian, Michel,
+  Jonas Å.; !4549, !4544, !4555, !4566, !4581, !4547, !4583]
+* Misc. bug fixes and cleanups [Florian, Sebastian W., Jonas Å., Peter, Carlos,
+  Corentin, Robert, Jonas D., Daniel, Bilal, Sebastian K.; !4557, !4560, !4563,
+  !4570, !4567, !4565, !4580, !4564, !4586, !4590, !4595, !4596, !4598, !4574,
+  !4576, !4606, !4609, !4611, !4506, !4613, !4615]
+
+Contributors:
+  Georges Basile Stavracas Neto, Matthias Clasen, Jonas Dreßler,
+  Michel Dänzer, Bilal Elmoussaoui, Olivier Fourdan, Carlos Garnacho,
+  Peter Hutterer, jovo.lopez, Sebastian Keller, Robert Mader, Aleksandr Mezin,
+  Florian Müllner, Corentin Noël, Tim Schumacher, Joan Torres,
+  Joan Torres Lopez, Marco Trevisan (Treviño), Daniel van Vugt, voidanix,
+  Sebastian Wick, Jonas Ådahl
+
+Translators:
+  Artur S0 [ru], Daniel Rusek [cs], Martin [sl], Makoto Sakaguchi [ja],
+  Aefgh Threenine [th], Piotr Drąg [pl], Yaron Shahrabani [he],
+  Fran Diéguez [gl]
+
+49.beta
+=======
+* Reintroduce snippet caching [Daniel; !4534]
+* Implement the wl_fixes interface [Sebastian W.; !3865]
+* Create MetaWaylandClient for every wl_client [Sebastian W.; !4491]
+* Fix DND from X11 clients using tablet stylus [Carlos; !4526]
+* Respect implicit grab for popup surfaces [Alessandro; !4404]
+* Fix handling of pad button actions of tablets [Carlos; !4538]
+* Implement the pointer warp protocol [Carlos; !4525]
+* Fixed crash [Rémi; !4473]
+* Misc. bug fixes and cleanups [Daniel, Sebastian K., Jonas, Florian, Robert,
+  Sebastian W., Marco, Carlos; !4518, !4521, !4522, !4531, !4529, !4532, !4536,
+  !4159, !4535, !2047, !4414]
+
+Contributors:
+  Alessandro Astone, Rémi Bernon, Carlos Garnacho, Sebastian Keller,
+  Robert Mader, Florian Müllner, Marco Trevisan (Treviño), Daniel van Vugt,
+  Sebastian Wick, Jonas Ådahl
+
+Translators:
+  Emin Tufan Çetin [tr], Makoto Sakaguchi [ja], Antonio Marin [ro],
+  Fran Diéguez [gl]
+
+49.alpha.1
+==========
+* Add speed limit to Visual alerts [Sergio; !4487]
+* Make logical monitors more persistent [Jonas; !4434]
+* Bias less strongly towards smaller scaling factors [Sebastian W.; !4490]
+* Add support for 10/12/16 bit SW decoder YUV formats [Robert; !4348]
+* Fix behavior of windows that get activated before mapped [Alessandro; !4462]
+* Expose LogicalMonitors in public API [Sebastian W.; !4493]
+* Fix incorrect cursor over Xwayland clients [Carlos; !4433]
+* Separate trackpoint speed settings from mouse [Carlos; !3875]
+* Fix auto-maximized wayland windows [Jonas, Sebastian W.; !4426]
+* Fix hi-res scroll events getting converted to flip-flopping discrete events
+  [Peter; !4459]
+* Avoid creating a frame for the root window [Rémi; !4472]
+* Apply touchpad acceleration profile on startup [Sebastian K.; !4504]
+* Add (un)inhibit API to control cursor visibility
+  [Carlos, Jérôme, Sebastian; !4428]
+* Fall back to updating activation environment ourselves [Florian; !4460]
+* Fixed crashes [Daniel, Jonas; !4303, !4500]
+* Misc. bug fixes and cleanups [Alessandro, Sebastian W., Florian, Corentin,
+  Daniel, Jonas, Bilal, Lukáš, Rémi, Michel, Nathan; !4492, !4479, !4494,
+  !4496, !4495, !4356] !4498, !4501, !4502, !4477, !4444, !4445, !4447, !4442,
+  !4452, !4461, !4486, !3984]
+
+Contributors:
+  Alessandro Astone, Rémi Bernon, Jérôme Brenier, Sergio Costas Rodriguez,
+  Michel Dänzer, Bilal Elmoussaoui, Carlos Garnacho, Peter Hutterer,
+  Sebastian Keller, Robert Mader, Florian Müllner, Corentin Noël,
+  Nathan Pratta Teodosio, Lukáš Tyrychtr, Daniel van Vugt, Sebastian Wick,
+  Jonas Ådahl
+
+Translators:
+  Emin Tufan Çetin [tr], Martin [sl], Vasil Pupkin [be]
+
+49.alpha.0
+==========
+* Make passive grabs a MetaBackendX11/MetaCompositorX11 detail [Carlos; !4191]
+* Add support for xdg_toplevel edge constraints [Jonas Å.; !3266]
+* Use opaque dma-buf formats substitutes for scanout [Robert; !4320]
+* Restore tiled/maximized windows to the correct monitor [Nick; !4411]
+* Do not leak session manager file to launched processes [Sebastian K.; !4405]
+* Add support for tablet pad relative dials [Peter; !3724]
+* Implement toplevel tag protocol [Bilal; !4043]
+* Use frame-sync candidate that likely matches scanout candidate [Robert; !4412]
+* Make MetaDrmLeaseManager backend owned [Jonas Å.; !4379]
+* Propagate all touchpad gesture events to apps [Carlos; !4417]
+* Update window decorations on override-redirect attribute [Rémi; !4287]
+* Load initial _NET_WM_FULLSCREEN_MONITORS value [Zhiyi; !4389]
+* Add support for YUV422 and YUV444 [Robert; !4347]
+* Window move/resize shuffling and placement fixes [Jonas Å.; !4413]
+* Simplify scale selection [Daniel; !3616]
+* Split up monitor-unit test cases into smaller ones [Jonas Å.; !4418]
+* Simplify API for full maximization [Florian; !4415]
+* Fix race when registering implicit grab [Alessandro; !4399]
+* Add Passive screen casts [Jonas Å.; !4398]
+* Do not suspend windows before they are mapped [Jonas Å.; !4416]
+* Make keyboard map setting async  [Jonas Å.; !4394]
+* Use per-view frame counter for MetaSyncCounter [Jonas Å., Michel; !4341]
+* Introduce ClutterSprite for pointing focus management [Carlos; !4193]
+* Introduce Mutter SDK [Jonas Å.; !1949]
+* Skip multiple refresh intervals if necessary [Michel; !4406]
+* box-layout: Update actor-request-mode on orientation changes [Jonas D.; !4339]
+* Make MetaMonitor more persistent  [Jonas Å.; !4430]
+* Drop x11 session restore [Bilal; !4438]
+* Allow devkit window inhibit system keyboard shortcuts [Jonas Å.; !4441]
+* Expose MetaMonitor as public API [Sebastian W.; !4437]
+* Do not take control of logind session on Xorg [Madhu; !4391]
+* Add popup support to the test runner and popup tests [Jonas Å.; !4424]
+* Switch to using logind for lid closed property [Bilal; !3481]
+* Require all compositor modifiers to pass scroll events [Florian; !4457]
+* Do not create launcher for headless sessions, require for others  [Sebastian W.;
+  !4448]
+* Fix duplicate frame creation on ConfigureNotify [Rémi; !4465]
+* Fix dropping of browser tabs into tiled/maximized state [Carlos;
+  !4427]
+* Make anonymous files identifiable [Jonas Å.; !4449]
+* Unlink outputs from unused connectors in update_outputs [Michel; !4474]
+* Implement the color-representation protocol [Sebastian W.; !4408]
+* Implement backlight support [Sebastian W.; !4014]
+* Disable X11 backend by default [Jordan; !4454]
+* Fixed crashes [Sebastian W., Jonas Å., Michael; !4423, !4431, !4480, #4157]
+* Misc. bug fixes and cleanups [Chris, Maxim, Michel, Carlos, Florian, Rémi,
+  Bilal, Jonas Å., Pascal, Jakub, Sebastian K, Jordan, Alessandro; !4409,
+  !4388, !4039, !4390, !4439, !4446, !4261, !4397, !4429, !4436, !4443, !4453,
+  !4440, !4463, !4478, !4335, !2503, !4432, !4481, !4482, !4395, !4485, !4488]
+
+Contributors:
+  Jonas Ådahl, Alessandro Astone, Rémi Bernon, Michael Catanzaro,
+  Maxim Cournoyer, Michel Dänzer, Jonas Dreßler, Bilal Elmoussaoui,
+  Carlos Garnacho, Peter Hutterer, Sebastian Keller, Robert Mader, Madhu,
+  Chris Mayo, Florian Müllner, Pascal Nowack, Jordan Petridis, Emilio Sepúlveda,
+  Jakub Steiner, Daniel van Vugt, Sebastian Wick, Nick Diego Yamane, Zhiyi Zhang,
+  Olivier Fourdan,
+
+Translators:
+  Vasil Pupkin [be], Martin [sl], Peter Mráz [sk], Emilio Sepúlveda [ia],
+  Fabio Tomat [fur]
 
 48.2
 ====

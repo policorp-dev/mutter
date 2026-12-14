@@ -90,14 +90,8 @@ clutter_backend_dispose (GObject *gobject)
   g_clear_object (&backend->cogl_display);
   g_clear_object (&backend->cogl_context);
   g_clear_object (&backend->dummy_onscreen);
-  if (backend->stage_window)
-    {
-      g_object_remove_weak_pointer (G_OBJECT (backend->stage_window),
-                                    (gpointer *) &backend->stage_window);
-      backend->stage_window = NULL;
-    }
+  g_clear_weak_pointer (&backend->stage_window);
 
-  g_clear_pointer (&backend->cogl_source, g_source_destroy);
 #ifdef HAVE_FONTS
   g_clear_pointer (&backend->font_options, cairo_font_options_destroy);
 #endif
@@ -167,11 +161,13 @@ clutter_backend_real_resolution_changed (ClutterBackend *backend)
 #endif
 
 static gboolean
-clutter_backend_do_real_create_context (ClutterBackend  *backend,
-                                        CoglDriverId     driver_id,
-                                        GError         **error)
+clutter_backend_real_create_context (ClutterBackend  *backend,
+                                     GError         **error)
 {
   ClutterBackendClass *klass;
+
+  if (backend->cogl_context != NULL)
+    return TRUE;
 
   cogl_init ();
 
@@ -183,12 +179,11 @@ clutter_backend_do_real_create_context (ClutterBackend  *backend,
     goto error;
 
   CLUTTER_NOTE (BACKEND, "Connecting the renderer");
-  cogl_renderer_set_driver (backend->cogl_renderer, driver_id);
   if (!cogl_renderer_connect (backend->cogl_renderer, error))
     goto error;
 
   CLUTTER_NOTE (BACKEND, "Creating Cogl display");
-  backend->cogl_display = cogl_display_new (backend->cogl_renderer);
+  backend->cogl_display = klass->get_display (backend, backend->cogl_renderer, error);
 
   if (backend->cogl_display == NULL)
     goto error;
@@ -198,12 +193,9 @@ clutter_backend_do_real_create_context (ClutterBackend  *backend,
     goto error;
 
   CLUTTER_NOTE (BACKEND, "Creating the Cogl context");
-  backend->cogl_context = cogl_context_new (backend->cogl_display, error);
+  backend->cogl_context = klass->get_context (backend, backend->cogl_display, error);
   if (backend->cogl_context == NULL)
     goto error;
-
-  /* the display owns the renderer and the swap chain */
-  g_object_unref (backend->cogl_renderer);
 
   return TRUE;
 
@@ -212,80 +204,6 @@ error:
   g_clear_object (&backend->cogl_renderer);
 
   return FALSE;
-}
-
-static const struct {
-  const char *driver_name;
-  const char *driver_desc;
-  CoglDriverId driver_id;
-} all_known_drivers[] = {
-  { "gl3", "OpenGL 3.1 core profile", COGL_DRIVER_ID_GL3 },
-  { "gles2", "OpenGL ES 2.0", COGL_DRIVER_ID_GLES2 },
-  { "any", "Default Cogl driver", COGL_DRIVER_ID_ANY },
-};
-
-static gboolean
-clutter_backend_real_create_context (ClutterBackend  *backend,
-                                     GError         **error)
-{
-  GError *internal_error = NULL;
-  const char *drivers_list;
-  char **known_drivers;
-  int i;
-
-  if (backend->cogl_context != NULL)
-    return TRUE;
-
-  drivers_list = g_getenv ("CLUTTER_DRIVER");
-  if (drivers_list == NULL)
-    drivers_list = "*";
-
-  known_drivers = g_strsplit (drivers_list, ",", 0);
-
-  for (i = 0; backend->cogl_context == NULL && known_drivers[i] != NULL; i++)
-    {
-      const char *driver_name = known_drivers[i];
-      gboolean is_any = g_str_equal (driver_name, "*");
-      int j;
-
-      for (j = 0; j < G_N_ELEMENTS (all_known_drivers); j++)
-        {
-          if (is_any ||
-              g_str_equal (all_known_drivers[j].driver_name, driver_name))
-            {
-              CLUTTER_NOTE (BACKEND, "Checking for the %s driver", all_known_drivers[j].driver_desc);
-
-              if (clutter_backend_do_real_create_context (backend, all_known_drivers[j].driver_id, &internal_error))
-                break;
-
-              if (internal_error)
-                {
-                  CLUTTER_NOTE (BACKEND, "Unable to use the %s driver: %s",
-                                all_known_drivers[j].driver_desc,
-                                internal_error->message);
-                  g_clear_error (&internal_error);
-                }
-            }
-        }
-    }
-
-  g_strfreev (known_drivers);
-
-  if (backend->cogl_context == NULL)
-    {
-      if (internal_error != NULL)
-        g_propagate_error (error, internal_error);
-      else
-        g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                             "Unable to initialize the Clutter backend: no available drivers found.");
-
-      return FALSE;
-    }
-
-  backend->cogl_source = cogl_glib_source_new (backend->cogl_renderer, G_PRIORITY_DEFAULT);
-  g_source_attach (backend->cogl_source, NULL);
-
-  return TRUE;
 }
 
 static void
@@ -417,26 +335,6 @@ _clutter_backend_create_context (ClutterBackend  *backend,
   klass = CLUTTER_BACKEND_GET_CLASS (backend);
 
   return klass->create_context (backend, error);
-}
-
-/**
- * clutter_get_default_backend:
- *
- * Retrieves the default #ClutterBackend used by Clutter. The
- * #ClutterBackend holds backend-specific configuration options.
- *
- * Return value: (transfer none): the default backend. You should
- *   not ref or unref the returned object. Applications should rarely
- *   need to use this.
- */
-ClutterBackend *
-clutter_get_default_backend (void)
-{
-  ClutterContext *clutter_context;
-
-  clutter_context = _clutter_context_get_default ();
-
-  return clutter_context->backend;
 }
 
 /**
@@ -572,9 +470,105 @@ clutter_backend_is_display_server (ClutterBackend *backend)
   return CLUTTER_BACKEND_GET_CLASS (backend)->is_display_server (backend);
 }
 
+/**
+ * clutter_backend_get_sprite:
+ * @backend: A #ClutterBackend
+ * @stage: A #ClutterStage
+ * @for_event: Event to get sprite for
+ *
+ * Retrieves the #ClutterSprite affected by @for_event
+ *
+ * Returns: (transfer none)(nullable): a #ClutterSprite, or %NULL if event does not drive one
+ **/
+ClutterSprite *
+clutter_backend_get_sprite (ClutterBackend     *backend,
+                            ClutterStage       *stage,
+                            const ClutterEvent *for_event)
+{
+  return CLUTTER_BACKEND_GET_CLASS (backend)->get_sprite (backend,
+                                                          stage,
+                                                          for_event);
+}
+
+/**
+ * clutter_backend_get_pointer_sprite:
+ * @backend: a #ClutterBackend
+ * @stage: a #ClutterStage
+ *
+ * Gets the on-screen sprite typically considered "the pointer"
+ *
+ * Returns: (transfer none): The "pointer" sprite
+ */
+ClutterSprite *
+clutter_backend_get_pointer_sprite (ClutterBackend *backend,
+                                    ClutterStage   *stage)
+{
+  return CLUTTER_BACKEND_GET_CLASS (backend)->get_pointer_sprite (backend, stage);
+}
+
+/**
+ * clutter_backend_destroy_sprite: (skip)
+ */
+void
+clutter_backend_destroy_sprite (ClutterBackend *backend,
+                                ClutterSprite  *sprite)
+{
+  CLUTTER_BACKEND_GET_CLASS (backend)->destroy_sprite (backend, sprite);
+}
+
+/**
+ * clutter_backend_foreach_sprite: (skip)
+ */
+gboolean
+clutter_backend_foreach_sprite (ClutterBackend               *backend,
+                                ClutterStage                 *stage,
+                                ClutterStageInputForeachFunc  func,
+                                gpointer                      user_data)
+{
+  return CLUTTER_BACKEND_GET_CLASS (backend)->foreach_sprite (backend,
+                                                              stage,
+                                                              func,
+                                                              user_data);
+}
+
+/**
+ * clutter_backend_get_key_focus:
+ * @backend: a #ClutterBackend
+ * @stage: a #ClutterStage
+ *
+ * Returns the key focus for stage
+ *
+ * Returns: (transfer none): the #ClutterKeyFocus representing key focus
+ **/
+ClutterKeyFocus *
+clutter_backend_get_key_focus (ClutterBackend *backend,
+                               ClutterStage   *stage)
+{
+  return CLUTTER_BACKEND_GET_CLASS (backend)->get_key_focus (backend, stage);
+}
+
 void
 clutter_backend_destroy (ClutterBackend *backend)
 {
   g_object_run_dispose (G_OBJECT (backend));
   g_object_unref (backend);
+}
+
+/**
+ * clutter_backend_get_cursor:
+ * @backend: a `ClutterBackend`
+ * @cursor_type: a [enum@Clutter.CursorType]
+ *
+ * Gets a [class@Clutter.Cursor] that represents the given @cursor_type
+ *
+ * Returns: (transfer full): The cursor object holding @cursor_type iconography
+ **/
+ClutterCursor *
+clutter_backend_get_cursor (ClutterBackend    *backend,
+                            ClutterCursorType  cursor_type)
+{
+  if (!CLUTTER_BACKEND_GET_CLASS (backend)->get_cursor)
+    return NULL;
+
+  return CLUTTER_BACKEND_GET_CLASS (backend)->get_cursor (backend, cursor_type);
 }

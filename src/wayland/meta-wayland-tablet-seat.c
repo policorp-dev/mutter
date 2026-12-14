@@ -30,7 +30,7 @@
 #include "wayland/meta-wayland-tablet-tool.h"
 #include "wayland/meta-wayland-tablet.h"
 
-#include "tablet-unstable-v2-server-protocol.h"
+#include "tablet-v2-server-protocol.h"
 
 static void
 unbind_resource (struct wl_resource *resource)
@@ -167,9 +167,6 @@ is_tablet_device (ClutterInputDevice *device)
 {
   ClutterInputCapabilities capabilities;
 
-  if (clutter_input_device_get_device_mode (device) == CLUTTER_INPUT_MODE_LOGICAL)
-    return FALSE;
-
   capabilities = clutter_input_device_get_capabilities (device);
 
   return (capabilities & CLUTTER_INPUT_CAPABILITY_TABLET_TOOL) != 0;
@@ -179,9 +176,6 @@ static gboolean
 is_pad_device (ClutterInputDevice *device)
 {
   ClutterInputCapabilities capabilities;
-
-  if (clutter_input_device_get_device_mode (device) == CLUTTER_INPUT_MODE_LOGICAL)
-    return FALSE;
 
   capabilities = clutter_input_device_get_capabilities (device);
 
@@ -346,13 +340,6 @@ meta_wayland_tablet_seat_lookup_tablet (MetaWaylandTabletSeat *tablet_seat,
   return g_hash_table_lookup (tablet_seat->tablets, device);
 }
 
-MetaWaylandTabletTool *
-meta_wayland_tablet_seat_lookup_tool (MetaWaylandTabletSeat  *tablet_seat,
-                                      ClutterInputDeviceTool *tool)
-{
-  return g_hash_table_lookup (tablet_seat->tools, tool);
-}
-
 MetaWaylandTabletPad *
 meta_wayland_tablet_seat_lookup_pad (MetaWaylandTabletSeat *tablet_seat,
                                      ClutterInputDevice    *device)
@@ -409,6 +396,7 @@ meta_wayland_tablet_seat_update (MetaWaylandTabletSeat *tablet_seat,
     case CLUTTER_PAD_BUTTON_RELEASE:
     case CLUTTER_PAD_RING:
     case CLUTTER_PAD_STRIP:
+    case CLUTTER_PAD_DIAL:
       pad = g_hash_table_lookup (tablet_seat->pads, device);
       if (!pad)
         return;
@@ -447,6 +435,7 @@ meta_wayland_tablet_seat_handle_event (MetaWaylandTabletSeat *tablet_seat,
     case CLUTTER_PAD_BUTTON_RELEASE:
     case CLUTTER_PAD_RING:
     case CLUTTER_PAD_STRIP:
+    case CLUTTER_PAD_DIAL:
       pad = g_hash_table_lookup (tablet_seat->pads,
                                  clutter_event_get_source_device (event));
       if (!pad)
@@ -577,13 +566,13 @@ meta_wayland_tablet_seat_can_popup (MetaWaylandTabletSeat *tablet_seat,
 }
 
 gboolean
-meta_wayland_tablet_seat_get_grab_info (MetaWaylandTabletSeat *tablet_seat,
-                                        MetaWaylandSurface    *surface,
-                                        uint32_t               serial,
-                                        gboolean               require_pressed,
-                                        ClutterInputDevice   **device_out,
-                                        float                 *x,
-                                        float                 *y)
+meta_wayland_tablet_seat_get_grab_info (MetaWaylandTabletSeat  *tablet_seat,
+                                        MetaWaylandSurface     *surface,
+                                        uint32_t                serial,
+                                        gboolean                require_pressed,
+                                        ClutterSprite         **sprite_out,
+                                        float                  *x,
+                                        float                  *y)
 {
   g_autoptr (GList) tools = NULL;
   GList *l;
@@ -598,7 +587,7 @@ meta_wayland_tablet_seat_get_grab_info (MetaWaylandTabletSeat *tablet_seat,
                                                   surface,
                                                   serial,
                                                   require_pressed,
-                                                  device_out,
+                                                  sprite_out,
                                                   x, y))
         return TRUE;
     }
@@ -628,6 +617,28 @@ meta_wayland_tablet_seat_get_current_surface (MetaWaylandTabletSeat *tablet_seat
   return NULL;
 }
 
+MetaWaylandSurface *
+meta_wayland_tablet_seat_get_implicit_grab_surface (MetaWaylandTabletSeat *tablet_seat,
+                                                    ClutterInputDevice    *device)
+{
+  MetaWaylandTablet *tablet;
+  g_autoptr (GList) tools = NULL;
+  GList *l;
+
+  tools = g_hash_table_get_values (tablet_seat->tools);
+  tablet = meta_wayland_tablet_seat_lookup_tablet (tablet_seat, device);
+
+  for (l = tools; l; l = l->next)
+    {
+      MetaWaylandTabletTool *tool = l->data;
+
+      if (meta_wayland_tablet_tool_has_current_tablet (tool, tablet))
+        return meta_wayland_tablet_tool_get_implicit_grab_surface (tool);
+    }
+
+  return NULL;
+}
+
 void
 meta_wayland_tablet_seat_focus_surface (MetaWaylandTabletSeat *tablet_seat,
                                         ClutterInputDevice    *device,
@@ -647,4 +658,24 @@ meta_wayland_tablet_seat_focus_surface (MetaWaylandTabletSeat *tablet_seat,
       if (meta_wayland_tablet_tool_has_current_tablet (tool, tablet))
         meta_wayland_tablet_tool_focus_surface (tool, surface);
     }
+}
+
+ClutterCursor *
+meta_wayland_tablet_seat_get_cursor (MetaWaylandTabletSeat *tablet_seat,
+                                     ClutterSprite         *sprite)
+{
+  MetaWaylandTabletTool *tool;
+  GHashTableIter iter;
+
+  g_hash_table_iter_init (&iter, tablet_seat->tools);
+  while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &tool))
+    {
+      ClutterCursor *cursor;
+
+      cursor = meta_wayland_tablet_tool_get_cursor (tool, sprite);
+      if (cursor)
+        return cursor;
+    }
+
+  return NULL;
 }

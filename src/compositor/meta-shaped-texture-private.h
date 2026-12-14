@@ -25,21 +25,22 @@
 #pragma once
 
 #include "backends/meta-monitor-manager-private.h"
+#include "meta/meta-multi-texture-format.h"
+
 #include "meta/meta-shaped-texture.h"
 
 MetaShapedTexture * meta_shaped_texture_new (ClutterContext    *clutter_context,
                                              ClutterColorState *color_state);
+void meta_shaped_texture_paint_content (MetaShapedTexture   *stex,
+                                        ClutterActor        *actor,
+                                        ClutterPaintNode    *root_node,
+                                        ClutterPaintContext *paint_context);
 void meta_shaped_texture_set_texture (MetaShapedTexture *stex,
                                       MetaMultiTexture  *multi_texture);
 void meta_shaped_texture_set_color_state (MetaShapedTexture *stex,
                                           ClutterColorState *color_state);
 void meta_shaped_texture_set_is_y_inverted (MetaShapedTexture *stex,
                                             gboolean           is_y_inverted);
-void meta_shaped_texture_set_snippet (MetaShapedTexture *stex,
-                                      CoglSnippet       *snippet);
-void meta_shaped_texture_set_fallback_size (MetaShapedTexture *stex,
-                                            int                fallback_width,
-                                            int                fallback_height);
 MtkRegion * meta_shaped_texture_get_opaque_region (MetaShapedTexture *stex);
 gboolean meta_shaped_texture_is_opaque (MetaShapedTexture *stex);
 gboolean meta_shaped_texture_has_alpha (MetaShapedTexture *stex);
@@ -67,9 +68,14 @@ float meta_shaped_texture_get_unscaled_height (MetaShapedTexture *stex);
 
 void meta_shaped_texture_set_clip_region (MetaShapedTexture *stex,
                                           MtkRegion         *clip_region);
+MtkRegion * meta_shaped_texture_get_clip_region (MetaShapedTexture *stex);
 void meta_shaped_texture_set_opaque_region (MetaShapedTexture *stex,
                                             MtkRegion         *opaque_region);
 
 void meta_shaped_texture_ensure_size_valid (MetaShapedTexture *stex);
 
 gboolean meta_shaped_texture_should_get_via_offscreen (MetaShapedTexture *stex);
+
+void meta_shaped_texture_set_color_repr (MetaShapedTexture            *stex,
+                                         MetaMultiTextureAlphaMode     premult,
+                                         MetaMultiTextureCoefficients  coeffs);

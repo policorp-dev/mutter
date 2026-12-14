@@ -20,24 +20,32 @@
 #include "config.h"
 
 #include <gio/gio.h>
+#include <libevdev/libevdev.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "backends/meta-monitor-config-utils.h"
 #include "backends/meta-virtual-monitor.h"
+#include "clutter/clutter.h"
+#include "compositor/compositor-private.h"
 #include "compositor/meta-window-actor-private.h"
+#include "compositor/meta-window-drag.h"
+#include "core/meta-workspace-manager-private.h"
 #include "core/meta-workspace-manager-private.h"
 #include "core/window-private.h"
+#include "core/workspace-private.h"
+#include "meta/meta-enum-types.h"
 #include "meta-test/meta-context-test.h"
 #include "meta/util.h"
 #include "meta/window.h"
-#include "core/meta-workspace-manager-private.h"
-#include "core/workspace-private.h"
 #include "tests/meta-test-utils.h"
-#include "wayland/meta-wayland.h"
+#include "wayland/meta-wayland-keyboard.h"
+#include "wayland/meta-wayland-pointer.h"
+#include "wayland/meta-wayland-private.h"
 #include "wayland/meta-window-wayland.h"
 #include "x11/meta-x11-display-private.h"
-#include "x11/window-x11.h"
+#include "x11/window-x11-private.h"
 
 typedef enum _StackFilter
 {
@@ -50,12 +58,18 @@ typedef struct {
   GHashTable *clients;
   MetaX11AlarmFilter *alarm_filter;
   MetaAsyncWaiter *waiter;
-  GString *warning_messages;
   GMainLoop *loop;
   gulong x11_display_opened_handler_id;
   GHashTable *virtual_monitors;
   ClutterVirtualInputDevice *pointer;
+  ClutterVirtualInputDevice *keyboard;
   GHashTable *cloned_windows;
+  GHashTable *popups;
+
+  ClutterGrab *grab;
+  ClutterActor *overlay;
+
+  GHashTable *barriers;
 } TestCase;
 
 #define META_SIDE_TEST_CASE_NONE G_MAXINT32
@@ -87,30 +101,13 @@ wait_for_signal_emission (gpointer    instance,
   g_signal_handler_disconnect (instance, handler_id);
 }
 
-static gboolean
-test_case_alarm_filter (MetaX11Display        *x11_display,
-                        XSyncAlarmNotifyEvent *event,
-                        gpointer               data)
-{
-  TestCase *test = data;
-
-  if (meta_async_waiter_process_x11_event (test->waiter, x11_display, event))
-    return TRUE;
-
-  return FALSE;
-}
-
 static void
 on_x11_display_opened (MetaDisplay *display,
                        TestCase    *test)
 {
   MetaX11Display *x11_display = meta_display_get_x11_display (display);
 
-  test->alarm_filter =
-    meta_x11_display_add_alarm_filter (x11_display,
-                                       test_case_alarm_filter,
-                                       test);
-  test->waiter = meta_async_waiter_new (display->x11_display);
+  test->waiter = meta_async_waiter_new (x11_display);
 }
 
 static TestCase *
@@ -139,6 +136,8 @@ test_case_new (MetaContext *context)
   test->loop = g_main_loop_new (NULL, FALSE);
   test->pointer = clutter_seat_create_virtual_device (seat,
                                                       CLUTTER_POINTER_DEVICE);
+  test->keyboard = clutter_seat_create_virtual_device (seat,
+                                                       CLUTTER_KEYBOARD_DEVICE);
 
   test->virtual_monitors = g_hash_table_new_full (g_str_hash,
                                                   g_str_equal,
@@ -146,6 +145,11 @@ test_case_new (MetaContext *context)
                                                   g_object_unref);
   monitor = meta_create_test_monitor (context, 800, 600, 60.0);
   g_hash_table_insert (test->virtual_monitors, g_strdup ("default"), monitor);
+
+  test->barriers = g_hash_table_new_full (g_str_hash,
+                                          g_str_equal,
+                                          g_free,
+                                          (GDestroyNotify) meta_barrier_destroy);
 
   return test;
 }
@@ -169,19 +173,29 @@ test_case_dispatch (TestCase *test,
   MetaDisplay *display = meta_context_get_display (test->context);
   MetaCompositor *compositor = meta_display_get_compositor (display);
   MetaLaters *laters = meta_compositor_get_laters (compositor);
+  MetaMonitorManager *monitor_manager =
+    meta_backend_get_monitor_manager (backend);
 
-  /* Wait until we've done any outstanding queued up work.
-   * Though we add this as BEFORE_REDRAW, the iteration that runs the
-   * BEFORE_REDRAW idles will proceed on and do the redraw, so we're
-   * waiting until after *all* frame processing.
-   */
-  meta_laters_add (laters, META_LATER_BEFORE_REDRAW,
-                   test_case_loop_quit,
-                   test,
-                   NULL);
+  if (meta_monitor_manager_is_headless (monitor_manager))
+    {
+      while (g_main_context_iteration (NULL, FALSE))
+        ;
+    }
+  else
+    {
+      /* Wait until we've done any outstanding queued up work.
+       * Though we add this as BEFORE_REDRAW, the iteration that runs the
+       * BEFORE_REDRAW idles will proceed on and do the redraw, so we're
+       * waiting until after *all* frame processing.
+       */
+      meta_laters_add (laters, META_LATER_BEFORE_REDRAW,
+                       test_case_loop_quit,
+                       test,
+                       NULL);
 
-  clutter_stage_schedule_update (CLUTTER_STAGE (stage));
-  g_main_loop_run (test->loop);
+      clutter_stage_schedule_update (CLUTTER_STAGE (stage));
+      g_main_loop_run (test->loop);
+    }
 
   return TRUE;
 }
@@ -296,7 +310,7 @@ test_case_assert_stacking (TestCase       *test,
       if ((filter & STACK_FILTER_SHOWING) && window && window->hidden)
         continue;
 
-      if (workspace && !meta_window_located_on_workspace (window, workspace))
+      if (window && workspace && !meta_window_located_on_workspace (window, workspace))
         continue;
 
       if (window != NULL && window->title)
@@ -417,8 +431,8 @@ test_case_check_xserver_stacking (TestCase *test,
                                   GError  **error)
 {
   MetaDisplay *display = meta_context_get_display (test->context);
-  GString *local_string = g_string_new (NULL);
-  GString *x11_string = g_string_new (NULL);
+  g_autoptr (GString) local_string = NULL;
+  g_autoptr (GString) x11_string = NULL;
   int i;
 
   if (!display->x11_display)
@@ -427,6 +441,9 @@ test_case_check_xserver_stacking (TestCase *test,
   guint64 *windows;
   int n_windows;
   meta_stack_tracker_get_stack (display->stack_tracker, &windows, &n_windows);
+
+  local_string = g_string_new (NULL);
+  x11_string = g_string_new (NULL);
 
   for (i = 0; i < n_windows; i++)
     {
@@ -463,9 +480,6 @@ test_case_check_xserver_stacking (TestCase *test,
                  x11_string->str, local_string->str);
 
   XFree (children);
-
-  g_string_free (local_string, TRUE);
-  g_string_free (x11_string, TRUE);
 
   return *error == NULL;
 }
@@ -511,6 +525,46 @@ maybe_divide (const char  *str,
 }
 
 static int
+maybe_add (const char  *str,
+           int          value,
+           const char **out_str)
+{
+  *out_str = str;
+
+  if (str[0] == '+')
+    {
+      double term;
+
+      str += 1;
+      term = g_strtod (str, (char **) out_str);
+
+      value = (int) round (value + term);
+    }
+
+  return value;
+}
+
+static int
+maybe_subtract (const char  *str,
+                int          value,
+                const char **out_str)
+{
+  *out_str = str;
+
+  if (str[0] == '-')
+    {
+      double term;
+
+      str += 1;
+      term = g_strtod (str, (char **) out_str);
+
+      value = (int) round (value - term);
+    }
+
+  return value;
+}
+
+static int
 maybe_do_math (const char  *str,
                int          value,
                const char **out_str)
@@ -522,6 +576,12 @@ maybe_do_math (const char  *str,
       break;
     case '/':
       value = maybe_divide (str, value, &str);
+      break;
+    case '+':
+      value = maybe_add (str, value, &str);
+      break;
+    case '-':
+      value = maybe_subtract (str, value, &str);
       break;
     default:
       *out_str = str;
@@ -669,13 +729,14 @@ str_to_side (const char *str,
 }
 
 static gboolean
-test_case_add_strut (TestCase    *test,
-                     int          x,
-                     int          y,
-                     int          width,
-                     int          height,
-                     MetaSide     side,
-                     GError     **error)
+test_case_add_strut_common (TestCase    *test,
+                            int          x,
+                            int          y,
+                            int          width,
+                            int          height,
+                            MetaSide     side,
+                            gboolean     async,
+                            GError     **error)
 {
   MetaDisplay *display = meta_context_get_display (test->context);
   MetaWorkspaceManager *workspace_manager =
@@ -698,9 +759,24 @@ test_case_add_strut (TestCase    *test,
       meta_workspace_set_builtin_struts (workspace, struts);
     }
 
-  wait_for_signal_emission (display, "workareas-changed");
+  if (!async)
+    wait_for_signal_emission (display, "workareas-changed");
 
   return TRUE;
+}
+
+static gboolean
+test_case_add_strut (TestCase    *test,
+                     int          x,
+                     int          y,
+                     int          width,
+                     int          height,
+                     MetaSide     side,
+                     gboolean     async,
+                     GError     **error)
+{
+  return test_case_add_strut_common (test, x, y, width, height, side,
+                                     async, error);
 }
 
 static gboolean
@@ -736,7 +812,7 @@ test_case_clear_struts (TestCase  *test,
 
               if (strut->side == side)
                 {
-                  struts = g_slist_remove_link (struts, old);
+                  struts = g_slist_delete_link (struts, old);
                   g_clear_pointer (&strut, g_free);
                 }
             }
@@ -810,18 +886,25 @@ test_case_parse_signal (TestCase *test,
 
   if (signal_start != argv[0])
     {
+      g_autoptr (GError) local_error = NULL;
       g_autofree char *instance = g_strndup (argv[0], signal_start - argv[0]);
       MetaTestClient *client;
       const char *window_id;
       MetaWindow *window;
 
       if (!test_case_parse_window_id (test, instance, &client,
-                                      &window_id, error))
-        BAD_COMMAND ("Cannot find window for instance %s", instance);
+                                      &window_id, &local_error))
+        {
+          BAD_COMMAND ("Cannot find window for instance %s: %s",
+                       instance, local_error->message);
+        }
 
-      window = meta_test_client_find_window (client, window_id, error);
+      window = meta_test_client_find_window (client, window_id, &local_error);
       if (!window)
-        BAD_COMMAND ("Cannot find window for window id %s", window_id);
+        {
+          BAD_COMMAND ("Cannot find window for window id %s: %s",
+                       window_id, local_error->message);
+        }
 
       instance_obj = G_OBJECT (window);
     }
@@ -855,6 +938,366 @@ test_case_parse_signal (TestCase *test,
   return TRUE;
 }
 
+static MetaGrabOp
+grab_op_from_edge (const char *edge)
+{
+  MetaGrabOp op = META_GRAB_OP_WINDOW_BASE;
+
+  if (strcmp (edge, "top") == 0)
+    op |= META_GRAB_OP_WINDOW_DIR_NORTH;
+  else if (strcmp (edge, "bottom") == 0)
+    op |= META_GRAB_OP_WINDOW_DIR_SOUTH;
+  else if (strcmp (edge, "left") == 0)
+    op |= META_GRAB_OP_WINDOW_DIR_WEST;
+  else if (strcmp (edge, "right") == 0)
+    op |= META_GRAB_OP_WINDOW_DIR_EAST;
+
+  return op;
+}
+
+static gboolean
+is_popup (gconstpointer a,
+          gconstpointer b)
+{
+  MetaWindow *window = META_WINDOW (a);
+
+  switch (meta_window_get_window_type (window))
+    {
+    case META_WINDOW_DROPDOWN_MENU:
+    case META_WINDOW_POPUP_MENU:
+      return TRUE;
+    default:
+      return FALSE;
+    }
+}
+
+static MetaWindow *
+find_popup (MetaWindow *window)
+{
+  GPtrArray *transient_children;
+  unsigned int i;
+
+  transient_children = meta_window_get_transient_children (window);
+  if (!transient_children)
+    return NULL;
+
+  if (!g_ptr_array_find_with_equal_func (transient_children, NULL,
+                                         is_popup, &i))
+    return NULL;
+
+  window = g_ptr_array_index (transient_children, i);
+  return window;
+}
+
+static gboolean
+track_popup (TestCase        *test,
+             MetaTestClient  *client,
+             const char      *window_id,
+             const char      *parent_id,
+             GError         **error)
+{
+  MetaWindow *parent;
+  MetaWindow *popup;
+
+  if (!test->popups)
+    {
+      test->popups = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                            g_free, g_free);
+    }
+
+  g_hash_table_insert (test->popups,
+                       g_strdup (window_id), g_strdup (parent_id));
+
+  parent = meta_test_client_find_window (client, parent_id, error);
+  if (!parent)
+    return FALSE;
+
+  if (meta_test_client_get_client_type (client) ==
+      META_WINDOW_CLIENT_TYPE_WAYLAND)
+    {
+      g_autofree char *popup_title = NULL;
+
+      while (TRUE)
+        {
+          popup = find_popup (parent);
+          if (popup)
+            break;
+
+          g_main_context_iteration (NULL, TRUE);
+        }
+
+      popup_title = g_strdup_printf ("test/%s/%s",
+                                     meta_test_client_get_id (client),
+                                     window_id);
+      meta_window_set_title (popup, popup_title);
+    }
+  else
+    {
+      if (!test_case_wait (test, error))
+        return FALSE;
+
+      popup = meta_test_client_find_window (client, window_id, error);
+      if (!popup)
+        return FALSE;
+    }
+
+  meta_wait_for_window_shown (popup);
+
+  if (!test_case_wait (test, error))
+    return FALSE;
+
+  return TRUE;
+}
+
+static gboolean
+logical_monitor_config_has_connector (MetaLogicalMonitorConfig *logical_monitor_config,
+                                      const char               *connector)
+{
+  GList *l;
+
+  for (l = logical_monitor_config->monitor_configs; l; l = l->next)
+    {
+      MetaMonitorConfig *monitor_config = l->data;
+
+      if (g_strcmp0 (monitor_config->monitor_spec->connector, connector) == 0)
+        return TRUE;
+    }
+
+  return FALSE;
+}
+
+static MetaLogicalMonitorConfig *
+find_logical_monitor_config (MetaMonitorsConfig *config,
+                             const char         *connector)
+{
+  GList *l;
+
+  for (l = config->logical_monitor_configs; l; l = l->next)
+    {
+      MetaLogicalMonitorConfig *logical_monitor_config = l->data;
+
+      if (logical_monitor_config_has_connector (logical_monitor_config,
+                                                connector))
+        return logical_monitor_config;
+    }
+  return NULL;
+}
+
+typedef struct _PointerMotionInterpolation
+{
+  TestCase *test;
+  ClutterInterval *interval_x;
+  ClutterInterval *interval_y;
+  float last_x;
+  float last_y;
+} PointerMotionInterpolation;
+
+static void
+on_pointer_motion_frame (ClutterTimeline            *timeline,
+                         int                         elapsed_ms,
+                         PointerMotionInterpolation *interpolation)
+{
+  ClutterVirtualInputDevice *pointer = interpolation->test->pointer;
+  float progress;
+  const GValue *x_value, *y_value;
+  float x, y;
+
+  progress = (float) elapsed_ms / clutter_timeline_get_duration (timeline);
+  x_value = clutter_interval_compute (interpolation->interval_x, progress);
+  y_value = clutter_interval_compute (interpolation->interval_y, progress);
+  x = g_value_get_float (x_value);
+  y = g_value_get_float (y_value);
+
+  if (x == interpolation->last_x &&
+      y == interpolation->last_y)
+    return;
+
+  interpolation->last_x = x;
+  interpolation->last_y = y;
+
+  clutter_virtual_input_device_notify_absolute_motion (pointer,
+                                                       CLUTTER_CURRENT_TIME,
+                                                       x, y);
+  meta_flush_input (interpolation->test->context);
+}
+
+static gboolean
+interpolate_pointer_motion (TestCase  *test,
+                            float      x,
+                            float      y,
+                            uint32_t   duration_ms,
+                            GError   **error)
+{
+  ClutterSeat *seat =
+    clutter_virtual_input_device_get_seat (test->pointer);
+  MetaBackend *backend = meta_context_get_backend (test->context);
+  ClutterActor *stage = meta_backend_get_stage (backend);
+  PointerMotionInterpolation interpolation = {
+    .test = test,
+  };
+  g_autoptr (ClutterTimeline) timeline = NULL;
+  graphene_point_t source;
+
+  clutter_seat_query_state (seat, NULL, &source, NULL);
+  interpolation.interval_x = clutter_interval_new (G_TYPE_FLOAT,
+                                                   source.x, x);
+  interpolation.interval_y = clutter_interval_new (G_TYPE_FLOAT,
+                                                   source.y, y);
+
+  timeline = clutter_timeline_new_for_actor (stage, duration_ms);
+  g_signal_connect (timeline, "new-frame", G_CALLBACK (on_pointer_motion_frame),
+                    &interpolation);
+  clutter_timeline_start (timeline);
+  while (clutter_timeline_is_playing (timeline))
+    g_main_context_iteration (NULL, TRUE);
+
+  g_object_unref (interpolation.interval_x);
+  g_object_unref (interpolation.interval_y);
+
+  if (!test_case_dispatch (test, error))
+    return FALSE;
+
+  return TRUE;
+}
+
+static gboolean
+warp_pointer_to (TestCase  *test,
+                 float      x,
+                 float      y,
+                 GError   **error)
+{
+  clutter_virtual_input_device_notify_absolute_motion (test->pointer,
+                                                       CLUTTER_CURRENT_TIME,
+                                                       x, y);
+  meta_flush_input (test->context);
+  if (!test_case_dispatch (test, error))
+    return FALSE;
+
+  return TRUE;
+}
+
+static graphene_point_t *
+point_copy (const graphene_point_t *point)
+{
+  return graphene_point_init_from_point (graphene_point_alloc (), point);
+}
+
+static gboolean
+parse_box (const char  *x1_str,
+           const char  *y1_str,
+           const char  *x2_str,
+           const char  *y2_str,
+           int         *x1,
+           int         *y1,
+           int         *x2,
+           int         *y2,
+           GError     **error)
+{
+  struct {
+    const char *string;
+    int *number_ptr;
+  } conversions[] = {
+    { x1_str, x1, },
+    { y1_str, y1, },
+    { x2_str, x2, },
+    { y2_str, y2, },
+  };
+  int i;
+
+  for (i = 0; i < G_N_ELEMENTS (conversions); i++)
+    {
+      int64_t number;
+
+      if (!g_ascii_string_to_signed (conversions[i].string,
+                                     10, 0, INT_MAX,
+                                     &number,
+                                     error))
+        return FALSE;
+
+      *conversions[i].number_ptr = number;
+    }
+
+  return TRUE;
+}
+
+static gboolean
+parse_barrier_directions (const char            *directions_string,
+                          MetaBarrierDirection  *out_directions,
+                          GError               **error)
+{
+  MetaBarrierDirection directions = 0;
+  g_auto (GStrv) direction_strings = NULL;
+  int i;
+
+  direction_strings = g_strsplit (directions_string, ",", -1);
+
+  for (i = 0; direction_strings[i]; i++)
+    {
+      const char *direction_string = direction_strings[i];
+
+      if (g_strcmp0 (direction_string, "+x") == 0)
+        {
+          directions |= META_BARRIER_DIRECTION_POSITIVE_X;
+        }
+      else if (g_strcmp0 (direction_string, "+y") == 0)
+        {
+          directions |= META_BARRIER_DIRECTION_POSITIVE_Y;
+        }
+      else if (g_strcmp0 (direction_string, "-x") == 0)
+        {
+          directions |= META_BARRIER_DIRECTION_NEGATIVE_X;
+        }
+      else if (g_strcmp0 (direction_string, "-y") == 0)
+        {
+          directions |= META_BARRIER_DIRECTION_NEGATIVE_Y;
+        }
+      else
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                       "Invalid barrier direction '%s'", direction_string);
+          return FALSE;
+        }
+    }
+
+  *out_directions = directions;
+  return TRUE;
+}
+
+static gboolean
+parse_barrier_flags (const char        *flags_string,
+                     MetaBarrierFlags  *out_flags,
+                     GError           **error)
+{
+  MetaBarrierFlags flags = META_BARRIER_FLAG_NONE;
+  g_auto (GStrv) flag_strings = NULL;
+  int i;
+
+  flag_strings = g_strsplit (flags_string, ",", -1);
+
+  for (i = 0; flag_strings[i]; i++)
+    {
+      const char *flag_string = flag_strings[i];
+
+      if (g_strcmp0 (flag_string, "none") == 0)
+        {
+          flags |= META_BARRIER_FLAG_NONE;
+        }
+      else if (g_strcmp0 (flag_string, "sticky") == 0)
+        {
+          flags |= META_BARRIER_FLAG_STICKY;
+        }
+      else
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                       "Invalid barrier flag '%s'", flag_string);
+          return FALSE;
+        }
+    }
+
+  *out_flags = flags;
+  return TRUE;
+}
+
 static gboolean
 test_case_do (TestCase    *test,
               const char  *filename,
@@ -874,17 +1317,17 @@ test_case_do (TestCase    *test,
       MetaTestClient *client;
 
       if (argc != 3)
-        BAD_COMMAND("usage: new_client <client-id> [wayland|x11]");
+        BAD_COMMAND ("usage: new_client <client-id> [wayland|x11]");
 
       if (strcmp (argv[2], "x11") == 0)
         type = META_WINDOW_CLIENT_TYPE_X11;
       else if (strcmp (argv[2], "wayland") == 0)
         type = META_WINDOW_CLIENT_TYPE_WAYLAND;
       else
-        BAD_COMMAND("usage: new_client <client-id> [wayland|x11]");
+        BAD_COMMAND ("usage: new_client <client-id> [wayland|x11]");
 
       if (g_hash_table_lookup (test->clients, argv[1]))
-        BAD_COMMAND("client %s already exists", argv[1]);
+        BAD_COMMAND ("client %s already exists", argv[1]);
 
       client = meta_test_client_new (test->context, argv[1], type, error);
       if (!client)
@@ -895,7 +1338,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "quit_client") == 0)
     {
       if (argc != 2)
-        BAD_COMMAND("usage: quit_client <client-id>");
+        BAD_COMMAND ("usage: quit_client <client-id>");
 
       MetaTestClient *client = test_case_lookup_client (test, argv[1], error);
       if (!client)
@@ -912,7 +1355,7 @@ test_case_do (TestCase    *test,
       if (!(argc == 2 ||
             (argc == 3 && strcmp (argv[2], "override") == 0) ||
             (argc == 3 && strcmp (argv[2], "csd") == 0)))
-        BAD_COMMAND("usage: %s <client-id>/<window-id > [override|csd]", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id > [override|csd]", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -932,8 +1375,10 @@ test_case_do (TestCase    *test,
            strcmp (argv[0], "set_parent_exported") == 0)
     {
       if (argc != 3)
-        BAD_COMMAND("usage: %s <client-id>/<window-id> <parent-window-id>",
-                    argv[0]);
+        {
+          BAD_COMMAND ("usage: %s <client-id>/<window-id> <parent-window-id>",
+                       argv[0]);
+        }
 
       MetaTestClient *client;
       const char *window_id;
@@ -949,8 +1394,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "accept_focus") == 0)
     {
       if (argc != 3 || !str_to_bool (argv[2], NULL))
-        BAD_COMMAND("usage: %s <client-id>/<window-id> [true|false]",
-                    argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> [true|false]", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -966,8 +1410,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "can_take_focus") == 0)
     {
       if (argc != 3 || !str_to_bool (argv[2], NULL))
-        BAD_COMMAND("usage: %s <client-id>/<window-id> [true|false]",
-                    argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> [true|false]", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -983,8 +1426,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "accept_take_focus") == 0)
     {
       if (argc != 3 || !str_to_bool (argv[2], NULL))
-        BAD_COMMAND("usage: %s <client-id>/<window-id> [true|false]",
-                    argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> [true|false]", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -1003,7 +1445,7 @@ test_case_do (TestCase    *test,
       gboolean show_async = FALSE;
 
       if (argc != 2 && argc != 3)
-        BAD_COMMAND("usage: %s <client-id>/<window-id> [async]", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> [async]", argv[0]);
 
       if (argc == 3 && strcmp (argv[2], "async") == 0)
         show_async = TRUE;
@@ -1033,7 +1475,7 @@ test_case_do (TestCase    *test,
       const char *window_id;
 
       if (argc != 2)
-        BAD_COMMAND("usage: %s <client-id>/<window-id>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
 
       if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
         return FALSE;
@@ -1044,26 +1486,206 @@ test_case_do (TestCase    *test,
 
       meta_wait_for_window_shown (window);
     }
-  else if (strcmp (argv[0], "resize") == 0)
+  else if (strcmp (argv[0], "resize") == 0 ||
+           strcmp (argv[0], "resize_ignore_titlebar") == 0)
     {
-      if (argc != 4)
-        BAD_COMMAND("usage: %s <client-id>/<window-id> width height", argv[0]);
-
       MetaTestClient *client;
       const char *window_id;
+      MetaWindow *window;
+      int width, height;
+      g_autofree char *width_str = NULL;
+      g_autofree char *height_str = NULL;
+
+      if (argc != 4)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> width height", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, NULL);
+      if (window)
+        {
+          width = parse_window_size (window, argv[2]);
+          height = parse_window_size (window, argv[3]);
+        }
+      else
+        {
+          width = atoi (argv[2]);
+          height = atoi (argv[3]);
+        }
+      if (width == 0 || height == 0)
+        BAD_COMMAND ("Invalid resize dimension %s x %s", argv[2], argv[3]);
+
+      width_str = g_strdup_printf ("%d", width);
+      height_str = g_strdup_printf ("%d", height);
+
+      if (!meta_test_client_do (client, error, argv[0], window_id,
+                                width_str, height_str, NULL))
+        return FALSE;
+    }
+  else if (strcmp (argv[0], "x11_geometry") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+
+      if (argc != 3)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> <x11-geometry>", argv[0]);
+
       if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
         return FALSE;
 
       if (!meta_test_client_do (client, error, argv[0], window_id,
-                                argv[2], argv[3], NULL))
+                                argv[2], NULL))
         return FALSE;
+    }
+  else if (strcmp (argv[0], "begin_resize") == 0)
+    {
+      MetaBackend *backend = meta_context_get_backend (test->context);
+      ClutterBackend *clutter_backend =
+        meta_backend_get_clutter_backend (backend);
+      ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+      ClutterSprite *sprite;
+      MetaTestClient *client;
+      const char *window_id;
+      MetaWindow *window;
+      MetaGrabOp grab_op;
+      MtkRectangle rect;
+      gboolean ret;
+      graphene_point_t grab_origin;
+      MetaWindowDrag *window_drag;
+
+      if (argc != 3)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> [top|bottom|left|right]", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+
+      grab_op = grab_op_from_edge (argv[2]);
+
+      meta_window_get_frame_rect (window, &rect);
+
+      grab_origin = GRAPHENE_POINT_INIT (rect.x + rect.width / 2.0f,
+                                         rect.y + rect.height / 2.0f);
+
+      if (!warp_pointer_to (test, grab_origin.x, grab_origin.y, error))
+        return FALSE;
+
+      window_drag =
+        meta_compositor_get_current_window_drag (window->display->compositor);
+      g_assert_null (window_drag);
+
+      sprite = clutter_backend_get_pointer_sprite (clutter_backend, stage);
+      ret = meta_window_begin_grab_op (window,
+                                       grab_op,
+                                       sprite,
+                                       meta_display_get_current_time_roundtrip (window->display),
+                                       &grab_origin);
+      g_assert_true (ret);
+
+      window_drag =
+        meta_compositor_get_current_window_drag (window->display->compositor);
+      g_assert_nonnull (window_drag);
+      g_assert_true (meta_window_drag_get_window (window_drag) == window);
+      g_object_set_data_full (G_OBJECT (window_drag), "test-resize-drag",
+                              point_copy (&grab_origin),
+                              (GDestroyNotify) graphene_point_free);
+    }
+  else if (strcmp (argv[0], "update_resize") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+      MetaWindow *window;
+      MtkRectangle rect;
+      float delta_x, delta_y;
+      graphene_point_t *grab_origin;
+      MetaWindowDrag *window_drag;
+
+      if (argc != 4)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> <x> <y>", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+
+      meta_window_get_frame_rect (window, &rect);
+      delta_x = (float) atof (argv[2]);
+      delta_y = (float) atof (argv[3]);
+
+      window_drag =
+        meta_compositor_get_current_window_drag (window->display->compositor);
+      g_assert_nonnull (window_drag);
+      g_assert_true (meta_window_drag_get_window (window_drag) == window);
+
+      grab_origin = g_object_get_data (G_OBJECT (window_drag),
+                                       "test-resize-drag");
+      g_assert_nonnull (grab_origin);
+      if (!warp_pointer_to (test,
+                            grab_origin->x + delta_x,
+                            grab_origin->y + delta_y, error))
+        return FALSE;
+    }
+  else if (strcmp (argv[0], "end_resize") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+      MetaWindow *window;
+      MetaWindowDrag *window_drag;
+
+      if (argc != 2)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+
+      window_drag =
+        meta_compositor_get_current_window_drag (window->display->compositor);
+      g_assert_nonnull (window_drag);
+      g_assert_true (meta_window_drag_get_window (window_drag) == window);
+
+      meta_window_drag_end (window_drag);
+    }
+  else if (strcmp (argv[0], "recompute_drag_position") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+      MetaWindow *window;
+      MetaWindowDrag *window_drag;
+      MtkRectangle frame_rect;
+      int new_x, new_y;
+
+      if (argc != 2)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+      if (!window)
+        return FALSE;
+
+      window_drag =
+        meta_compositor_get_current_window_drag (window->display->compositor);
+      g_assert_nonnull (window_drag);
+      g_assert_true (meta_window_drag_get_window (window_drag) == window);
+
+      meta_window_get_frame_rect (window, &frame_rect);
+      meta_window_drag_calculate_window_position (window_drag,
+                                                  frame_rect.width,
+                                                  frame_rect.height,
+                                                  &new_x,
+                                                  &new_y);
     }
   else if (strcmp (argv[0], "move") == 0)
     {
       MetaWindow *window;
 
       if (argc != 4)
-        BAD_COMMAND("usage: %s <client-id>/<window-id> x y", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> x y", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -1076,12 +1698,35 @@ test_case_do (TestCase    *test,
 
       meta_window_move_frame (window, TRUE, atoi (argv[2]), atoi (argv[3]));
     }
+  else if (strcmp (argv[0], "move_to_monitor") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+      MetaWindow *window;
+      MetaLogicalMonitor *logical_monitor;
+
+      if (argc != 3)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> <monitor-id>", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+      if (!window)
+        return FALSE;
+
+      logical_monitor = get_logical_monitor (test, argv[2], error);
+      if (!logical_monitor)
+        BAD_COMMAND ("Unknown monitor %s", argv[1]);
+
+      meta_window_move_to_monitor (window, logical_monitor->number);
+    }
   else if (strcmp (argv[0], "tile") == 0)
     {
       MetaWindow *window;
 
       if (argc != 3)
-        BAD_COMMAND("usage: %s <client-id>/<window-id> [right|left]", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> [right|left]", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -1117,7 +1762,7 @@ test_case_do (TestCase    *test,
       MetaWindow *window;
 
       if (argc != 2)
-        BAD_COMMAND("usage: %s <client-id>/<window-id>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -1130,6 +1775,104 @@ test_case_do (TestCase    *test,
 
       meta_window_untile (window);
     }
+  else if (strcmp (argv[0], "set_maximize_flag") == 0)
+    {
+      MetaWindow *window;
+      MetaTestClient *client;
+      const char *window_id;
+      MetaMaximizeFlags flags;
+
+      if (argc != 3)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> [vertically|horizontally]", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+      if (!window)
+        return FALSE;
+
+      if (strcmp (argv[2], "vertically") == 0)
+        {
+          flags = META_MAXIMIZE_VERTICAL;
+        }
+      else if (strcmp (argv[2], "horizontally") == 0)
+        {
+          flags = META_MAXIMIZE_HORIZONTAL;
+        }
+      else
+        {
+          g_set_error (error,
+                       META_TEST_CLIENT_ERROR,
+                       META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                       "Invalid tile mode '%s'", argv[2]);
+          return FALSE;
+        }
+
+      meta_window_set_maximize_flags (window, flags);
+    }
+  else if (strcmp (argv[0], "set_unmaximize_flag") == 0)
+    {
+      MetaWindow *window;
+      MetaTestClient *client;
+      const char *window_id;
+      MetaMaximizeFlags flags;
+
+      if (argc != 3)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> [vertically|horizontally]", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+      if (!window)
+        return FALSE;
+
+      if (strcmp (argv[2], "vertically") == 0)
+        {
+          flags = META_MAXIMIZE_VERTICAL;
+        }
+      else if (strcmp (argv[2], "horizontally") == 0)
+        {
+          flags = META_MAXIMIZE_HORIZONTAL;
+        }
+      else
+        {
+          g_set_error (error,
+                       META_TEST_CLIENT_ERROR,
+                       META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                       "Invalid tile mode '%s'", argv[2]);
+          return FALSE;
+        }
+
+      meta_window_set_unmaximize_flags (window, flags);
+    }
+  else if (strcmp (argv[0], "set_window_type") == 0)
+    {
+      g_autoptr (GTypeClass) window_type_class = NULL;
+      MetaWindow *window;
+      MetaTestClient *client;
+      const char *window_id;
+      GEnumValue *window_type_value;
+
+      if (argc != 3)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> <window-type-nick>", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+      if (!window)
+        return FALSE;
+
+      window_type_class = g_type_class_ref (META_TYPE_WINDOW_TYPE);
+      window_type_value = g_enum_get_value_by_nick (G_ENUM_CLASS (window_type_class),
+                                                    argv[2]);
+      if (!window_type_value)
+        BAD_COMMAND ("Invalid window type nick '%s'", argv[2]);
+
+      meta_window_set_type (window, window_type_value->value);
+    }
   else if (strcmp (argv[0], "hide") == 0 ||
            strcmp (argv[0], "activate") == 0 ||
            strcmp (argv[0], "raise") == 0 ||
@@ -1138,7 +1881,6 @@ test_case_do (TestCase    *test,
            strcmp (argv[0], "unminimize") == 0 ||
            strcmp (argv[0], "maximize") == 0 ||
            strcmp (argv[0], "unmaximize") == 0 ||
-           strcmp (argv[0], "fullscreen") == 0 ||
            strcmp (argv[0], "unfullscreen") == 0 ||
            strcmp (argv[0], "set_modal") == 0 ||
            strcmp (argv[0], "unset_modal") == 0 ||
@@ -1147,7 +1889,7 @@ test_case_do (TestCase    *test,
            strcmp (argv[0], "destroy") == 0)
     {
       if (argc != 2)
-        BAD_COMMAND("usage: %s <client-id>/<window-id>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -1157,12 +1899,45 @@ test_case_do (TestCase    *test,
       if (!meta_test_client_do (client, error, argv[0], window_id, NULL))
         return FALSE;
     }
+  else if (strcmp (argv[0], "fullscreen") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+
+      if (argc != 2 && argc != 3)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> [<connector>]", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      if (argc == 3)
+        {
+          MetaVirtualMonitor *virtual_monitor;
+          MetaOutput *output;
+
+          virtual_monitor = g_hash_table_lookup (test->virtual_monitors,
+                                                 argv[2]);
+          if (!virtual_monitor)
+            BAD_COMMAND ("Unknown monitor %s", argv[2]);
+
+          output = meta_virtual_monitor_get_output (virtual_monitor);
+          if (!meta_test_client_do (client, error, argv[0], window_id,
+                                    meta_output_get_name (output),
+                                    NULL))
+            return FALSE;
+        }
+      else
+        {
+          if (!meta_test_client_do (client, error, argv[0], window_id, NULL))
+            return FALSE;
+        }
+    }
   else if (strcmp (argv[0], "local_activate") == 0)
     {
       MetaWindow *window;
 
       if (argc != 2)
-        BAD_COMMAND("usage: %s <client-id>/<window-id>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -1178,7 +1953,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "wait") == 0)
     {
       if (argc != 1)
-        BAD_COMMAND("usage: %s", argv[0]);
+        BAD_COMMAND ("usage: %s", argv[0]);
 
       if (!test_case_wait (test, error))
         return FALSE;
@@ -1194,7 +1969,7 @@ test_case_do (TestCase    *test,
       gboolean has_unfinished_configurations;
 
       if (argc < 2)
-        BAD_COMMAND("usage: %s [<client-id>/<window-id>..]", argv[0]);
+        BAD_COMMAND ("usage: %s [<client-id>/<window-id>..]", argv[0]);
 
       if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
         return FALSE;
@@ -1278,7 +2053,7 @@ test_case_do (TestCase    *test,
       int width, height;
 
       if (argc != 4)
-        BAD_COMMAND("usage: %s <client-id>/<window-id> <width> <height>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id> <width> <height>", argv[0]);
 
       if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
         return FALSE;
@@ -1302,7 +2077,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "dispatch") == 0)
     {
       if (argc != 1)
-        BAD_COMMAND("usage: %s", argv[0]);
+        BAD_COMMAND ("usage: %s", argv[0]);
 
       if (!test_case_dispatch (test, error))
         return FALSE;
@@ -1312,7 +2087,7 @@ test_case_do (TestCase    *test,
       uint64_t interval_ms;
 
       if (argc != 2)
-        BAD_COMMAND("usage: %s <milliseconds>|<known-time>", argv[0]);
+        BAD_COMMAND ("usage: %s <milliseconds>|<known-time>", argv[0]);
 
       if (strcmp (argv[1], "suspend_timeout") == 0)
         interval_ms = s2ms (meta_get_window_suspend_timeout_s ());
@@ -1326,20 +2101,38 @@ test_case_do (TestCase    *test,
   else if (g_str_equal (argv[0], "add_strut") ||
            g_str_equal (argv[0], "set_strut"))
     {
-      if (argc < 6 || argc > 7)
+      gboolean is_set_strut;
+      gboolean async = FALSE;
+      const char *monitor_id = NULL;
+      int i;
+
+      if (argc < 6 || argc > 8)
         {
-          BAD_COMMAND ("usage: %s <x> <y> <width> <height> <side> [monitor-id]",
+          BAD_COMMAND ("usage: %s <x> <y> <width> <height> <side> [monitor-id] [async]",
                        argv[0]);
         }
 
-      MetaLogicalMonitor *logical_monitor;
-      const char *monitor_id = argc > 6 ? argv[6] : NULL;
+      for (i = 6; i < argc; i++)
+        {
+          if (g_str_equal (argv[i], "async"))
+            async = TRUE;
+          else if (!monitor_id)
+            monitor_id = argv[i];
+          else
+            {
+              BAD_COMMAND ("usage: %s <x> <y> <width> <height> <side> [monitor-id] [async]",
+                           argv[0]);
+            }
+        }
 
+      MetaLogicalMonitor *logical_monitor;
       logical_monitor = get_logical_monitor (test, monitor_id, error);
       if (!logical_monitor)
         return FALSE;
 
-      if (g_str_equal (argv[0], "set_strut"))
+      is_set_strut = g_str_equal (argv[0], "set_strut");
+
+      if (is_set_strut)
         {
           if (!test_case_clear_struts (test, META_SIDE_TEST_CASE_NONE, error))
             return FALSE;
@@ -1357,7 +2150,7 @@ test_case_do (TestCase    *test,
       if (!str_to_side (argv[5], &side))
         BAD_COMMAND ("Invalid side: %s", argv[5]);
 
-      if (!test_case_add_strut (test, x, y, width, height, side, error))
+      if (!test_case_add_strut (test, x, y, width, height, side, async, error))
         return FALSE;
     }
   else if (strcmp (argv[0], "clear_struts") == 0)
@@ -1409,7 +2202,7 @@ test_case_do (TestCase    *test,
       if (argc != 2)
         BAD_COMMAND ("usage: %s <client-id>/<window-id>|none", argv[0]);
 
-      expected_window  = argv[1];
+      expected_window = argv[1];
       old_focus = display->focus_window;
 
       if (g_strcmp0 (expected_window, "none") == 0)
@@ -1480,14 +2273,175 @@ test_case_do (TestCase    *test,
             }
         }
     }
+  else if (strcmp (argv[0], "assert_keyboard_focus") == 0)
+    {
+      MetaWaylandCompositor *wayland_compositor;
+      MetaWaylandKeyboard *wayland_keyboard;
+      MetaWaylandSurface *focus_surface;
+      struct wl_resource *focus_surface_resource = NULL;
+
+      if (argc != 2)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>|none", argv[0]);
+
+      wayland_compositor = meta_context_get_wayland_compositor (test->context);
+      wayland_keyboard = wayland_compositor->seat->keyboard;
+      focus_surface =
+        meta_wayland_keyboard_get_focus_surface (wayland_keyboard);
+      if (focus_surface)
+        {
+          focus_surface_resource =
+            meta_wayland_surface_get_resource (focus_surface);
+        }
+
+      if (g_strcmp0 (argv[1], "none") == 0)
+        {
+          if (focus_surface)
+            {
+              g_set_error (error,
+                           META_TEST_CLIENT_ERROR,
+                           META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                           "Expected no keyboard focus, but found wl_surface#%d",
+                           wl_resource_get_id (focus_surface_resource));
+              return FALSE;
+            }
+        }
+      else
+        {
+          MetaTestClient *client;
+          const char *window_id;
+          MetaWindow *window;
+          MetaWaylandSurface *surface;
+          struct wl_resource *surface_resource;
+
+          if (!test_case_parse_window_id (test, argv[1],
+                                          &client, &window_id, error))
+            return FALSE;
+
+          if (meta_test_client_get_client_type (client) !=
+              META_WINDOW_CLIENT_TYPE_WAYLAND)
+            BAD_COMMAND ("%s only works with Wayland clients", argv[0]);
+
+          window = meta_test_client_find_window (client, window_id, error);
+          if (!window)
+            return FALSE;
+
+          surface = meta_window_get_wayland_surface (window);
+          surface_resource = meta_wayland_surface_get_resource (surface);
+
+          if (focus_surface &&
+              focus_surface != surface)
+            {
+              g_set_error (error,
+                           META_TEST_CLIENT_ERROR,
+                           META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                           "Expected keyboard focus wl_surface#%d, "
+                           "but found wl_surface#%d",
+                           wl_resource_get_id (surface_resource),
+                           wl_resource_get_id (focus_surface_resource));
+              return FALSE;
+            }
+          else if (!focus_surface)
+            {
+              g_set_error (error,
+                           META_TEST_CLIENT_ERROR,
+                           META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                           "Expected keyboard focus wl_surface#%d, but found none",
+                           wl_resource_get_id (surface_resource));
+              return FALSE;
+            }
+        }
+    }
+  else if (strcmp (argv[0], "assert_pointer_focus") == 0)
+    {
+      MetaWaylandCompositor *wayland_compositor;
+      MetaWaylandPointer *wayland_pointer;
+      MetaWaylandSurface *focus_surface;
+      struct wl_resource *focus_surface_resource = NULL;
+
+      if (argc != 2)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>|none", argv[0]);
+
+      wayland_compositor = meta_context_get_wayland_compositor (test->context);
+      wayland_pointer = wayland_compositor->seat->pointer;
+      focus_surface = meta_wayland_pointer_get_focus_surface (wayland_pointer);
+      if (focus_surface)
+        {
+          focus_surface_resource =
+            meta_wayland_surface_get_resource (focus_surface);
+        }
+
+      if (g_strcmp0 (argv[1], "none") == 0)
+        {
+          if (focus_surface)
+            {
+              g_set_error (error,
+                           META_TEST_CLIENT_ERROR,
+                           META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                           "Expected no pointer focus, but found wl_surface#%d",
+                           wl_resource_get_id (focus_surface_resource));
+              return FALSE;
+            }
+        }
+      else
+        {
+          MetaTestClient *client;
+          const char *window_id;
+          MetaWindow *window;
+          MetaWaylandSurface *surface;
+          struct wl_resource *surface_resource;
+
+          if (!test_case_parse_window_id (test, argv[1],
+                                          &client, &window_id, error))
+            return FALSE;
+
+          if (meta_test_client_get_client_type (client) !=
+              META_WINDOW_CLIENT_TYPE_WAYLAND)
+            BAD_COMMAND ("%s only works with Wayland clients", argv[0]);
+
+          window = meta_test_client_find_window (client, window_id, error);
+          if (!window)
+            return FALSE;
+
+          surface = meta_window_get_wayland_surface (window);
+          surface_resource = meta_wayland_surface_get_resource (surface);
+
+          if (focus_surface &&
+              focus_surface != surface)
+            {
+              g_set_error (error,
+                           META_TEST_CLIENT_ERROR,
+                           META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                           "Expected pointer focus wl_surface#%d, "
+                           "but found wl_surface#%d",
+                           wl_resource_get_id (surface_resource),
+                           wl_resource_get_id (focus_surface_resource));
+              return FALSE;
+            }
+          else if (!focus_surface)
+            {
+              g_set_error (error,
+                           META_TEST_CLIENT_ERROR,
+                           META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                           "Expected pointer focus wl_surface#%d, but found none",
+                           wl_resource_get_id (surface_resource));
+              return FALSE;
+            }
+        }
+    }
   else if (strcmp (argv[0], "assert_size") == 0)
     {
       MetaWindow *window;
+      int width;
+      int height;
+      int client_window_width;
+      int client_window_height;
+      g_autofree char *width_str = NULL;
+      g_autofree char *height_str = NULL;
 
       if (argc != 4)
         {
-          BAD_COMMAND("usage: %s <client-id>/<window-id> <width> <height>",
-                      argv[0]);
+          BAD_COMMAND ("usage: %s <client-id>/<window-id> <width> <height>",
+                       argv[0]);
         }
 
       MetaTestClient *client;
@@ -1499,19 +2453,26 @@ test_case_do (TestCase    *test,
       if (!window)
         return FALSE;
 
+      width = parse_window_size (window, argv[2]);
+      height = parse_window_size (window, argv[3]);
+      client_window_width = width;
+      client_window_height = height;
+
       if (META_IS_WINDOW_X11 (window) && meta_window_x11_get_frame (window))
         {
-          g_set_error (error,
-                       META_TEST_CLIENT_ERROR,
-                       META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
-                       "Can only assert size of CSD window");
-          return FALSE;
+          MetaFrameBorders frame_borders;
+
+          g_assert_true (meta_window_x11_get_frame_borders (window,
+                                                            &frame_borders));
+
+          client_window_width -=
+            frame_borders.visible.left + frame_borders.visible.right;
+          client_window_height -=
+            frame_borders.visible.top + frame_borders.visible.bottom;
         }
 
-      int width = parse_window_size (window, argv[2]);
-      int height = parse_window_size (window, argv[3]);
-      g_autofree char *width_str = g_strdup_printf ("%d", width);
-      g_autofree char *height_str = g_strdup_printf ("%d", height);
+      width_str = g_strdup_printf ("%d", client_window_width);
+      height_str = g_strdup_printf ("%d", client_window_height);
 
       if (!meta_test_client_do (client, error, argv[0],
                                 window_id,
@@ -1525,14 +2486,71 @@ test_case_do (TestCase    *test,
                                   error))
         return FALSE;
     }
-  else if (strcmp (argv[0], "assert_position") == 0)
+  else if (strcmp (argv[0], "assert_client_size") == 0)
     {
+      MetaTestClient *client;
+      const char *window_id;
       MetaWindow *window;
+      int width;
+      int height;
+      int client_window_width;
+      int client_window_height;
+      g_autofree char *width_str = NULL;
+      g_autofree char *height_str = NULL;
+      MtkRectangle client_content_rect;
 
       if (argc != 4)
         {
-          BAD_COMMAND("usage: %s <client-id>/<window-id> <x> <y>",
-                      argv[0]);
+          BAD_COMMAND ("usage: %s <client-id>/<window-id> <width> <height>",
+                       argv[0]);
+        }
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+      if (!window)
+        return FALSE;
+
+      width = parse_window_size (window, argv[2]);
+      height = parse_window_size (window, argv[3]);
+      client_window_width = width;
+      client_window_height = height;
+
+      width_str = g_strdup_printf ("%d", client_window_width);
+      height_str = g_strdup_printf ("%d", client_window_height);
+
+      if (!meta_test_client_do (client, error, argv[0],
+                                window_id,
+                                width_str,
+                                height_str,
+                                NULL))
+        return FALSE;
+
+      meta_window_get_client_content_rect (window, &client_content_rect);
+
+      if (client_content_rect.width != client_window_width ||
+          client_content_rect.height != client_window_height)
+        {
+          g_set_error (error,
+                       META_TEST_CLIENT_ERROR,
+                       META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                       "Expected client size %dx%d didn't match actual size %dx%d",
+                       client_window_width, client_window_height,
+                       client_content_rect.width, client_content_rect.height);
+          return FALSE;
+        }
+    }
+  else if (strcmp (argv[0], "assert_position") == 0)
+    {
+      MetaWindow *window;
+      int x;
+      int y;
+
+      if (argc != 4 && argc != 3)
+        {
+          BAD_COMMAND ("usage: %s <client-id>/<window-id> [<x> <y>|center]",
+                       argv[0]);
         }
 
       MetaTestClient *client;
@@ -1546,8 +2564,26 @@ test_case_do (TestCase    *test,
 
       MtkRectangle frame_rect;
       meta_window_get_frame_rect (window, &frame_rect);
-      int x = parse_window_size (window, argv[2]);
-      int y = parse_window_size (window, argv[3]);
+
+      if (argc == 4)
+        {
+          x = parse_window_size (window, argv[2]);
+          y = parse_window_size (window, argv[3]);
+        }
+      else if (strcmp (argv[2], "center") == 0)
+        {
+          MtkRectangle work_area;
+
+          meta_window_get_work_area_current_monitor (window, &work_area);
+
+          x = (int) roundf ((work_area.width - frame_rect.width) / 2.0f);
+          y = (int) roundf ((work_area.height - frame_rect.height) / 2.0f);
+        }
+      else
+        {
+          BAD_COMMAND ("Invalid symbolic position %s", argv[2]);
+        }
+
       if (frame_rect.x != x || frame_rect.y != y)
         {
           g_set_error (error,
@@ -1558,11 +2594,38 @@ test_case_do (TestCase    *test,
           return FALSE;
         }
     }
+  else if (strcmp (argv[0], "assert_minimized") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+      MetaWindow *window;
+      gboolean is_minimized = FALSE;
+
+      if (argc != 2)
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+      if (!window)
+        return FALSE;
+
+      g_object_get (window, "minimized", &is_minimized, NULL);
+      if (!is_minimized)
+        {
+          g_set_error (error,
+                       META_TEST_CLIENT_ERROR,
+                       META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                       "Expected window to be minimized");
+          return FALSE;
+        }
+    }
   else if (strcmp (argv[0], "stop_after_next") == 0 ||
            strcmp (argv[0], "continue") == 0)
     {
       if (argc != 2)
-        BAD_COMMAND("usage: %s <client-id>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>", argv[0]);
 
       MetaTestClient *client = test_case_lookup_client (test, argv[1], error);
       if (!client)
@@ -1574,7 +2637,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "clipboard-set") == 0)
     {
       if (argc != 4)
-        BAD_COMMAND("usage: %s <client-id> <mimetype> <text>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id> <mimetype> <text>", argv[0]);
 
       MetaTestClient *client = test_case_lookup_client (test, argv[1], error);
       if (!client)
@@ -1590,6 +2653,7 @@ test_case_do (TestCase    *test,
         meta_backend_get_monitor_manager (backend);
       MetaCrtcMode *crtc_mode;
       const MetaCrtcModeInfo *crtc_mode_info;
+      g_autolist (MetaVirtualModeInfo) mode_infos = NULL;
       MetaVirtualMonitor *monitor;
 
       if (argc != 4)
@@ -1601,17 +2665,18 @@ test_case_do (TestCase    *test,
 
       crtc_mode = meta_virtual_monitor_get_crtc_mode (monitor);
       crtc_mode_info = meta_crtc_mode_get_info (crtc_mode);
-      meta_virtual_monitor_set_mode (monitor,
-                                     atoi (argv[2]),
-                                     atoi (argv[3]),
-                                     crtc_mode_info->refresh_rate);
+
+      mode_infos =
+        g_list_append (mode_infos,
+                       meta_virtual_mode_info_new (atoi (argv[2]),
+                                                   atoi (argv[3]),
+                                                   crtc_mode_info->refresh_rate));
+
+      meta_virtual_monitor_set_modes (monitor, mode_infos);
       meta_monitor_manager_reload (monitor_manager);
     }
   else if (strcmp (argv[0], "add_monitor") == 0)
     {
-      MetaBackend *backend = meta_context_get_backend (test->context);
-      MetaMonitorManager *monitor_manager =
-        meta_backend_get_monitor_manager (backend);
       MetaVirtualMonitor *monitor;
       int width, height;
 
@@ -1622,9 +2687,107 @@ test_case_do (TestCase    *test,
       height = atoi (argv[3]);
 
       monitor = meta_create_test_monitor (test->context, width, height, 60.0);
-      meta_monitor_manager_reload (monitor_manager);
 
       g_hash_table_insert (test->virtual_monitors, g_strdup (argv[1]), monitor);
+    }
+  else if (strcmp (argv[0], "remove_monitor") == 0)
+    {
+      MetaBackend *backend = meta_context_get_backend (test->context);
+      MetaMonitorManager *monitor_manager =
+        meta_backend_get_monitor_manager (backend);
+
+      if (argc != 2)
+        BAD_COMMAND ("usage: %s <monitor-id>", argv[0]);
+
+      g_hash_table_remove (test->virtual_monitors, argv[1]);
+      meta_monitor_manager_reload (monitor_manager);
+    }
+  else if (strcmp (argv[0], "set_monitor_order") == 0)
+    {
+      MetaBackend *backend = meta_context_get_backend (test->context);
+      MetaMonitorManager *monitor_manager =
+        meta_backend_get_monitor_manager (backend);
+      MetaMonitorsConfig *current_config;
+      g_autoptr (MetaMonitorsConfig) new_config = NULL;
+      int i;
+      int total_width = 0;
+
+      if (argc < 2)
+        BAD_COMMAND ("usage: %s [<monitor-id>, ...]", argv[0]);
+
+      current_config =
+        meta_monitor_config_manager_get_current (monitor_manager->config_manager);
+      new_config =
+        meta_monitors_config_copy (current_config);
+
+      for (i = 1; i < argc; i++)
+        {
+          MetaVirtualMonitor *virtual_monitor;
+          MetaOutput *output;
+          MetaLogicalMonitorConfig *logical_monitor_config;
+
+          virtual_monitor =
+            g_hash_table_lookup (test->virtual_monitors, argv[i]);
+          if (!virtual_monitor)
+            BAD_COMMAND ("Unknown monitor %s", argv[1]);
+
+          output = meta_virtual_monitor_get_output (virtual_monitor);
+          logical_monitor_config =
+            find_logical_monitor_config (new_config,
+                                         meta_output_get_name (output));
+          logical_monitor_config->layout.x = total_width;
+          total_width += logical_monitor_config->layout.width;
+        }
+
+      if (!meta_monitor_manager_apply_monitors_config (monitor_manager,
+                                                       new_config,
+                                                       META_MONITORS_CONFIG_METHOD_TEMPORARY,
+                                                       error))
+        return FALSE;
+    }
+  else if (strcmp (argv[0], "assert_window_main_monitor") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+      MetaWindow *window;
+      MetaLogicalMonitor *logical_monitor;
+      const char *monitor_id;
+
+      if (argc != 3)
+        BAD_COMMAND ("usage: %s <window-id> <monitor-id>", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
+        return FALSE;
+
+      window = meta_test_client_find_window (client, window_id, error);
+      if (!window)
+        return FALSE;
+
+      monitor_id = argv[2];
+      logical_monitor = get_logical_monitor (test, monitor_id, error);
+      if (!logical_monitor)
+        return FALSE;
+
+      if (window->monitor != logical_monitor)
+        {
+          g_set_error (error,
+                       META_TEST_CLIENT_ERROR,
+                       META_TEST_CLIENT_ERROR_ASSERTION_FAILED,
+                       "Monitor %s (%d, %dx%d+%d+%d) is not the primary monitor of window %s (%d, %dx%d+%d+%d)",
+                       monitor_id,
+                       logical_monitor->number,
+                       logical_monitor->rect.width,
+                       logical_monitor->rect.height,
+                       logical_monitor->rect.x,
+                       logical_monitor->rect.y,
+                       window_id,
+                       window->monitor->number,
+                       window->monitor->rect.width,
+                       window->monitor->rect.height,
+                       window->monitor->rect.x,
+                       window->monitor->rect.y);
+          return FALSE;
+        }
     }
   else if (strcmp (argv[0], "assert_primary_monitor") == 0)
     {
@@ -1665,7 +2828,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "num_workspaces") == 0)
     {
       if (argc != 2)
-        BAD_COMMAND("usage: %s <num>", argv[0]);
+        BAD_COMMAND ("usage: %s <num>", argv[0]);
 
       MetaDisplay *display = meta_context_get_display (test->context);
       MetaWorkspaceManager *workspace_manager =
@@ -1678,7 +2841,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "activate_workspace") == 0)
     {
       if (argc != 2)
-        BAD_COMMAND("usage: %s <workspace-index>", argv[0]);
+        BAD_COMMAND ("usage: %s <workspace-index>", argv[0]);
 
       MetaDisplay *display = meta_context_get_display (test->context);
       MetaWorkspaceManager *workspace_manager =
@@ -1697,7 +2860,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "activate_workspace_with_focus") == 0)
     {
       if (argc != 3)
-        BAD_COMMAND("usage: %s <workspace-index> <window-id>", argv[0]);
+        BAD_COMMAND ("usage: %s <workspace-index> <window-id>", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -1726,7 +2889,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "assert_stacking_workspace") == 0)
     {
       if (argc < 2)
-        BAD_COMMAND("usage: %s <workspace-index> [<window-id1> ...]", argv[0]);
+        BAD_COMMAND ("usage: %s <workspace-index> [<window-id1> ...]", argv[0]);
 
       MetaDisplay *display = meta_context_get_display (test->context);
       MetaWorkspaceManager *workspace_manager =
@@ -1752,7 +2915,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "window_to_workspace") == 0)
     {
       if (argc != 3)
-        BAD_COMMAND("usage: %s <window-id> <workspace-index>", argv[0]);
+        BAD_COMMAND ("usage: %s <window-id> <workspace-index>", argv[0]);
 
       MetaTestClient *client;
       const char *window_id;
@@ -1786,8 +2949,10 @@ test_case_do (TestCase    *test,
       gboolean make_above;
 
       if (argc != 3 || !str_to_bool (argv[2], &make_above))
-        BAD_COMMAND("usage: %s <client-id>/<window-id> [true|false]",
-                    argv[0]);
+        {
+          BAD_COMMAND ("usage: %s <client-id>/<window-id> [true|false]",
+                       argv[0]);
+        }
 
       if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
         return FALSE;
@@ -1809,7 +2974,7 @@ test_case_do (TestCase    *test,
       MetaWindow *window;
 
       if (argc != 2)
-        BAD_COMMAND("usage: %s <client-id>/<window-id>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
 
       if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
         return FALSE;
@@ -1833,8 +2998,8 @@ test_case_do (TestCase    *test,
 
       if (argc != 3 || !str_to_bool (argv[2], &should_be_sticky))
         {
-          BAD_COMMAND("usage: %s <client-id>/<window-id> [true|false]",
-                      argv[0]);
+          BAD_COMMAND ("usage: %s <client-id>/<window-id> [true|false]",
+                       argv[0]);
         }
 
       if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
@@ -1859,7 +3024,7 @@ test_case_do (TestCase    *test,
   else if (strcmp (argv[0], "focus_default_window") == 0)
     {
       if (argc != 1)
-        BAD_COMMAND("usage: %s", argv[0]);
+        BAD_COMMAND ("usage: %s", argv[0]);
 
       MetaDisplay *display = meta_context_get_display (test->context);
       uint32_t timestamp = meta_display_get_current_time_roundtrip (display);
@@ -1868,23 +3033,50 @@ test_case_do (TestCase    *test,
     }
   else if (strcmp (argv[0], "move_cursor_to") == 0)
     {
-      if (argc != 3)
-        BAD_COMMAND("usage: %s <x> <y>", argv[0]);
-
       float x = (float) atof (argv[1]);
       float y = (float) atof (argv[2]);
 
-      clutter_virtual_input_device_notify_absolute_motion (test->pointer,
-                                                           CLUTTER_CURRENT_TIME,
-                                                           x, y);
+      if (argc != 3 && argc != 4)
+        BAD_COMMAND ("usage: %s <x> <y> [<interpolation duration (s/ms)>]", argv[0]);
+
+      if (argc == 4)
+        {
+          char *duration_str = argv[3];
+          int duration_ms;
+
+          if (g_str_has_suffix (duration_str, "ms"))
+            duration_ms = atoi (duration_str);
+          else if (g_str_has_suffix (duration_str, "s"))
+            duration_ms = s2ms (atoi (duration_str));
+          else
+            BAD_COMMAND ("Unknown interpolation time granularity");
+
+          if (!interpolate_pointer_motion (test, x, y, duration_ms, error))
+            return FALSE;
+        }
+      else
+        {
+          if (!warp_pointer_to (test, x, y, error))
+            return FALSE;
+        }
+    }
+  else if (strcmp (argv[0], "move_cursor") == 0)
+    {
+      float dx = (float) atof (argv[1]);
+      float dy = (float) atof (argv[2]);
+
+      if (argc != 3)
+        BAD_COMMAND ("usage: %s <dx> <dy>", argv[0]);
+
+      clutter_virtual_input_device_notify_relative_motion (test->pointer,
+                                                           g_get_monotonic_time (),
+                                                           dx, dy);
       meta_flush_input (test->context);
-      if (!test_case_dispatch (test, error))
-        return FALSE;
     }
   else if (strcmp (argv[0], "click") == 0)
     {
       if (argc != 1)
-        BAD_COMMAND("usage: %s", argv[0]);
+        BAD_COMMAND ("usage: %s", argv[0]);
 
       clutter_virtual_input_device_notify_button (test->pointer,
                                                   CLUTTER_CURRENT_TIME,
@@ -1896,13 +3088,63 @@ test_case_do (TestCase    *test,
                                                   CLUTTER_BUTTON_STATE_RELEASED);
       meta_flush_input (test->context);
     }
+  else if (strcmp (argv[0], "click_and_hold") == 0)
+    {
+      if (argc != 1)
+        BAD_COMMAND ("usage: %s", argv[0]);
+
+      clutter_virtual_input_device_notify_button (test->pointer,
+                                                  CLUTTER_CURRENT_TIME,
+                                                  CLUTTER_BUTTON_PRIMARY,
+                                                  CLUTTER_BUTTON_STATE_PRESSED);
+      meta_flush_input (test->context);
+      if (!test_case_dispatch (test, error))
+        return FALSE;
+    }
+  else if (strcmp (argv[0], "release_click") == 0)
+    {
+      if (argc != 1)
+        BAD_COMMAND ("usage: %s", argv[0]);
+
+      clutter_virtual_input_device_notify_button (test->pointer,
+                                                  CLUTTER_CURRENT_TIME,
+                                                  CLUTTER_BUTTON_PRIMARY,
+                                                  CLUTTER_BUTTON_STATE_RELEASED);
+      meta_flush_input (test->context);
+      if (!test_case_dispatch (test, error))
+        return FALSE;
+    }
+  else if (strcmp (argv[0], "key_press") == 0 ||
+           strcmp (argv[0], "key_release") == 0)
+    {
+      ClutterKeyState key_state;
+      int key;
+
+      if (argc != 2)
+        BAD_COMMAND ("usage: %s <key-code>", argv[0]);
+
+      key_state = strcmp (argv[0], "key_press") == 0 ?
+        CLUTTER_KEY_STATE_PRESSED : CLUTTER_KEY_STATE_RELEASED;
+
+      key = libevdev_event_code_from_name (EV_KEY, argv[1]);
+      if (key == -1)
+        BAD_COMMAND ("Invalid key code %s", argv[1]);
+
+      clutter_virtual_input_device_notify_key (test->keyboard,
+                                               CLUTTER_CURRENT_TIME,
+                                               key, key_state);
+
+      meta_flush_input (test->context);
+      if (!test_case_dispatch (test, error))
+        return FALSE;
+    }
   else if (strcmp (argv[0], "set_pref") == 0)
     {
       GSettings *wm;
       GSettings *mutter;
 
       if (argc != 3)
-        BAD_COMMAND("usage: %s <KEY> <VALUE>", argv[0]);
+        BAD_COMMAND ("usage: %s <KEY> <VALUE>", argv[0]);
 
       wm = g_settings_new ("org.gnome.desktop.wm.preferences");
       g_assert_nonnull (wm);
@@ -1913,7 +3155,7 @@ test_case_do (TestCase    *test,
         {
           gboolean value;
           if (!str_to_bool (argv[2], &value))
-            BAD_COMMAND("usage: %s %s [true|false]", argv[0], argv[1]);
+            BAD_COMMAND ("usage: %s %s [true|false]", argv[0], argv[1]);
 
           g_assert_true (g_settings_set_boolean (wm, "raise-on-click", value));
         }
@@ -1928,7 +3170,7 @@ test_case_do (TestCase    *test,
           else if (g_ascii_strcasecmp (argv[2], "mouse") == 0)
             mode = G_DESKTOP_FOCUS_MODE_MOUSE;
           else
-            BAD_COMMAND("usage: %s %s [click|sloppy|mouse]", argv[0], argv[1]);
+            BAD_COMMAND ("usage: %s %s [click|sloppy|mouse]", argv[0], argv[1]);
 
           g_assert_true (g_settings_set_enum (wm, "focus-mode", mode));
         }
@@ -1936,7 +3178,7 @@ test_case_do (TestCase    *test,
         {
           gboolean value;
           if (!str_to_bool (argv[2], &value))
-            BAD_COMMAND("usage: %s %s [true|false]", argv[0], argv[1]);
+            BAD_COMMAND ("usage: %s %s [true|false]", argv[0], argv[1]);
 
           g_assert_true (g_settings_set_boolean (mutter, "workspaces-only-on-primary", value));
         }
@@ -1944,7 +3186,7 @@ test_case_do (TestCase    *test,
         {
           gboolean value;
           if (!str_to_bool (argv[2], &value))
-            BAD_COMMAND("usage: %s %s [true|false]", argv[0], argv[1]);
+            BAD_COMMAND ("usage: %s %s [true|false]", argv[0], argv[1]);
 
           g_assert_true (g_settings_set_boolean (mutter, "focus-change-on-pointer-rest", value));
         }
@@ -1952,7 +3194,7 @@ test_case_do (TestCase    *test,
         {
           gboolean value;
           if (!str_to_bool (argv[2], &value))
-            BAD_COMMAND("usage: %s %s [true|false]", argv[0], argv[1]);
+            BAD_COMMAND ("usage: %s %s [true|false]", argv[0], argv[1]);
 
           g_assert_true (g_settings_set_boolean (wm, "auto-raise", value));
         }
@@ -1967,14 +3209,35 @@ test_case_do (TestCase    *test,
           gboolean value;
 
           if (!str_to_bool (argv[2], &value))
-            BAD_COMMAND("usage: %s %s [true|false]", argv[0], argv[1]);
+            BAD_COMMAND ("usage: %s %s [true|false]", argv[0], argv[1]);
 
           g_assert_true (g_settings_set_boolean (mutter, "center-new-windows",
                                                  value));
         }
-      else {
-        BAD_COMMAND("Unknown preference %s", argv[1]);
-      }
+      else if (strcmp (argv[1], "auto-maximize") == 0)
+        {
+          gboolean value;
+
+          if (!str_to_bool (argv[2], &value))
+            BAD_COMMAND ("usage: %s %s [true|false]", argv[0], argv[1]);
+
+          g_assert_true (g_settings_set_boolean (mutter, "auto-maximize",
+                                                 value));
+        }
+      else if (strcmp (argv[1], "edge-tiling") == 0)
+        {
+          gboolean value;
+
+          if (!str_to_bool (argv[2], &value))
+            BAD_COMMAND ("usage: %s %s [true|false]", argv[0], argv[1]);
+
+          g_assert_true (g_settings_set_boolean (mutter, "edge-tiling",
+                                                 value));
+        }
+      else
+        {
+          BAD_COMMAND ("Unknown preference %s", argv[1]);
+        }
     }
   else if (strcmp (argv[0], "toggle_overview") == 0)
     {
@@ -1996,7 +3259,7 @@ test_case_do (TestCase    *test,
       ClutterActor *clone;
 
       if (argc != 2)
-        BAD_COMMAND("usage: %s <client-id>/<window-id>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
 
       if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
         return FALSE;
@@ -2036,7 +3299,7 @@ test_case_do (TestCase    *test,
       ClutterActor *clone;
 
       if (argc != 2)
-        BAD_COMMAND("usage: %s <client-id>/<window-id>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
 
       if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
         return FALSE;
@@ -2064,10 +3327,9 @@ test_case_do (TestCase    *test,
       MetaTestClient *client;
       const char *window_id;
       MetaWindow *window;
-      MetaWindowActor *window_actor;
 
       if (argc != 2)
-        BAD_COMMAND("usage: %s <client-id>/<window-id>", argv[0]);
+        BAD_COMMAND ("usage: %s <client-id>/<window-id>", argv[0]);
 
       if (!test_case_parse_window_id (test, argv[1], &client, &window_id, error))
         return FALSE;
@@ -2076,16 +3338,7 @@ test_case_do (TestCase    *test,
       if (!window)
         return FALSE;
 
-      window_actor = meta_window_actor_from_window (window);
-      g_object_add_weak_pointer (G_OBJECT (window_actor),
-                                 (gpointer *) &window_actor);
-      while (window_actor && meta_window_actor_effect_in_progress (window_actor))
-        g_main_context_iteration (NULL, TRUE);
-      if (window_actor)
-        {
-          g_object_remove_weak_pointer (G_OBJECT (window_actor),
-                                        (gpointer *) &window_actor);
-        }
+      meta_wait_for_effects (window);
     }
   else if (argc > 2 && g_str_equal (argv[1], "=>"))
     {
@@ -2114,9 +3367,177 @@ test_case_do (TestCase    *test,
                                   G_CALLBACK (test_case_signal_cb),
                                   test_case_args);
     }
+  else if (strcmp (argv[0], "popup") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+      const char *parent_id;
+
+      if (argc != 3)
+        BAD_COMMAND ("usage: %s <client-id>/<popup-id> <parent-id>", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1],
+                                      &client, &window_id, error))
+        return FALSE;
+
+      parent_id = argv[2];
+
+      if (!meta_test_client_do (client, error,
+                                argv[0], window_id,
+                                parent_id,
+                                NULL))
+        return FALSE;
+
+      if (!track_popup (test, client, window_id, parent_id, error))
+        return FALSE;
+    }
+  else if (strcmp (argv[0], "popup_at") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+      const char *parent_id;
+      g_autoptr (GStrvBuilder) args_builder = NULL;
+      g_auto (GStrv) args = NULL;
+      int i;
+
+      if (argc < 6)
+        {
+          BAD_COMMAND ("usage: %s <client-id>/<popup-id> <parent-id> "
+                       "<top|bottom|left|right|center> "
+                       "<width> <height> [<grab>,<resize>,<flip>]", argv[0]);
+        }
+
+      if (!test_case_parse_window_id (test, argv[1],
+                                      &client, &window_id, error))
+        return FALSE;
+
+      parent_id = argv[2];
+
+      args_builder = g_strv_builder_new ();
+      g_strv_builder_add_many (args_builder,
+                               argv[0],
+                               window_id,
+                               parent_id,
+                               NULL);
+      for (i = 3; i < argc; i++)
+        g_strv_builder_add (args_builder, argv[i]);
+
+      args = g_strv_builder_end (args_builder);
+      if (!meta_test_client_do_strv (client, (const char **) args, error))
+        return FALSE;
+
+      if (!track_popup (test, client, window_id, parent_id, error))
+        return FALSE;
+    }
+  else if (strcmp (argv[0], "dismiss") == 0)
+    {
+      MetaTestClient *client;
+      const char *window_id;
+
+      if (argc != 2)
+        BAD_COMMAND ("usage: %s <client-id>/<popup-id>", argv[0]);
+
+      if (!test_case_parse_window_id (test, argv[1],
+                                      &client, &window_id, error))
+        return FALSE;
+
+      if (!meta_test_client_do (client, error,
+                                argv[0], window_id,
+                                NULL))
+        return FALSE;
+
+      g_hash_table_remove (test->popups, argv[1]);
+
+      if (!test_case_wait (test, error))
+        return FALSE;
+    }
+  else if (strcmp (argv[0], "map_overlay") == 0)
+    {
+      MetaBackend *backend = meta_context_get_backend (test->context);
+      ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+      ClutterActor *actor;
+
+      if (argc != 1)
+        BAD_COMMAND ("usage: %s", argv[0]);
+
+      if (test->overlay)
+        BAD_COMMAND ("Overlay already mapped");
+
+      actor = clutter_actor_new ();
+      g_object_bind_property (G_OBJECT (stage), "size",
+                              G_OBJECT (actor), "size",
+                              G_BINDING_SYNC_CREATE);
+      clutter_actor_set_reactive (actor, TRUE);
+      clutter_actor_insert_child_at_index (CLUTTER_ACTOR (stage), actor, -1);
+
+      test->grab = clutter_stage_grab (stage, actor);
+      test->overlay = actor;
+    }
+  else if (strcmp (argv[0], "unmap_overlay") == 0)
+    {
+      if (argc != 1)
+        BAD_COMMAND ("usage: %s", argv[0]);
+
+      if (!test->overlay)
+        BAD_COMMAND ("Overlay not mapped");
+
+      clutter_grab_dismiss (test->grab);
+      g_clear_object (&test->grab);
+      g_clear_pointer (&test->overlay, clutter_actor_destroy);
+    }
+  else if (strcmp (argv[0], "create_barrier") == 0)
+    {
+      MetaBackend *backend = meta_context_get_backend (test->context);
+      char *name;
+      int x1, y1, x2, y2;
+      MetaBarrierDirection directions;
+      MetaBarrierFlags flags = META_BARRIER_FLAG_NONE;
+      g_autoptr (MetaBarrier) barrier = NULL;
+
+      if (argc != 7 && argc != 8)
+        BAD_COMMAND ("usage: %s name x1 y1 x2 y2 directions [flags]", argv[0]);
+
+      name = argv[1];
+      if (g_hash_table_lookup (test->barriers, name))
+        BAD_COMMAND ("Barrier %s already created", name);
+
+      if (!parse_box (argv[2], argv[3], argv[4], argv[5],
+                     &x1, &y1, &x2, &y2,
+                     error))
+        return FALSE;
+
+      if (!parse_barrier_directions (argv[6], &directions, error))
+        return FALSE;
+
+      if (argc == 8)
+        {
+          if (parse_barrier_flags (argv[6], &flags, error))
+            return FALSE;
+        }
+
+      barrier = meta_barrier_new (backend, x1, y1, x2, y2,
+                                  directions, flags,
+                                  error);
+      if (!barrier)
+        return FALSE;
+
+      g_hash_table_insert (test->barriers, g_strdup (name), barrier);
+    }
+  else if (strcmp (argv[0], "destroy_barrier") == 0)
+    {
+      char *name;
+
+      if (argc != 2)
+        BAD_COMMAND ("usage: %s name", argv[0]);
+
+      name = argv[1];
+
+      if (!g_hash_table_remove (test->barriers, name))
+        BAD_COMMAND ("Barrier %s not found", name);
+    }
   else
     {
-      BAD_COMMAND("Unknown command %s", argv[0]);
+      BAD_COMMAND ("Unknown command %s", argv[0]);
     }
 
   return TRUE;
@@ -2133,6 +3554,8 @@ test_case_destroy (TestCase *test,
   GHashTableIter iter;
   gpointer key, value;
   MetaDisplay *display;
+
+  g_clear_pointer (&test->overlay, clutter_actor_destroy);
 
   if (test->cloned_windows)
     {
@@ -2171,9 +3594,102 @@ test_case_destroy (TestCase *test,
   g_hash_table_destroy (test->clients);
   g_hash_table_unref (test->virtual_monitors);
   g_object_unref (test->pointer);
+  g_object_unref (test->keyboard);
+  g_clear_pointer (&test->popups, g_hash_table_unref);
+  g_hash_table_unref (test->barriers);
+  g_main_loop_unref (test->loop);
   g_free (test);
 
   return TRUE;
+}
+
+static void
+check_window_has_transient_child (MetaWindow *window,
+                                  MetaWindow *transient_child)
+{
+  GPtrArray *transient_children;
+
+  transient_children = meta_window_get_transient_children (window);
+  g_assert_nonnull (transient_children);
+  g_assert_true (g_ptr_array_find (transient_children, transient_child, NULL));
+}
+
+static void
+sanity_check_transient_for (MetaWindow *window,
+                            GList      *windows)
+{
+  if (window->transient_for)
+    {
+      g_assert_nonnull (g_list_find (windows, window->transient_for));
+
+      check_window_has_transient_child (window->transient_for, window);
+    }
+}
+
+static void
+sanity_check_transient_children (MetaWindow *window,
+                                 GList      *windows)
+{
+  GPtrArray *transient_children;
+
+  transient_children = meta_window_get_transient_children (window);
+  if (transient_children &&
+      transient_children->len > 0)
+    {
+      int i;
+
+      for (i = 0; i < transient_children->len; i++)
+        {
+          MetaWindow *transient_child =
+            g_ptr_array_index (transient_children, i);
+
+          g_assert_nonnull (g_list_find (windows, transient_child));
+        }
+    }
+}
+
+static void
+sanity_check_monitor (MetaWindow *window)
+{
+  if (!meta_window_is_hidden (window))
+    {
+      MetaContext *context = meta_display_get_context (window->display);
+      MetaBackend *backend = meta_context_get_backend (context);
+      MetaMonitorManager *monitor_manager =
+        meta_backend_get_monitor_manager (backend);
+
+      if (meta_monitor_manager_is_headless (monitor_manager))
+        {
+          g_assert_null (window->monitor);
+        }
+      else
+        {
+          MtkRectangle rect;
+
+          g_assert_nonnull (window->monitor);
+
+          rect = meta_window_config_get_rect (window->config);
+          g_assert_true (mtk_rectangle_overlap (&rect, &window->monitor->rect));
+        }
+    }
+}
+
+static void
+sanity_check (MetaContext *context)
+{
+  MetaDisplay *display = meta_context_get_display (context);
+  g_autoptr (GList) windows = NULL;
+  GList *l;
+
+  windows = meta_display_list_all_windows (display);
+  for (l = windows; l; l = l->next)
+    {
+      MetaWindow *window = l->data;
+
+      sanity_check_transient_for (window, windows);
+      sanity_check_transient_children (window, windows);
+      sanity_check_monitor (window);
+    }
 }
 
 /**********************************************************************/
@@ -2204,17 +3720,27 @@ run_test (MetaContext *context,
   int line_no = 0;
   while (error == NULL)
     {
-      char *line = g_data_input_stream_read_line_utf8 (in, NULL, NULL, &error);
+      g_autofree char *line = NULL;
+      int argc;
+      g_auto (GStrv) argv = NULL;
+
+      line = g_data_input_stream_read_line_utf8 (in, NULL, NULL, &error);
       if (line == NULL)
         break;
 
       line_no++;
 
-      int argc;
-      char **argv = NULL;
       if (!g_shell_parse_argv (line, &argc, &argv, &error))
         {
           if (g_error_matches (error, G_SHELL_ERROR, G_SHELL_ERROR_EMPTY_STRING))
+            {
+              g_clear_error (&error);
+              goto next;
+            }
+
+          /* Prior to glib 2.85.0, empty comment lines "#" emitted this */
+          if (g_error_matches (error, G_SHELL_ERROR, G_SHELL_ERROR_BAD_QUOTING) &&
+              line[0] == '#')
             {
               g_clear_error (&error);
               goto next;
@@ -2228,9 +3754,8 @@ run_test (MetaContext *context,
     next:
       if (error)
         g_prefix_error (&error, "%d: ", line_no);
-
-      g_free (line);
-      g_strfreev (argv);
+      else
+        sanity_check (context);
     }
 
   {

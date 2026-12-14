@@ -38,6 +38,21 @@ meta_test_remote_desktop_emit_after_unbind (void)
   meta_wait_test_process (subprocess);
 }
 
+static void
+set_keymap_cb (GObject      *source_object,
+               GAsyncResult *result,
+               gpointer      user_data)
+{
+  MetaBackend *backend = META_BACKEND (source_object);
+  gboolean *done = user_data;
+  g_autoptr (GError) error = NULL;
+
+  g_assert_true (meta_backend_set_keymap_finish (backend, result, &error));
+  g_assert_no_error (error);
+
+  *done = TRUE;
+}
+
 static gboolean
 remote_desktop_test_client_command (int      argc,
                                     GStrv    argv,
@@ -54,9 +69,20 @@ remote_desktop_test_client_command (int      argc,
       MetaBackend *backend = meta_context_get_backend (test_context);
       const char *layout = argv[1];
       const char *variant = argv[2];
+      g_autoptr (MetaKeymapDescription) keymap_description = NULL;
+      gboolean done = FALSE;
 
       g_debug ("Switching keyboard layout to %s, %s", layout, variant);
-      meta_backend_set_keymap (backend, layout, variant, "", "");
+      keymap_description = meta_keymap_description_new_from_rules (NULL,
+                                                                   layout,
+                                                                   variant,
+                                                                   NULL,
+                                                                   NULL,
+                                                                   NULL);
+      meta_backend_set_keymap_async (backend, keymap_description, 0,
+                                     NULL, set_keymap_cb, &done);
+      while (!done)
+        g_main_context_iteration (NULL, TRUE);
 
       return TRUE;
     }
@@ -130,9 +156,7 @@ meta_test_remote_desktop_change_viewport (void)
 
   meta_flush_input (test_context);
 
-  clutter_seat_query_state (seat,
-                            clutter_seat_get_pointer (seat),
-                            NULL, &pos, NULL);
+  clutter_seat_query_state (seat, NULL, &pos, NULL);
 
   g_assert_cmpfloat_with_epsilon (pos.x, 1.0f, DBL_EPSILON);
   g_assert_cmpfloat_with_epsilon (pos.y, 1.0f, DBL_EPSILON);

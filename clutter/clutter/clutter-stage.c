@@ -53,6 +53,7 @@
 #include "clutter/clutter-debug.h"
 #include "clutter/clutter-enum-types.h"
 #include "clutter/clutter-event-private.h"
+#include "clutter/clutter-focus-private.h"
 #include "clutter/clutter-frame-clock.h"
 #include "clutter/clutter-frame.h"
 #include "clutter/clutter-grab-private.h"
@@ -66,6 +67,7 @@
 #include "clutter/clutter-pick-context-private.h"
 #include "clutter/clutter-private.h"
 #include "clutter/clutter-seat-private.h"
+#include "clutter/clutter-sprite-private.h"
 #include "clutter/clutter-stage-manager-private.h"
 #include "clutter/clutter-stage-private.h"
 #include "clutter/clutter-stage-view-private.h"
@@ -77,38 +79,13 @@
 
 typedef struct _PickRecord
 {
-  graphene_point_t vertex[4];
   ClutterActor *actor;
-  int clip_stack_top;
 } PickRecord;
 
 typedef struct _PickClipRecord
 {
   int prev;
-  graphene_point_t vertex[4];
 } PickClipRecord;
-
-typedef struct _EventReceiver
-{
-  ClutterActor *actor;
-  ClutterEventPhase phase;
-
-  ClutterAction *action;
-} EventReceiver;
-
-typedef struct _PointerDeviceEntry
-{
-  ClutterStage *stage;
-  ClutterInputDevice *device;
-  ClutterEventSequence *sequence;
-  graphene_point_t coords;
-  ClutterActor *current_actor;
-  MtkRegion *clear_area;
-
-  unsigned int press_count;
-  ClutterActor *implicit_grab_actor;
-  GArray *event_emission_chain;
-} PointerDeviceEntry;
 
 typedef struct _ClutterStagePrivate
 {
@@ -121,25 +98,17 @@ typedef struct _ClutterStagePrivate
   graphene_matrix_t view;
   float viewport[4];
 
-  ClutterActor *key_focused_actor;
-
   ClutterGrab *topmost_grab;
-  ClutterGrabState grab_state;
 
   GQueue *event_queue;
-  GPtrArray *cur_event_actors;
-  GArray *cur_event_emission_chain;
 
   GSList *pending_relayouts;
 
-  int update_freeze_count;
-
   gboolean update_scheduled;
 
-  GHashTable *pointer_devices;
-  GHashTable *touch_sequences;
-
   GPtrArray *all_active_gestures;
+
+  ClutterActor *chrome_actor;
 
   guint actor_needs_immediate_relayout : 1;
   gboolean is_active;
@@ -160,7 +129,6 @@ static GParamSpec *obj_props[PROP_LAST] = { NULL, };
 
 enum
 {
-  DELETE_EVENT,
   BEFORE_UPDATE,
   PREPARE_FRAME,
   BEFORE_PAINT,
@@ -169,7 +137,6 @@ enum
   AFTER_UPDATE,
   PAINT_VIEW,
   PRESENTED,
-  GL_VIDEO_MEMORY_PURGED,
 
   LAST_SIGNAL
 };
@@ -178,20 +145,17 @@ static guint stage_signals[LAST_SIGNAL] = { 0, };
 
 static const CoglColor default_stage_color = { 255, 255, 255, 255 };
 
-static void free_pointer_device_entry (PointerDeviceEntry *entry);
-static void free_event_receiver (EventReceiver *receiver);
 static void clutter_stage_update_view_perspective (ClutterStage *stage);
 static void clutter_stage_set_viewport (ClutterStage *stage,
                                         float         width,
                                         float         height);
 
-static ClutterActor * clutter_stage_pick_and_update_device (ClutterStage             *stage,
-                                                            ClutterInputDevice       *device,
-                                                            ClutterEventSequence     *sequence,
-                                                            ClutterInputDevice       *source_device,
-                                                            ClutterDeviceUpdateFlags  flags,
-                                                            graphene_point_t          point,
-                                                            uint32_t                  time_ms);
+static void clutter_stage_pick_and_update_sprite (ClutterStage             *stage,
+                                                  ClutterSprite            *sprite,
+                                                  ClutterInputDevice       *source_device,
+                                                  ClutterDeviceUpdateFlags  flags,
+                                                  graphene_point_t          point,
+                                                  uint32_t                  time_ms);
 
 G_DEFINE_TYPE_WITH_PRIVATE (ClutterStage, clutter_stage, CLUTTER_TYPE_ACTOR)
 
@@ -638,20 +602,6 @@ clutter_stage_hide (ClutterActor *self)
   CLUTTER_ACTOR_CLASS (clutter_stage_parent_class)->hide (self);
 }
 
-static void
-clutter_stage_emit_key_focus_event (ClutterStage *stage,
-                                    gboolean      focus_in)
-{
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
-
-  if (priv->key_focused_actor == NULL)
-    return;
-
-  _clutter_actor_set_has_key_focus (CLUTTER_ACTOR (stage), focus_in);
-
-  g_object_notify_by_pspec (G_OBJECT (stage), obj_props[PROP_KEY_FOCUS]);
-}
-
 gboolean
 clutter_stage_is_active (ClutterStage *stage)
 {
@@ -670,6 +620,10 @@ clutter_stage_set_active (ClutterStage *stage,
 {
   ClutterStagePrivate *priv;
   AtkObject *accessible;
+  ClutterContext *context;
+  ClutterBackend *backend;
+  ClutterKeyFocus *key_focus;
+  ClutterActor *focus_actor;
 
   g_return_if_fail (CLUTTER_IS_STAGE (stage));
 
@@ -697,7 +651,17 @@ clutter_stage_set_active (ClutterStage *stage,
         g_signal_emit_by_name (accessible, "deactivate", 0);
     }
 
-  clutter_stage_emit_key_focus_event (stage, is_active);
+  context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
+  backend = clutter_context_get_backend (context);
+  key_focus = clutter_backend_get_key_focus (backend, stage);
+
+  focus_actor =
+    clutter_focus_get_current_actor (CLUTTER_FOCUS (key_focus));
+
+  if (clutter_focus_set_current_actor (CLUTTER_FOCUS (key_focus),
+                                       focus_actor, NULL,
+                                       CLUTTER_CURRENT_TIME))
+    g_object_notify_by_pspec (G_OBJECT (stage), obj_props[PROP_KEY_FOCUS]);
 }
 
 void
@@ -792,6 +756,8 @@ clutter_stage_compress_motion (ClutterStage       *stage,
 CLUTTER_EXPORT void
 _clutter_stage_process_queued_events (ClutterStage *stage)
 {
+  ClutterContext *context;
+  ClutterBackend *backend;
   ClutterStagePrivate *priv;
   GList *events, *l;
 
@@ -809,20 +775,20 @@ _clutter_stage_process_queued_events (ClutterStage *stage)
 
   /* Steal events before starting processing to avoid reentrancy
    * issues */
-  events = priv->event_queue->head;
-  priv->event_queue->head = NULL;
+  events = g_steal_pointer (&priv->event_queue->head);
   priv->event_queue->tail = NULL;
   priv->event_queue->length = 0;
+
+  context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
+  backend = clutter_context_get_backend (context);
 
   for (l = events; l != NULL; l = l->next)
     {
       ClutterEvent *event;
       ClutterEvent *next_event;
-      ClutterInputDevice *device;
-      ClutterInputDevice *next_device;
-      ClutterInputDeviceTool *tool;
-      ClutterInputDeviceTool *next_tool;
-      gboolean check_device = FALSE;
+      ClutterSprite *sprite = NULL;
+      ClutterSprite *next_sprite = NULL;
+      gboolean check_sprite = FALSE;
 
       event = l->data;
       next_event = l->next ? l->next->data : NULL;
@@ -831,22 +797,18 @@ _clutter_stage_process_queued_events (ClutterStage *stage)
                                "Clutter::Stage::process_queued_events#event()");
       COGL_TRACE_DESCRIBE (ProcessEvent, clutter_event_get_name (event));
 
-      device = clutter_event_get_device (event);
-      tool = clutter_event_get_device_tool (event);
+      if (clutter_event_type (event) == CLUTTER_MOTION ||
+          clutter_event_type (event) == CLUTTER_TOUCH_UPDATE)
+        {
+          sprite = clutter_backend_get_sprite (backend, stage, event);
 
-      if (next_event != NULL)
-        {
-          next_device = clutter_event_get_device (next_event);
-          next_tool = clutter_event_get_device_tool (next_event);
-        }
-      else
-        {
-          next_device = NULL;
-          next_tool = NULL;
+          if (next_event != NULL &&
+              (clutter_event_type (event) == clutter_event_type (next_event)))
+            next_sprite = clutter_backend_get_sprite (backend, stage, next_event);
         }
 
-      if (device != NULL && next_device != NULL)
-        check_device = TRUE;
+      if (sprite != NULL && next_sprite != NULL)
+        check_sprite = TRUE;
 
       /* Skip consecutive motion events coming from the same device. */
       if (next_event != NULL)
@@ -858,7 +820,7 @@ _clutter_stage_process_queued_events (ClutterStage *stage)
           if (clutter_event_type (event) == CLUTTER_MOTION &&
               (clutter_event_type (next_event) == CLUTTER_MOTION ||
                clutter_event_type (next_event) == CLUTTER_LEAVE) &&
-              (!check_device || (device == next_device && tool == next_tool)))
+              (!check_sprite || (sprite == next_sprite)))
             {
               CLUTTER_NOTE (EVENT,
                             "Omitting motion event at %d, %d",
@@ -885,7 +847,7 @@ _clutter_stage_process_queued_events (ClutterStage *stage)
                    clutter_event_type (next_event) == CLUTTER_TOUCH_UPDATE &&
                    clutter_event_get_event_sequence (event) ==
                    clutter_event_get_event_sequence (next_event) &&
-                   (!check_device || (device == next_device)))
+                   (!check_sprite || (sprite == next_sprite)))
             {
               CLUTTER_NOTE (EVENT,
                             "Omitting touch update event at %d, %d",
@@ -1208,21 +1170,25 @@ static void
 on_seat_unfocus_inhibited_changed (ClutterStage *stage,
                                    ClutterSeat  *seat)
 {
-  ClutterInputDevice *device;
+  ClutterContext *context =
+    clutter_actor_get_context (CLUTTER_ACTOR (stage));
+  ClutterBackend *backend = clutter_context_get_backend (context);
+  ClutterSprite *sprite = clutter_backend_get_pointer_sprite (backend, stage);
   graphene_point_t point = GRAPHENE_POINT_INIT_ZERO;
 
-  device = clutter_seat_get_pointer (seat);
-
-  if (!clutter_stage_get_device_coords (stage, device, NULL, &point))
-    return;
-
-  clutter_stage_pick_and_update_device (stage,
-                                        device,
-                                        NULL, NULL,
-                                        CLUTTER_DEVICE_UPDATE_IGNORE_CACHE |
-                                        CLUTTER_DEVICE_UPDATE_EMIT_CROSSING,
-                                        point,
-                                        CLUTTER_CURRENT_TIME);
+  if (clutter_seat_is_unfocus_inhibited (seat))
+    {
+      clutter_sprite_get_coords (sprite, &point);
+      clutter_stage_pick_and_update_sprite (stage, sprite, NULL,
+                                            CLUTTER_DEVICE_UPDATE_IGNORE_CACHE,
+                                            point,
+                                            CLUTTER_CURRENT_TIME);
+    }
+  else
+    {
+      clutter_focus_set_current_actor (CLUTTER_FOCUS (sprite), NULL,
+                                       NULL, CLUTTER_CURRENT_TIME);
+    }
 }
 
 static void
@@ -1231,14 +1197,15 @@ clutter_stage_constructed (GObject *gobject)
   ClutterStage *self = CLUTTER_STAGE (gobject);
   ClutterContext *context =
     clutter_actor_get_context (CLUTTER_ACTOR (self));
+  ClutterBackend *backend =
+    clutter_context_get_backend (context);
   ClutterStageManager *stage_manager =
     clutter_context_get_stage_manager (context);
   MtkRectangle geom = { 0, };
   ClutterStagePrivate *priv;
   ClutterStageWindow *impl;
-  ClutterBackend *backend;
   ClutterSeat *seat;
-  GError *error;
+  g_autoptr (GError) error = NULL;
 
   /* a stage is a top-level object */
   CLUTTER_SET_PRIVATE_FLAGS (self, CLUTTER_IS_TOPLEVEL);
@@ -1246,9 +1213,7 @@ clutter_stage_constructed (GObject *gobject)
   priv = clutter_stage_get_instance_private (self);
 
   CLUTTER_NOTE (BACKEND, "Creating stage from the default backend");
-  backend = clutter_context_get_backend (context);
 
-  error = NULL;
   impl = _clutter_backend_create_stage (backend, self, &error);
 
   if (G_LIKELY (impl != NULL))
@@ -1262,25 +1227,12 @@ clutter_stage_constructed (GObject *gobject)
         {
           g_critical ("Unable to create a new stage implementation: %s",
                       error->message);
-          g_error_free (error);
         }
       else
         g_critical ("Unable to create a new stage implementation.");
     }
 
   priv->event_queue = g_queue_new ();
-  priv->cur_event_actors = g_ptr_array_sized_new (32);
-  priv->cur_event_emission_chain =
-    g_array_sized_new (FALSE, TRUE, sizeof (EventReceiver), 32);
-  g_array_set_clear_func (priv->cur_event_emission_chain,
-                          (GDestroyNotify) free_event_receiver);
-
-  priv->pointer_devices =
-    g_hash_table_new_full (NULL, NULL,
-                           NULL, (GDestroyNotify) free_pointer_device_entry);
-  priv->touch_sequences =
-    g_hash_table_new_full (NULL, NULL,
-                           NULL, (GDestroyNotify) free_pointer_device_entry);
 
   priv->all_active_gestures = g_ptr_array_sized_new (64);
 
@@ -1333,8 +1285,9 @@ clutter_stage_get_property (GObject    *gobject,
 			    GValue     *value,
 			    GParamSpec *pspec)
 {
+  ClutterStage *stage = CLUTTER_STAGE (gobject);
   ClutterStagePrivate *priv =
-    clutter_stage_get_instance_private (CLUTTER_STAGE (gobject));
+    clutter_stage_get_instance_private (stage);
 
   switch (prop_id)
     {
@@ -1343,7 +1296,7 @@ clutter_stage_get_property (GObject    *gobject,
       break;
 
     case PROP_KEY_FOCUS:
-      g_value_set_object (value, priv->key_focused_actor);
+      g_value_set_object (value, clutter_stage_get_key_focus (stage));
       break;
 
     case PROP_IS_GRABBED:
@@ -1365,6 +1318,7 @@ clutter_stage_dispose (GObject *object)
   ClutterStageManager *stage_manager;
 
   clutter_actor_hide (CLUTTER_ACTOR (object));
+  clutter_stage_set_grab_chrome (stage, NULL);
 
   _clutter_clear_events_queue ();
 
@@ -1375,8 +1329,7 @@ clutter_stage_dispose (GObject *object)
       if (clutter_actor_is_realized (CLUTTER_ACTOR (object)))
         _clutter_stage_window_unrealize (priv->impl);
 
-      g_object_unref (priv->impl);
-      priv->impl = NULL;
+      g_clear_object (&priv->impl);
     }
 
   clutter_actor_destroy_all_children (CLUTTER_ACTOR (object));
@@ -1390,9 +1343,6 @@ clutter_stage_dispose (GObject *object)
   stage_manager = clutter_context_get_stage_manager (context);
   _clutter_stage_manager_remove_stage (stage_manager, stage);
 
-  g_hash_table_remove_all (priv->pointer_devices);
-  g_hash_table_remove_all (priv->touch_sequences);
-
   G_OBJECT_CLASS (clutter_stage_parent_class)->dispose (object);
 }
 
@@ -1405,16 +1355,8 @@ clutter_stage_finalize (GObject *object)
   g_queue_foreach (priv->event_queue, (GFunc) clutter_event_free, NULL);
   g_queue_free (priv->event_queue);
 
-  g_assert (priv->cur_event_actors->len == 0);
-  g_ptr_array_free (priv->cur_event_actors, TRUE);
-  g_assert (priv->cur_event_emission_chain->len == 0);
-  g_array_unref (priv->cur_event_emission_chain);
-
   g_assert (priv->all_active_gestures->len == 0);
   g_ptr_array_free (priv->all_active_gestures, TRUE);
-
-  g_hash_table_destroy (priv->pointer_devices);
-  g_hash_table_destroy (priv->touch_sequences);
 
   G_OBJECT_CLASS (clutter_stage_parent_class)->finalize (object);
 }
@@ -1727,22 +1669,6 @@ clutter_stage_class_init (ClutterStageClass *klass)
   g_signal_set_va_marshaller (stage_signals[PRESENTED],
                               G_TYPE_FROM_CLASS (gobject_class),
                               _clutter_marshal_VOID__OBJECT_POINTERv);
-
- /**
-   * ClutterStage::gl-video-memory-purged: (skip)
-   * @stage: the stage that received the event
-   *
-   * Signals that the underlying GL driver has had its texture memory purged
-   * so anything presently held in texture memory is now invalidated, and
-   * likely corrupt. It needs redrawing.
-   */
-  stage_signals[GL_VIDEO_MEMORY_PURGED] =
-    g_signal_new (I_("gl-video-memory-purged"),
-                  G_TYPE_FROM_CLASS (gobject_class),
-                  G_SIGNAL_RUN_LAST,
-                  0,
-                  NULL, NULL, NULL,
-                  G_TYPE_NONE, 0);
 }
 
 static void
@@ -2101,12 +2027,16 @@ void
 clutter_stage_set_key_focus (ClutterStage *stage,
                              ClutterActor *actor)
 {
-  ClutterStagePrivate *priv;
+  ClutterContext *context;
+  ClutterBackend *backend;
+  ClutterKeyFocus *key_focus;
 
   g_return_if_fail (CLUTTER_IS_STAGE (stage));
   g_return_if_fail (actor == NULL || CLUTTER_IS_ACTOR (actor));
 
-  priv = clutter_stage_get_instance_private (stage);
+  context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
+  backend = clutter_context_get_backend (context);
+  key_focus = clutter_backend_get_key_focus (backend, stage);
 
   /* normalize the key focus. NULL == stage */
   if (actor == CLUTTER_ACTOR (stage))
@@ -2116,57 +2046,10 @@ clutter_stage_set_key_focus (ClutterStage *stage,
       actor = NULL;
     }
 
-  /* avoid emitting signals and notifications if we're setting the same
-   * actor as the key focus
-   */
-  if (priv->key_focused_actor == actor)
-    return;
-
-  if (priv->key_focused_actor != NULL)
-    {
-      ClutterActor *old_focused_actor;
-
-      old_focused_actor = priv->key_focused_actor;
-
-      /* set key_focused_actor to NULL before emitting the signal or someone
-       * might hide the previously focused actor in the signal handler
-       */
-      priv->key_focused_actor = NULL;
-
-      _clutter_actor_set_has_key_focus (old_focused_actor, FALSE);
-    }
-  else
-    {
-      _clutter_actor_set_has_key_focus (CLUTTER_ACTOR (stage), FALSE);
-    }
-  /* Note, if someone changes key focus in focus-out signal handler we'd be
-   * overriding the latter call below moving the focus where it was originally
-   * intended. The order of events would be:
-   *   1st focus-out, 2nd focus-out (on stage), 2nd focus-in, 1st focus-in
-   */
-  priv->key_focused_actor = actor;
-
-  /* If the key focused actor is allowed to receive key events according
-   * to the given grab (or there is none) set key focus on it, otherwise
-   * key focus is delayed until there are grabbing conditions that allow
-   * it to get key focus.
-   */
-  if (!priv->topmost_grab ||
-      priv->topmost_grab->actor == CLUTTER_ACTOR (stage) ||
-      priv->topmost_grab->actor == actor ||
-      (actor && clutter_actor_contains (priv->topmost_grab->actor, actor)))
-    {
-      if (actor != NULL)
-        {
-          _clutter_actor_set_has_key_focus (actor, TRUE);
-        }
-      else
-        {
-          _clutter_actor_set_has_key_focus (CLUTTER_ACTOR (stage), TRUE);
-        }
-    }
-
-  g_object_notify_by_pspec (G_OBJECT (stage), obj_props[PROP_KEY_FOCUS]);
+  if (clutter_focus_set_current_actor (CLUTTER_FOCUS (key_focus),
+                                       actor, NULL,
+                                       CLUTTER_CURRENT_TIME))
+    g_object_notify_by_pspec (G_OBJECT (stage), obj_props[PROP_KEY_FOCUS]);
 }
 
 /**
@@ -2180,12 +2063,19 @@ clutter_stage_set_key_focus (ClutterStage *stage,
 ClutterActor *
 clutter_stage_get_key_focus (ClutterStage *stage)
 {
-  ClutterStagePrivate *priv;
+  ClutterContext *context;
+  ClutterBackend *backend;
+  ClutterKeyFocus *key_focus;
 
   g_return_val_if_fail (CLUTTER_IS_STAGE (stage), NULL);
 
-  priv = clutter_stage_get_instance_private (stage);
-  return priv->key_focused_actor;
+  context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
+  backend = clutter_context_get_backend (context);
+  key_focus = clutter_backend_get_key_focus (backend, stage);
+  if (!key_focus)
+    return NULL;
+
+  return clutter_focus_get_current_actor (CLUTTER_FOCUS (key_focus));
 }
 
 /*** Perspective boxed type ******/
@@ -2438,45 +2328,99 @@ clutter_stage_update_view_perspective (ClutterStage *stage)
   clutter_actor_invalidate_transform (CLUTTER_ACTOR (stage));
 }
 
+/* Round the exact (possibly fractional) viewport to integers for GL, folding
+ * the rounding remainder into the returned projection so the combined transform
+ * stays pixel-exact. */
+static void
+clutter_stage_calculate_viewport_and_projection (const graphene_matrix_t *projection,
+                                                 const float              exact_viewport[4],
+                                                 float                    viewport[4],
+                                                 graphene_matrix_t       *out_projection)
+{
+  float phase_x, phase_y;
+  float scale_x, scale_y;
+  graphene_matrix_t scale;
+  graphene_matrix_t translate;
+  graphene_matrix_t correction;
+
+  viewport[0] = roundf (exact_viewport[0]);
+  viewport[1] = roundf (exact_viewport[1]);
+  viewport[2] = roundf (exact_viewport[2]);
+  viewport[3] = roundf (exact_viewport[3]);
+
+  if (viewport[2] <= 0.f || viewport[3] <= 0.f)
+    {
+      *out_projection = *projection;
+      return;
+    }
+
+  phase_x = exact_viewport[0] - viewport[0];
+  phase_y = exact_viewport[1] - viewport[1];
+  scale_x = exact_viewport[2] / viewport[2];
+  scale_y = exact_viewport[3] / viewport[3];
+
+  if (phase_x == 0.f && phase_y == 0.f &&
+      scale_x == 1.f && scale_y == 1.f)
+    {
+      *out_projection = *projection;
+      return;
+    }
+
+  graphene_matrix_init_scale (&scale, scale_x, scale_y, 1.f);
+  graphene_matrix_init_translate (
+    &translate,
+    &GRAPHENE_POINT3D_INIT (scale_x - 1.f + 2.f * phase_x / viewport[2],
+                            1.f - scale_y - 2.f * phase_y / viewport[3],
+                            0.f));
+  graphene_matrix_multiply (&scale, &translate, &correction);
+  graphene_matrix_multiply (projection, &correction, out_projection);
+}
+
 void
 _clutter_stage_maybe_setup_viewport (ClutterStage     *stage,
                                      ClutterStageView *view)
 {
   ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
+  MtkRectangle view_layout;
+  float fb_scale;
+  float exact_viewport[4];
+  float viewport[4];
+  graphene_matrix_t projection;
+
+  if (!clutter_stage_view_is_dirty_viewport (view) &&
+      !clutter_stage_view_is_dirty_projection (view))
+    return;
+
+  fb_scale = clutter_stage_view_get_scale (view);
+  clutter_stage_view_get_layout (view, &view_layout);
+
+  exact_viewport[0] = priv->viewport[0] * fb_scale - view_layout.x * fb_scale;
+  exact_viewport[1] = priv->viewport[1] * fb_scale - view_layout.y * fb_scale;
+  exact_viewport[2] = priv->viewport[2] * fb_scale;
+  exact_viewport[3] = priv->viewport[3] * fb_scale;
+
+  clutter_stage_calculate_viewport_and_projection (&priv->projection,
+                                                   exact_viewport,
+                                                   viewport,
+                                                   &projection);
 
   if (clutter_stage_view_is_dirty_viewport (view))
     {
-      MtkRectangle view_layout;
-      float fb_scale;
-      float viewport_offset_x;
-      float viewport_offset_y;
-      float viewport_x;
-      float viewport_y;
-      float viewport_width;
-      float viewport_height;
-
       CLUTTER_NOTE (PAINT,
                     "Setting up the viewport { w:%f, h:%f }",
                     priv->viewport[2],
                     priv->viewport[3]);
 
-      fb_scale = clutter_stage_view_get_scale (view);
-      clutter_stage_view_get_layout (view, &view_layout);
-
-      viewport_offset_x = view_layout.x * fb_scale;
-      viewport_offset_y = view_layout.y * fb_scale;
-      viewport_x = roundf (priv->viewport[0] * fb_scale - viewport_offset_x);
-      viewport_y = roundf (priv->viewport[1] * fb_scale - viewport_offset_y);
-      viewport_width = roundf (priv->viewport[2] * fb_scale);
-      viewport_height = roundf (priv->viewport[3] * fb_scale);
-
       clutter_stage_view_set_viewport (view,
-                                       viewport_x, viewport_y,
-                                       viewport_width, viewport_height);
+                                       viewport[0], viewport[1],
+                                       viewport[2], viewport[3]);
+
+      /* The projection embeds the viewport phase; keep them in sync */
+      clutter_stage_view_invalidate_projection (view);
     }
 
   if (clutter_stage_view_is_dirty_projection (view))
-    clutter_stage_view_set_projection (view, &priv->projection);
+    clutter_stage_view_set_projection (view, &projection);
 }
 
 #undef _DEG_TO_RAD
@@ -2703,16 +2647,20 @@ clutter_stage_get_capture_final_size (ClutterStage *stage,
 }
 
 void
-clutter_stage_paint_to_framebuffer (ClutterStage                *stage,
-                                    CoglFramebuffer             *framebuffer,
-                                    const MtkRectangle          *rect,
-                                    float                        scale,
-                                    ClutterPaintFlag             paint_flags)
+clutter_stage_paint_to_framebuffer_clipped (ClutterStage       *stage,
+                                            CoglFramebuffer    *framebuffer,
+                                            const MtkRectangle *rect,
+                                            float               scale,
+                                            ClutterColorState  *color_state,
+                                            const MtkRegion    *redraw_clip,
+                                            ClutterPaintFlag    paint_flags)
 {
   ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
   ClutterPaintContext *paint_context;
-  g_autoptr (MtkRegion) redraw_clip = NULL;
-  ClutterColorState *color_state;
+  g_autoptr (MtkRegion) intersection = NULL;
+  float exact_viewport[4];
+  float viewport[4];
+  graphene_matrix_t projection;
 
   COGL_TRACE_BEGIN_SCOPED (PaintToFramebuffer,
                            "Clutter::Stage::paint_to_framebuffer()");
@@ -2725,26 +2673,57 @@ clutter_stage_paint_to_framebuffer (ClutterStage                *stage,
       cogl_framebuffer_clear (framebuffer, COGL_BUFFER_BIT_COLOR, &clear_color);
     }
 
-  redraw_clip = mtk_region_create_rectangle (rect);
-  color_state =
-    clutter_actor_get_color_state (CLUTTER_ACTOR (stage));
+  intersection = mtk_region_create_rectangle (rect);
+
+  if (redraw_clip)
+    mtk_region_intersect (intersection, redraw_clip);
+
+  if (!color_state)
+    color_state = clutter_actor_get_color_state (CLUTTER_ACTOR (stage));
+
   paint_context =
     clutter_paint_context_new_for_framebuffer (framebuffer,
-                                               redraw_clip,
+                                               intersection,
                                                paint_flags,
                                                color_state);
 
+  exact_viewport[0] = -(rect->x * scale);
+  exact_viewport[1] = -(rect->y * scale);
+  exact_viewport[2] = priv->viewport[2] * scale;
+  exact_viewport[3] = priv->viewport[3] * scale;
+  clutter_stage_calculate_viewport_and_projection (&priv->projection,
+                                                   exact_viewport,
+                                                   viewport,
+                                                   &projection);
+
   cogl_framebuffer_push_matrix (framebuffer);
-  cogl_framebuffer_set_projection_matrix (framebuffer, &priv->projection);
+  cogl_framebuffer_set_projection_matrix (framebuffer, &projection);
   cogl_framebuffer_set_viewport (framebuffer,
-                                 -(rect->x * scale),
-                                 -(rect->y * scale),
-                                 priv->viewport[2] * scale,
-                                 priv->viewport[3] * scale);
+                                 viewport[0], viewport[1],
+                                 viewport[2], viewport[3]);
   clutter_actor_paint (CLUTTER_ACTOR (stage), paint_context);
   cogl_framebuffer_pop_matrix (framebuffer);
 
   clutter_paint_context_destroy (paint_context);
+
+  cogl_framebuffer_flush (framebuffer);
+}
+
+void
+clutter_stage_paint_to_framebuffer (ClutterStage       *stage,
+                                    CoglFramebuffer    *framebuffer,
+                                    const MtkRectangle *rect,
+                                    float               scale,
+                                    ClutterColorState  *color_state,
+                                    ClutterPaintFlag    paint_flags)
+{
+  clutter_stage_paint_to_framebuffer_clipped (stage,
+                                              framebuffer,
+                                              rect,
+                                              scale,
+                                              color_state,
+                                              NULL,
+                                              paint_flags);
 }
 
 /**
@@ -2755,6 +2734,7 @@ clutter_stage_paint_to_framebuffer (ClutterStage                *stage,
  * @data: (array) (element-type guint8): a pointer to the data
  * @stride: stride of the image surface
  * @format: the pixel format
+ * @color_state: (nullable): the #ClutterColorState
  * @paint_flags: the #ClutterPaintFlag
  * @error: the error
  *
@@ -2769,6 +2749,7 @@ clutter_stage_paint_to_buffer (ClutterStage        *stage,
                                uint8_t             *data,
                                int                  stride,
                                CoglPixelFormat      format,
+                               ClutterColorState   *color_state,
                                ClutterPaintFlag     paint_flags,
                                GError             **error)
 {
@@ -2805,7 +2786,9 @@ clutter_stage_paint_to_buffer (ClutterStage        *stage,
     return FALSE;
 
   clutter_stage_paint_to_framebuffer (stage, framebuffer,
-                                      rect, scale, paint_flags);
+                                      rect, scale,
+                                      color_state,
+                                      paint_flags);
 
   bitmap = cogl_bitmap_new_for_data (cogl_context,
                                      texture_width, texture_height,
@@ -2829,6 +2812,7 @@ clutter_stage_paint_to_buffer (ClutterStage        *stage,
  * @stage: a #ClutterStage actor
  * @rect: a rectangle
  * @scale: the scale
+ * @color_state: (nullable): the #ClutterColorState
  * @paint_flags: the #ClutterPaintFlag
  * @error: the error
  *
@@ -2840,6 +2824,7 @@ ClutterContent *
 clutter_stage_paint_to_content (ClutterStage        *stage,
                                 const MtkRectangle  *rect,
                                 float                scale,
+                                ClutterColorState   *color_state,
                                 ClutterPaintFlag     paint_flags,
                                 GError             **error)
 {
@@ -2875,61 +2860,12 @@ clutter_stage_paint_to_content (ClutterStage        *stage,
     return NULL;
 
   clutter_stage_paint_to_framebuffer (stage, framebuffer,
-                                      rect, scale, paint_flags);
+                                      rect, scale,
+                                      color_state,
+                                      paint_flags);
 
   return clutter_texture_content_new_from_texture (cogl_offscreen_get_texture (offscreen),
                                                    NULL);
-}
-
-void
-clutter_stage_capture_view_into (ClutterStage     *stage,
-                                 ClutterStageView *view,
-                                 MtkRectangle     *rect,
-                                 uint8_t          *data,
-                                 int               stride)
-{
-  CoglFramebuffer *framebuffer;
-  ClutterBackend *backend;
-  ClutterContext *clutter_context;
-  CoglContext *context;
-  CoglBitmap *bitmap;
-  MtkRectangle view_layout;
-  float view_scale;
-  float texture_width;
-  float texture_height;
-
-  g_return_if_fail (CLUTTER_IS_STAGE (stage));
-
-  framebuffer = clutter_stage_view_get_framebuffer (view);
-
-  clutter_stage_view_get_layout (view, &view_layout);
-
-  if (!rect)
-    rect = &view_layout;
-
-  view_scale = clutter_stage_view_get_scale (view);
-  texture_width = roundf (rect->width * view_scale);
-  texture_height = roundf (rect->height * view_scale);
-
-  clutter_context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
-  backend = clutter_context_get_backend (clutter_context);
-  context = clutter_backend_get_cogl_context (backend);
-  bitmap = cogl_bitmap_new_for_data (context,
-                                     (int) texture_width,
-                                     (int) texture_height,
-                                     COGL_PIXEL_FORMAT_CAIRO_ARGB32_COMPAT,
-                                     stride,
-                                     data);
-
-  cogl_framebuffer_read_pixels_into_bitmap (framebuffer,
-                                            (int) roundf ((rect->x -
-                                                           view_layout.x) * view_scale),
-                                            (int) roundf ((rect->y -
-                                                           view_layout.y) * view_scale),
-                                            COGL_READ_PIXELS_COLOR_BUFFER,
-                                            bitmap);
-
-  g_object_unref (bitmap);
 }
 
 /**
@@ -2981,51 +2917,37 @@ clutter_stage_set_actor_needs_immediate_relayout (ClutterStage *stage)
   priv->actor_needs_immediate_relayout = TRUE;
 }
 
+static gboolean
+invalidate_focus_foreach_cb (ClutterStage  *self,
+                             ClutterSprite *sprite,
+                             gpointer       user_data)
+{
+  ClutterActor *actor = user_data;
+
+  if (clutter_focus_get_current_actor (CLUTTER_FOCUS (sprite)) == actor)
+    {
+      graphene_point_t coords;
+
+      clutter_sprite_get_coords (sprite, &coords);
+      clutter_stage_pick_and_update_sprite (self,
+                                            sprite,
+                                            NULL,
+                                            CLUTTER_DEVICE_UPDATE_IGNORE_CACHE,
+                                            coords,
+                                            CLUTTER_CURRENT_TIME);
+    }
+
+  return TRUE;
+}
+
 void
 clutter_stage_maybe_invalidate_focus (ClutterStage *self,
                                       ClutterActor *actor)
 {
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (self);
-  GHashTableIter iter;
-  gpointer value;
-
   if (CLUTTER_ACTOR_IN_DESTRUCTION (self))
     return;
 
-  g_hash_table_iter_init (&iter, priv->pointer_devices);
-  while (g_hash_table_iter_next (&iter, NULL, &value))
-    {
-      PointerDeviceEntry *entry = value;
-
-      if (entry->current_actor != actor)
-        continue;
-
-      clutter_stage_pick_and_update_device (self,
-                                            entry->device,
-                                            NULL, NULL,
-                                            CLUTTER_DEVICE_UPDATE_IGNORE_CACHE |
-                                            CLUTTER_DEVICE_UPDATE_EMIT_CROSSING,
-                                            entry->coords,
-                                            CLUTTER_CURRENT_TIME);
-    }
-
-  g_hash_table_iter_init (&iter, priv->touch_sequences);
-  while (g_hash_table_iter_next (&iter, NULL, &value))
-    {
-      PointerDeviceEntry *entry = value;
-
-      if (entry->current_actor != actor)
-        continue;
-
-      clutter_stage_pick_and_update_device (self,
-                                            entry->device,
-                                            entry->sequence,
-                                            NULL,
-                                            CLUTTER_DEVICE_UPDATE_IGNORE_CACHE |
-                                            CLUTTER_DEVICE_UPDATE_EMIT_CROSSING,
-                                            entry->coords,
-                                            CLUTTER_CURRENT_TIME);
-    }
+  clutter_stage_foreach_sprite (self, invalidate_focus_foreach_cb, actor);
 }
 
 void
@@ -3044,563 +2966,31 @@ clutter_stage_invalidate_focus (ClutterStage *self,
 }
 
 static void
-free_pointer_device_entry (PointerDeviceEntry *entry)
-{
-  if (entry->current_actor)
-    _clutter_actor_set_has_pointer (entry->current_actor, FALSE);
-
-  g_clear_pointer (&entry->clear_area, mtk_region_unref);
-
-  g_assert (!entry->press_count);
-  g_assert (entry->event_emission_chain->len == 0);
-  g_array_unref (entry->event_emission_chain);
-
-  g_free (entry);
-}
-
-static void
-clutter_stage_update_device_entry (ClutterStage         *self,
-                                   ClutterInputDevice   *device,
-                                   ClutterEventSequence *sequence,
-                                   graphene_point_t      coords,
-                                   ClutterActor         *actor,
-                                   MtkRegion            *clear_area)
-{
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (self);
-  PointerDeviceEntry *entry = NULL;
-
-  g_assert (device != NULL);
-
-  if (sequence != NULL)
-    entry = g_hash_table_lookup (priv->touch_sequences, sequence);
-  else
-    entry = g_hash_table_lookup (priv->pointer_devices, device);
-
-  if (!entry)
-    {
-      entry = g_new0 (PointerDeviceEntry, 1);
-
-      if (sequence != NULL)
-        g_hash_table_insert (priv->touch_sequences, sequence, entry);
-      else
-        g_hash_table_insert (priv->pointer_devices, device, entry);
-
-      entry->stage = self;
-      entry->device = device;
-      entry->sequence = sequence;
-      entry->press_count = 0;
-      entry->implicit_grab_actor = NULL;
-      entry->event_emission_chain =
-        g_array_sized_new (FALSE, TRUE, sizeof (EventReceiver), 32);
-      g_array_set_clear_func (entry->event_emission_chain,
-                              (GDestroyNotify) free_event_receiver);
-    }
-
-  entry->coords = coords;
-
-  if (entry->current_actor != actor)
-    {
-      if (entry->current_actor)
-        _clutter_actor_set_has_pointer (entry->current_actor, FALSE);
-
-      entry->current_actor = actor;
-
-      if (actor)
-        _clutter_actor_set_has_pointer (actor, TRUE);
-    }
-
-  g_clear_pointer (&entry->clear_area, mtk_region_unref);
-  if (clear_area)
-    entry->clear_area = mtk_region_ref (clear_area);
-}
-
-void
-clutter_stage_remove_device_entry (ClutterStage         *self,
-                                   ClutterInputDevice   *device,
-                                   ClutterEventSequence *sequence)
-{
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (self);
-  gboolean removed;
-
-  g_assert (device != NULL);
-
-  if (sequence != NULL)
-    removed = g_hash_table_remove (priv->touch_sequences, sequence);
-  else
-    removed = g_hash_table_remove (priv->pointer_devices, device);
-
-  g_assert (removed);
-}
-
-/**
- * clutter_stage_get_device_actor:
- * @stage: a #ClutterStage
- * @device: a #ClutterInputDevice
- * @sequence: (allow-none): an optional #ClutterEventSequence
- *
- * Retrieves the [class@Clutter.Actor] underneath the pointer or touch point
- * of @device and @sequence.
- *
- * Returns: (transfer none) (nullable): a pointer to the #ClutterActor or %NULL
- */
-ClutterActor *
-clutter_stage_get_device_actor (ClutterStage         *stage,
-                                ClutterInputDevice   *device,
-                                ClutterEventSequence *sequence)
-{
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
-  PointerDeviceEntry *entry = NULL;
-
-  g_return_val_if_fail (CLUTTER_IS_STAGE (stage), NULL);
-  g_return_val_if_fail (device != NULL, NULL);
-
-  if (sequence != NULL)
-    entry = g_hash_table_lookup (priv->touch_sequences, sequence);
-  else
-    entry = g_hash_table_lookup (priv->pointer_devices, device);
-
-  if (entry)
-    return entry->current_actor;
-
-  return NULL;
-}
-
-/**
- * clutter_stage_get_device_coords: (skip):
- */
-gboolean
-clutter_stage_get_device_coords (ClutterStage         *stage,
-                                 ClutterInputDevice   *device,
-                                 ClutterEventSequence *sequence,
-                                 graphene_point_t     *coords)
-{
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
-  PointerDeviceEntry *entry = NULL;
-
-  g_return_val_if_fail (CLUTTER_IS_STAGE (stage), FALSE);
-  g_return_val_if_fail (device != NULL, FALSE);
-
-  if (sequence != NULL)
-    entry = g_hash_table_lookup (priv->touch_sequences, sequence);
-  else
-    entry = g_hash_table_lookup (priv->pointer_devices, device);
-
-  if (!entry)
-    return FALSE;
-
-  if (coords)
-    *coords = entry->coords;
-
-  return TRUE;
-}
-
-static void
-clutter_stage_set_device_coords (ClutterStage         *stage,
-                                 ClutterInputDevice   *device,
-                                 ClutterEventSequence *sequence,
-                                 graphene_point_t      coords)
-{
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
-  PointerDeviceEntry *entry = NULL;
-
-  if (sequence != NULL)
-    entry = g_hash_table_lookup (priv->touch_sequences, sequence);
-  else
-    entry = g_hash_table_lookup (priv->pointer_devices, device);
-
-  if (entry)
-    entry->coords = coords;
-}
-
-static ClutterActor *
-find_common_root_actor (ClutterStage *stage,
-                        ClutterActor *a,
-                        ClutterActor *b)
-{
-  if (a && b)
-    {
-      while (a)
-        {
-          if (a == b || clutter_actor_contains (a, b))
-            return a;
-
-          a = clutter_actor_get_parent (a);
-        }
-    }
-
-  return CLUTTER_ACTOR (stage);
-}
-
-static inline void
-add_actor_to_event_emission_chain (GArray            *chain,
-                                   ClutterActor      *actor,
-                                   ClutterEventPhase  phase)
-{
-  EventReceiver *receiver;
-
-  g_array_set_size (chain, chain->len + 1);
-  receiver = &g_array_index (chain, EventReceiver, chain->len - 1);
-
-  receiver->actor = g_object_ref (actor);
-  receiver->phase = phase;
-}
-
-static inline void
-add_action_to_event_emission_chain (GArray        *chain,
-                                    ClutterAction *action)
-{
-  EventReceiver *receiver;
-
-  g_array_set_size (chain, chain->len + 1);
-  receiver = &g_array_index (chain, EventReceiver, chain->len - 1);
-
-  receiver->action = g_object_ref (action);
-}
-
-static void
-create_event_emission_chain (ClutterStage *stage,
-                             GArray       *chain,
-                             ClutterActor *topmost,
-                             ClutterActor *deepmost)
-{
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
-  int i;
-
-  g_assert (priv->cur_event_actors->len == 0);
-  clutter_actor_collect_event_actors (topmost, deepmost, priv->cur_event_actors);
-
-  for (i = priv->cur_event_actors->len - 1; i >= 0; i--)
-    {
-      ClutterActor *actor = g_ptr_array_index (priv->cur_event_actors, i);
-      const GList *l;
-
-      for (l = clutter_actor_peek_actions (actor); l; l = l->next)
-        {
-          ClutterAction *action = l->data;
-
-          if (clutter_actor_meta_get_enabled (CLUTTER_ACTOR_META (action)) &&
-              clutter_action_get_phase (action) == CLUTTER_PHASE_CAPTURE)
-            add_action_to_event_emission_chain (chain, action);
-        }
-
-      add_actor_to_event_emission_chain (chain, actor, CLUTTER_PHASE_CAPTURE);
-    }
-
-  for (i = 0; i < priv->cur_event_actors->len; i++)
-    {
-      ClutterActor *actor = g_ptr_array_index (priv->cur_event_actors, i);
-      const GList *l;
-
-      for (l = clutter_actor_peek_actions (actor); l; l = l->next)
-        {
-          ClutterAction *action = l->data;
-
-          if (clutter_actor_meta_get_enabled (CLUTTER_ACTOR_META (action)) &&
-              clutter_action_get_phase (action) == CLUTTER_PHASE_BUBBLE)
-            add_action_to_event_emission_chain (chain, action);
-        }
-
-      add_actor_to_event_emission_chain (chain, actor, CLUTTER_PHASE_BUBBLE);
-    }
-
-  priv->cur_event_actors->len = 0;
-}
-
-typedef enum
-{
-  EVENT_NOT_HANDLED,
-  EVENT_HANDLED_BY_ACTOR,
-  EVENT_HANDLED_BY_ACTION
-} EventHandledState;
-
-static EventHandledState
-emit_event (const ClutterEvent *event,
-            GArray             *event_emission_chain)
-{
-  unsigned int i;
-
-  for (i = 0; i < event_emission_chain->len; i++)
-    {
-      EventReceiver *receiver =
-        &g_array_index (event_emission_chain, EventReceiver, i);
-
-      if (receiver->actor)
-        {
-          if (clutter_actor_event (receiver->actor, event, receiver->phase == CLUTTER_PHASE_CAPTURE))
-            return EVENT_HANDLED_BY_ACTOR;
-        }
-      else if (receiver->action)
-        {
-          if (clutter_action_handle_event (receiver->action, event))
-            return EVENT_HANDLED_BY_ACTION;
-        }
-    }
-
-  return EVENT_NOT_HANDLED;
-}
-
-static void
-clutter_stage_emit_crossing_event (ClutterStage       *self,
-                                   const ClutterEvent *event,
-                                   ClutterActor       *deepmost,
-                                   ClutterActor       *topmost)
-{
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (self);
-  ClutterInputDevice *device = clutter_event_get_device (event);
-  ClutterEventSequence *sequence = clutter_event_get_event_sequence (event);
-  PointerDeviceEntry *entry;
-
-  if (topmost == NULL)
-    topmost = CLUTTER_ACTOR (self);
-
-  if (sequence != NULL)
-    entry = g_hash_table_lookup (priv->touch_sequences, sequence);
-  else
-    entry = g_hash_table_lookup (priv->pointer_devices, device);
-
-  g_assert (entry != NULL);
-
-  if (entry->press_count &&
-      !(clutter_event_get_flags (event) & CLUTTER_EVENT_FLAG_GRAB_NOTIFY))
-    {
-      emit_event (event, entry->event_emission_chain);
-    }
-  else
-    {
-      gboolean in_event_emission;
-      GArray *event_emission_chain;
-
-      /* Crossings can happen while we're in the middle of event emission
-       * (for example when an actor goes unmapped or gets grabbed), so we
-       * can't reuse priv->cur_event_emission_chain here, it might already be in use.
-       */
-      in_event_emission = priv->cur_event_emission_chain->len != 0;
-
-      if (in_event_emission)
-        {
-          event_emission_chain =
-            g_array_sized_new (FALSE, TRUE, sizeof (EventReceiver), 32);
-          g_array_set_clear_func (event_emission_chain,
-                                  (GDestroyNotify) free_event_receiver);
-        }
-      else
-        {
-          event_emission_chain = g_array_ref (priv->cur_event_emission_chain);
-        }
-
-      create_event_emission_chain (self, event_emission_chain, topmost, deepmost);
-
-      emit_event (event, event_emission_chain);
-
-      g_array_remove_range (event_emission_chain, 0, event_emission_chain->len);
-      g_array_unref (event_emission_chain);
-    }
-}
-
-static void
-sync_crossings_on_implicit_grab_end (ClutterStage       *self,
-                                     PointerDeviceEntry *entry)
-{
-  ClutterActor *deepmost, *topmost;
-  ClutterActor *parent;
-  ClutterEvent *crossing;
-
-  deepmost = entry->current_actor;
-
-  if (clutter_actor_contains (entry->current_actor, entry->implicit_grab_actor))
-    return;
-
-  topmost = entry->current_actor;
-  while ((parent = clutter_actor_get_parent (topmost)))
-    {
-      if (clutter_actor_contains (parent, entry->implicit_grab_actor))
-        break;
-
-      topmost = parent;
-    }
-
-  crossing = clutter_event_crossing_new (CLUTTER_ENTER,
-                                         CLUTTER_EVENT_FLAG_GRAB_NOTIFY,
-                                         CLUTTER_CURRENT_TIME,
-                                         entry->device,
-                                         entry->sequence,
-                                         entry->coords,
-                                         entry->current_actor,
-                                         NULL);
-
-  if (!_clutter_event_process_filters (crossing, deepmost))
-    {
-      clutter_stage_emit_crossing_event (self,
-                                         crossing,
-                                         deepmost,
-                                         topmost);
-    }
-
-  clutter_event_free (crossing);
-}
-
-void
-clutter_stage_update_device (ClutterStage         *stage,
-                             ClutterInputDevice   *device,
-                             ClutterEventSequence *sequence,
-                             ClutterInputDevice   *source_device,
-                             graphene_point_t      point,
-                             uint32_t              time_ms,
-                             ClutterActor         *new_actor,
-                             MtkRegion            *clear_area,
-                             gboolean              emit_crossing)
-{
-  ClutterInputDeviceType device_type;
-  ClutterActor *old_actor, *root;
-  gboolean device_actor_changed;
-  ClutterEvent *event;
-
-  device_type = clutter_input_device_get_device_type (device);
-
-  g_assert (device_type != CLUTTER_KEYBOARD_DEVICE &&
-            device_type != CLUTTER_PAD_DEVICE);
-
-  old_actor = clutter_stage_get_device_actor (stage, device, sequence);
-  device_actor_changed = new_actor != old_actor;
-
-  if (!source_device)
-    source_device = device;
-
-  clutter_stage_update_device_entry (stage,
-                                     device, sequence,
-                                     point,
-                                     new_actor,
-                                     clear_area);
-
-  if (device_actor_changed)
-    {
-      CLUTTER_NOTE (EVENT,
-                    "Updating actor under cursor (device %s, at %.2f, %.2f): %s",
-                    clutter_input_device_get_device_name (device),
-                    point.x,
-                    point.y,
-                    _clutter_actor_get_debug_name (new_actor));
-
-      if (emit_crossing)
-        {
-          ClutterActor *grab_actor;
-
-          root = find_common_root_actor (stage, new_actor, old_actor);
-
-          grab_actor = clutter_stage_get_grab_actor (stage);
-
-          /* If the common root is outside the currently effective grab,
-           * it involves actors outside the grabbed actor hierarchy, the
-           * events should be propagated from/inside the grab actor.
-           */
-          if (grab_actor &&
-              root != grab_actor &&
-              !clutter_actor_contains (grab_actor, root))
-            root = grab_actor;
-        }
-
-      /* we need to make sure that this event is processed
-       * before any other event we might have queued up until
-       * now, so we go on, and synthesize the event emission
-       * ourselves
-       */
-      if (old_actor && emit_crossing)
-        {
-          event = clutter_event_crossing_new (CLUTTER_LEAVE,
-                                              CLUTTER_EVENT_NONE,
-                                              ms2us (time_ms),
-                                              source_device,
-                                              sequence,
-                                              point,
-                                              old_actor,
-                                              new_actor);
-          if (!_clutter_event_process_filters (event, old_actor))
-            {
-              clutter_stage_emit_crossing_event (stage,
-                                                 event,
-                                                 old_actor,
-                                                 root);
-            }
-
-          clutter_event_free (event);
-        }
-
-      if (new_actor && emit_crossing)
-        {
-          event = clutter_event_crossing_new (CLUTTER_ENTER,
-                                              CLUTTER_EVENT_NONE,
-                                              ms2us (time_ms),
-                                              source_device,
-                                              sequence,
-                                              point,
-                                              new_actor,
-                                              old_actor);
-          if (!_clutter_event_process_filters (event, new_actor))
-            {
-              clutter_stage_emit_crossing_event (stage,
-                                                 event,
-                                                 new_actor,
-                                                 root);
-            }
-
-          clutter_event_free (event);
-        }
-    }
-}
-
-static gboolean
-clutter_stage_check_in_clear_area (ClutterStage         *stage,
-                                   ClutterInputDevice   *device,
-                                   ClutterEventSequence *sequence,
-                                   graphene_point_t      point)
-{
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
-  PointerDeviceEntry *entry = NULL;
-
-  g_return_val_if_fail (CLUTTER_IS_STAGE (stage), FALSE);
-  g_return_val_if_fail (device != NULL, FALSE);
-
-  if (sequence != NULL)
-    entry = g_hash_table_lookup (priv->touch_sequences, sequence);
-  else
-    entry = g_hash_table_lookup (priv->pointer_devices, device);
-
-  if (!entry)
-    return FALSE;
-  if (!entry->clear_area)
-    return FALSE;
-
-  return mtk_region_contains_point (entry->clear_area,
-                                    (int) point.x, (int) point.y);
-}
-
-static ClutterActor *
-clutter_stage_pick_and_update_device (ClutterStage             *stage,
-                                      ClutterInputDevice       *device,
-                                      ClutterEventSequence     *sequence,
+clutter_stage_pick_and_update_sprite (ClutterStage             *stage,
+                                      ClutterSprite            *sprite,
                                       ClutterInputDevice       *source_device,
                                       ClutterDeviceUpdateFlags  flags,
                                       graphene_point_t          point,
                                       uint32_t                  time_ms)
 {
+  ClutterContext *context =
+    clutter_actor_get_context (CLUTTER_ACTOR (stage));
+  ClutterBackend *backend =
+    clutter_context_get_backend (context);
+  ClutterSeat *seat =
+    clutter_backend_get_default_seat (backend);
   ClutterActor *new_actor = NULL;
   MtkRegion *clear_area = NULL;
-  ClutterSeat *seat;
 
-  seat = clutter_input_device_get_seat (device);
-
-  if (sequence ||
-      device != clutter_seat_get_pointer (seat) ||
+  if (sprite != clutter_backend_get_pointer_sprite (backend, stage) ||
       clutter_seat_is_unfocus_inhibited (seat))
     {
       if ((flags & CLUTTER_DEVICE_UPDATE_IGNORE_CACHE) == 0)
         {
-          if (clutter_stage_check_in_clear_area (stage, device,
-                                                 sequence, point))
+          if (clutter_sprite_point_in_clear_area (sprite, point))
             {
-              clutter_stage_set_device_coords (stage, device,
-                                               sequence, point);
-              return clutter_stage_get_device_actor (stage, device, sequence);
+              clutter_sprite_update_coords (sprite, point);
+              return;
             }
         }
 
@@ -3611,234 +3001,30 @@ clutter_stage_pick_and_update_device (ClutterStage             *stage,
                                           &clear_area);
 
       /* Picking should never fail, but if it does, we bail out here */
-      g_return_val_if_fail (new_actor != NULL, NULL);
+      g_return_if_fail (new_actor != NULL);
     }
 
-  clutter_stage_update_device (stage,
-                               device, sequence,
-                               source_device,
-                               point,
-                               time_ms,
-                               new_actor,
-                               clear_area,
-                               !!(flags & CLUTTER_DEVICE_UPDATE_EMIT_CROSSING));
+  clutter_sprite_update (sprite, point, clear_area);
+  clutter_focus_set_current_actor (CLUTTER_FOCUS (sprite), new_actor,
+                                   source_device, time_ms);
 
   g_clear_pointer (&clear_area, mtk_region_unref);
-
-  return new_actor;
 }
 
-static void
-cleanup_implicit_grab (PointerDeviceEntry *entry)
+static gboolean
+notify_grab_foreach_cb (ClutterStage  *self,
+                        ClutterSprite *sprite,
+                        gpointer       user_data)
 {
-  clutter_actor_set_implicitly_grabbed (entry->implicit_grab_actor, FALSE);
-  entry->implicit_grab_actor = NULL;
+  ClutterStagePrivate *priv = clutter_stage_get_instance_private (self);
+  ClutterGrab *old = user_data;
 
-  g_array_remove_range (entry->event_emission_chain, 0,
-                        entry->event_emission_chain->len);
-
-  entry->press_count = 0;
-}
-
-static void
-clutter_stage_notify_grab_on_pointer_entry (ClutterStage       *stage,
-                                            PointerDeviceEntry *entry,
-                                            ClutterActor       *grab_actor,
-                                            ClutterActor       *old_grab_actor)
-{
-  gboolean pointer_in_grab, pointer_in_old_grab;
-  gboolean implicit_grab_cancelled = FALSE;
-  unsigned int implicit_grab_n_removed = 0, implicit_grab_n_remaining = 0;
-  ClutterEventType event_type = CLUTTER_NOTHING;
-  ClutterActor *topmost, *deepmost;
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
-  if (!entry->current_actor)
-    return;
-
-  pointer_in_grab =
-    !grab_actor ||
-    grab_actor == entry->current_actor ||
-    clutter_actor_contains (grab_actor, entry->current_actor);
-  pointer_in_old_grab =
-    !old_grab_actor ||
-    old_grab_actor == entry->current_actor ||
-    clutter_actor_contains (old_grab_actor, entry->current_actor);
-
-  if (grab_actor && entry->press_count > 0)
-    {
-      ClutterInputDevice *device = entry->device;
-      ClutterEventSequence *sequence = entry->sequence;
-      unsigned int i;
-
-      for (i = 0; i < entry->event_emission_chain->len; i++)
-        {
-          EventReceiver *receiver =
-            &g_array_index (entry->event_emission_chain, EventReceiver, i);
-
-          if (receiver->actor)
-            {
-              if (!clutter_actor_contains (grab_actor, receiver->actor))
-                {
-                  g_clear_object (&receiver->actor);
-                  implicit_grab_n_removed++;
-                }
-              else
-                {
-                  implicit_grab_n_remaining++;
-                }
-            }
-          else if (receiver->action)
-            {
-              ClutterActor *action_actor =
-                clutter_actor_meta_get_actor (CLUTTER_ACTOR_META (receiver->action));
-
-              if (!action_actor || !clutter_actor_contains (grab_actor, action_actor))
-                {
-                  clutter_action_sequence_cancelled (receiver->action,
-                                                     device,
-                                                     sequence);
-                  g_clear_object (&receiver->action);
-                  implicit_grab_n_removed++;
-                }
-              else
-                {
-                  implicit_grab_n_remaining++;
-                }
-            }
-        }
-
-      /* Seat grabs win over implicit grabs, so we default to cancel the ongoing
-       * implicit grab. If the seat grab contains one or more actors from
-       * the implicit grab though, the implicit grab remains in effect.
-       */
-      implicit_grab_cancelled = implicit_grab_n_remaining == 0;
-
-      CLUTTER_NOTE (GRABS,
-                    "[grab=%p device=%p sequence=%p implicit_grab_cancelled=%d] "
-                    "Cancelled %u actors and actions (%u remaining) on implicit "
-                    "grab due to new seat grab",
-                    priv->topmost_grab, device, sequence, implicit_grab_cancelled,
-                    implicit_grab_n_removed, implicit_grab_n_remaining);
-    }
-
-  /* Equate NULL actors to the stage here, to ease calculations further down. */
-  if (!grab_actor)
-    grab_actor = CLUTTER_ACTOR (stage);
-  if (!old_grab_actor)
-    old_grab_actor = CLUTTER_ACTOR (stage);
-
-  if (grab_actor == old_grab_actor)
-    {
-      g_assert ((implicit_grab_n_removed == 0 && implicit_grab_n_remaining == 0) ||
-                !implicit_grab_cancelled);
-      return;
-    }
-
-  if (pointer_in_grab && pointer_in_old_grab)
-    {
-      /* Both grabs happen to contain the pointer actor, we have to figure out
-       * which is topmost, and emit ENTER/LEAVE events accordingly on the actors
-       * between old/new grabs.
-       */
-      if (clutter_actor_contains (grab_actor, old_grab_actor))
-        {
-          /* grab_actor is above old_grab_actor, emit ENTER events in the
-           * line between those two actors.
-           */
-          event_type = CLUTTER_ENTER;
-          deepmost = clutter_actor_get_parent (old_grab_actor);
-          topmost = grab_actor;
-        }
-      else if (clutter_actor_contains (old_grab_actor, grab_actor))
-        {
-          /* old_grab_actor is above grab_actor, emit LEAVE events in the
-           * line between those two actors.
-           */
-          event_type = CLUTTER_LEAVE;
-          deepmost = clutter_actor_get_parent (grab_actor);
-          topmost = old_grab_actor;
-        }
-    }
-  else if (pointer_in_grab)
-    {
-      /* Pointer is somewhere inside the grab_actor hierarchy. Emit ENTER events
-       * from the current grab actor to the pointer actor.
-       */
-      event_type = CLUTTER_ENTER;
-      deepmost = entry->current_actor;
-      topmost = grab_actor;
-    }
-  else if (pointer_in_old_grab)
-    {
-      /* Pointer is somewhere inside the old_grab_actor hierarchy. Emit LEAVE
-       * events from the common root of old/cur grab actors to the pointer
-       * actor.
-       */
-      event_type = CLUTTER_LEAVE;
-      deepmost = entry->current_actor;
-      topmost = find_common_root_actor (stage, grab_actor, old_grab_actor);
-    }
-
-  if (event_type == CLUTTER_ENTER && implicit_grab_cancelled)
-    cleanup_implicit_grab (entry);
-
-  if (event_type != CLUTTER_NOTHING)
-    {
-      ClutterEvent *event;
-
-      if (entry->implicit_grab_actor)
-        deepmost = find_common_root_actor (stage, entry->implicit_grab_actor, deepmost);
-
-      event = clutter_event_crossing_new (event_type,
-                                          CLUTTER_EVENT_FLAG_GRAB_NOTIFY,
-                                          CLUTTER_CURRENT_TIME,
-                                          entry->device,
-                                          entry->sequence,
-                                          entry->coords,
-                                          entry->current_actor,
-                                          event_type == CLUTTER_LEAVE ?
-                                          grab_actor : old_grab_actor);
-      if (!_clutter_event_process_filters (event, entry->current_actor))
-        {
-          clutter_stage_emit_crossing_event (stage,
-                                             event,
-                                             deepmost,
-                                             topmost);
-        }
-
-      clutter_event_free (event);
-    }
-
-  if ((event_type == CLUTTER_NOTHING || event_type == CLUTTER_LEAVE) &&
-      implicit_grab_cancelled)
-    cleanup_implicit_grab (entry);
-}
-
-static void
-clutter_stage_notify_grab_on_key_focus (ClutterStage *stage,
-                                        ClutterActor *grab_actor,
-                                        ClutterActor *old_grab_actor)
-{
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
-  ClutterActor *key_focus;
-  gboolean focus_in_grab, focus_in_old_grab;
-
-  key_focus = priv->key_focused_actor ?
-              priv->key_focused_actor : CLUTTER_ACTOR (stage);
-
-  focus_in_grab =
-    !grab_actor ||
-    grab_actor == key_focus ||
-    clutter_actor_contains (grab_actor, key_focus);
-  focus_in_old_grab =
-    !old_grab_actor ||
-    old_grab_actor == key_focus ||
-    clutter_actor_contains (old_grab_actor, key_focus);
-
-  if (focus_in_grab && !focus_in_old_grab)
-    _clutter_actor_set_has_key_focus (CLUTTER_ACTOR (key_focus), TRUE);
-  else if (!focus_in_grab && focus_in_old_grab)
-    _clutter_actor_set_has_key_focus (CLUTTER_ACTOR (key_focus), FALSE);
+  clutter_focus_notify_grab (CLUTTER_FOCUS (sprite),
+                             priv->topmost_grab,
+                             priv->topmost_grab ?
+                             priv->topmost_grab->actor : NULL,
+                             old ? old->actor : NULL);
+  return TRUE;
 }
 
 static void
@@ -3848,8 +3034,9 @@ clutter_stage_notify_grab (ClutterStage *stage,
 {
   ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
   ClutterActor *cur_actor = NULL, *old_actor = NULL;
-  PointerDeviceEntry *entry;
-  GHashTableIter iter;
+  ClutterContext *context;
+  ClutterBackend *backend;
+  ClutterKeyFocus *key_focus;
 
   if (cur)
     cur_actor = cur->actor;
@@ -3860,27 +3047,15 @@ clutter_stage_notify_grab (ClutterStage *stage,
   if (cur_actor == old_actor)
     return;
 
-  g_hash_table_iter_init (&iter, priv->pointer_devices);
-  while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &entry))
-    {
-      /* Update pointers */
-      clutter_stage_notify_grab_on_pointer_entry (stage,
-                                                  entry,
-                                                  cur_actor,
-                                                  old_actor);
-    }
+  clutter_stage_foreach_sprite (stage, notify_grab_foreach_cb, old);
 
-  g_hash_table_iter_init (&iter, priv->touch_sequences);
-  while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &entry))
-    {
-      /* Update touch sequences */
-      clutter_stage_notify_grab_on_pointer_entry (stage,
-                                                  entry,
-                                                  cur_actor,
-                                                  old_actor);
-    }
-
-  clutter_stage_notify_grab_on_key_focus (stage, cur_actor, old_actor);
+  context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
+  backend = clutter_context_get_backend (context);
+  key_focus = clutter_backend_get_key_focus (backend, stage);
+  clutter_focus_notify_grab (CLUTTER_FOCUS (key_focus),
+                             priv->topmost_grab,
+                             cur_actor,
+                             old_actor);
 }
 
 static ClutterGrab *
@@ -3926,18 +3101,6 @@ clutter_grab_activate (ClutterGrab *grab)
   /* This grab is already active */
   if (grab->prev || grab->next || priv->topmost_grab == grab)
     return;
-
-  if (!priv->topmost_grab)
-    {
-      ClutterContext *context;
-      ClutterSeat *seat;
-
-      /* First grab in the chain, trigger a backend grab too */
-      context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
-      seat = clutter_backend_get_default_seat (context->backend);
-      priv->grab_state =
-        clutter_seat_grab (seat, clutter_get_current_event_time ());
-    }
 
   grab->prev = NULL;
   grab->next = priv->topmost_grab;
@@ -4063,18 +3226,6 @@ clutter_stage_unlink_grab (ClutterStage *stage,
 
   clutter_actor_detach_grab (grab->actor, grab);
 
-  if (!priv->topmost_grab)
-    {
-      ClutterContext *context;
-      ClutterSeat *seat;
-
-      /* This was the last remaining grab, trigger a backend ungrab */
-      context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
-      seat = clutter_backend_get_default_seat (context->backend);
-      clutter_seat_ungrab (seat, clutter_get_current_event_time ());
-      priv->grab_state = CLUTTER_GRAB_STATE_NONE;
-    }
-
   if (was_grabbed != !!priv->topmost_grab)
     g_object_notify_by_pspec (G_OBJECT (stage), obj_props[PROP_IS_GRABBED]);
 
@@ -4117,27 +3268,6 @@ clutter_grab_dismiss (ClutterGrab *grab)
 }
 
 /**
- * clutter_grab_get_seat_state:
- * @grab: a Grab handle
- *
- * Returns the windowing-level state of the
- * grab, the devices that are guaranteed to be
- * grabbed.
- *
- * Returns: The state of the grab.
- **/
-ClutterGrabState
-clutter_grab_get_seat_state (ClutterGrab *grab)
-{
-  ClutterStagePrivate *priv;
-
-  g_return_val_if_fail (grab != NULL, CLUTTER_GRAB_STATE_NONE);
-
-  priv = clutter_stage_get_instance_private (grab->stage);
-  return priv->grab_state;
-}
-
-/**
  * clutter_stage_get_grab_actor:
  * @stage: a #ClutterStage
  *
@@ -4177,28 +3307,34 @@ ClutterActor *
 clutter_stage_get_event_actor (ClutterStage       *stage,
                                const ClutterEvent *event)
 {
-  ClutterInputDevice *device;
-  ClutterEventSequence *sequence;
-  ClutterStagePrivate *priv;
-
   g_return_val_if_fail (CLUTTER_IS_STAGE (stage), NULL);
   g_return_val_if_fail (event != NULL, NULL);
-
-  priv = clutter_stage_get_instance_private (stage);
 
   switch (clutter_event_type (event))
     {
     case CLUTTER_KEY_PRESS:
     case CLUTTER_KEY_RELEASE:
+    case CLUTTER_KEY_STATE:
     case CLUTTER_PAD_BUTTON_PRESS:
     case CLUTTER_PAD_BUTTON_RELEASE:
     case CLUTTER_PAD_RING:
     case CLUTTER_PAD_STRIP:
+    case CLUTTER_PAD_DIAL:
     case CLUTTER_IM_COMMIT:
     case CLUTTER_IM_DELETE:
     case CLUTTER_IM_PREEDIT:
-      return priv->key_focused_actor ?
-             priv->key_focused_actor : CLUTTER_ACTOR (stage);
+      {
+        ClutterContext *context =
+          clutter_actor_get_context (CLUTTER_ACTOR (stage));
+        ClutterBackend *backend = clutter_context_get_backend (context);
+        ClutterFocus *focus =
+          CLUTTER_FOCUS (clutter_backend_get_key_focus (backend, stage));
+        ClutterActor *key_focus;
+
+        key_focus = clutter_focus_get_current_actor (focus);
+
+        return key_focus ? key_focus : CLUTTER_ACTOR (stage);
+      }
     case CLUTTER_MOTION:
     case CLUTTER_ENTER:
     case CLUTTER_LEAVE:
@@ -4214,10 +3350,16 @@ clutter_stage_get_event_actor (ClutterStage       *stage,
     case CLUTTER_TOUCHPAD_HOLD:
     case CLUTTER_PROXIMITY_IN:
     case CLUTTER_PROXIMITY_OUT:
-      device = clutter_event_get_device (event);
-      sequence = clutter_event_get_event_sequence (event);
+      {
+        ClutterContext *context =
+          clutter_actor_get_context (CLUTTER_ACTOR (stage));
+        ClutterBackend *backend = clutter_context_get_backend (context);
+        ClutterSprite *sprite;
 
-      return clutter_stage_get_device_actor (stage, device, sequence);
+        sprite = clutter_backend_get_sprite (backend, stage, event);
+
+        return clutter_focus_get_current_actor (CLUTTER_FOCUS (sprite));
+      }
     case CLUTTER_DEVICE_ADDED:
     case CLUTTER_DEVICE_REMOVED:
     case CLUTTER_NOTHING:
@@ -4228,394 +3370,110 @@ clutter_stage_get_event_actor (ClutterStage       *stage,
   return NULL;
 }
 
-static void
-free_event_receiver (EventReceiver *receiver)
-{
-  g_clear_object (&receiver->actor);
-  g_clear_object (&receiver->action);
-}
-
-static void
-remove_all_actors_from_chain (PointerDeviceEntry *entry)
-{
-  unsigned int i;
-
-  for (i = 0; i < entry->event_emission_chain->len; i++)
-    {
-      EventReceiver *receiver =
-        &g_array_index (entry->event_emission_chain, EventReceiver, i);
-
-      if (receiver->actor)
-        g_clear_object (&receiver->actor);
-    }
-}
-
-static void
-remove_all_actions_from_chain (PointerDeviceEntry *entry)
-{
-  unsigned int i;
-
-  for (i = 0; i < entry->event_emission_chain->len; i++)
-    {
-      EventReceiver *receiver =
-        &g_array_index (entry->event_emission_chain, EventReceiver, i);
-
-      if (receiver->action)
-        {
-          clutter_action_sequence_cancelled (receiver->action,
-                                             entry->device,
-                                             entry->sequence);
-          g_clear_object (&receiver->action);
-        }
-    }
-}
-
-static gboolean
-setup_implicit_grab (PointerDeviceEntry *entry)
-{
-  /* With a mouse, it's possible to press two buttons at the same time,
-   * We ignore the second BUTTON_PRESS event here, and we'll release the
-   * implicit grab on the BUTTON_RELEASE of the second press.
-   */
-  if (entry->sequence == NULL && entry->press_count)
-    {
-      entry->press_count++;
-      return FALSE;
-    }
-
-  CLUTTER_NOTE (GRABS,
-                "[device=%p sequence=%p] Acquiring implicit grab",
-                entry->device, entry->sequence);
-
-  g_assert (entry->press_count == 0);
-  g_assert (entry->event_emission_chain->len == 0);
-
-  entry->press_count = 1;
-  return TRUE;
-}
-
-static gboolean
-release_implicit_grab (PointerDeviceEntry *entry)
-{
-  if (!entry->press_count)
-    return FALSE;
-
-  /* See comment in setup_implicit_grab() */
-  if (entry->sequence == NULL && entry->press_count > 1)
-    {
-      entry->press_count--;
-      return FALSE;
-    }
-
-  CLUTTER_NOTE (GRABS,
-                "[device=%p sequence=%p] Releasing implicit grab",
-                entry->device, entry->sequence);
-
-  g_assert (entry->press_count == 1);
-
-  entry->press_count = 0;
-  return TRUE;
-}
-
 void
-clutter_stage_maybe_lost_implicit_grab (ClutterStage         *self,
-                                        ClutterInputDevice   *device,
-                                        ClutterEventSequence *sequence)
+clutter_stage_maybe_lost_implicit_grab (ClutterStage  *self,
+                                        ClutterSprite *sprite)
 {
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (self);
-  PointerDeviceEntry *entry = NULL;
-  unsigned int i;
-
-  if (sequence != NULL)
-    entry = g_hash_table_lookup (priv->touch_sequences, sequence);
-  else
-    entry = g_hash_table_lookup (priv->pointer_devices, device);
-
-  g_assert (entry != NULL);
-
-  if (!entry->press_count)
-    return;
-
-  CLUTTER_NOTE (GRABS,
-                "[device=%p sequence=%p] Lost implicit grab",
-                device, sequence);
-
-  for (i = 0; i < entry->event_emission_chain->len; i++)
-    {
-      EventReceiver *receiver =
-        &g_array_index (entry->event_emission_chain, EventReceiver, i);
-
-      if (receiver->action)
-        clutter_action_sequence_cancelled (receiver->action, device, sequence);
-    }
-
-  sync_crossings_on_implicit_grab_end (self, entry);
-
-  cleanup_implicit_grab (entry);
+  clutter_sprite_maybe_lost_implicit_grab (sprite);
 }
 
-static void
-setup_sequence_actions (GArray             *emission_chain,
-                        const ClutterEvent *sequence_begin_event)
+static gboolean
+is_pointing_event (const ClutterEvent *event)
 {
-  ClutterInputDevice *device = clutter_event_get_device (sequence_begin_event);
-  ClutterEventSequence *sequence = clutter_event_get_event_sequence (sequence_begin_event);
-  unsigned int i, j;
-
-  for (i = 0; i < emission_chain->len; i++)
+  switch (clutter_event_type (event))
     {
-      EventReceiver *receiver = &g_array_index (emission_chain, EventReceiver, i);
-
-      if (!receiver->action)
-        continue;
-
-      if (!clutter_action_register_sequence (receiver->action, sequence_begin_event))
-        g_clear_object (&receiver->action);
+    case CLUTTER_KEY_PRESS:
+    case CLUTTER_KEY_RELEASE:
+    case CLUTTER_KEY_STATE:
+    case CLUTTER_IM_COMMIT:
+    case CLUTTER_IM_DELETE:
+    case CLUTTER_IM_PREEDIT:
+    case CLUTTER_PAD_BUTTON_PRESS:
+    case CLUTTER_PAD_BUTTON_RELEASE:
+    case CLUTTER_PAD_RING:
+    case CLUTTER_PAD_STRIP:
+    case CLUTTER_PAD_DIAL:
+      return FALSE;
+    case CLUTTER_MOTION:
+    case CLUTTER_ENTER:
+    case CLUTTER_LEAVE:
+    case CLUTTER_BUTTON_PRESS:
+    case CLUTTER_BUTTON_RELEASE:
+    case CLUTTER_SCROLL:
+    case CLUTTER_TOUCH_BEGIN:
+    case CLUTTER_TOUCH_UPDATE:
+    case CLUTTER_TOUCH_END:
+    case CLUTTER_TOUCH_CANCEL:
+    case CLUTTER_TOUCHPAD_PINCH:
+    case CLUTTER_TOUCHPAD_SWIPE:
+    case CLUTTER_TOUCHPAD_HOLD:
+    case CLUTTER_PROXIMITY_IN:
+    case CLUTTER_PROXIMITY_OUT:
+      return TRUE;
+    case CLUTTER_DEVICE_ADDED:
+    case CLUTTER_DEVICE_REMOVED:
+    case CLUTTER_NOTHING:
+    case CLUTTER_EVENT_LAST:
+      break;
     }
 
-  for (i = 0; i < emission_chain->len; i++)
-    {
-      EventReceiver *receiver_1 = &g_array_index (emission_chain, EventReceiver, i);
-
-      if (!receiver_1->action)
-        continue;
-
-      for (j = i + 1; j < emission_chain->len; j++)
-        {
-          EventReceiver *receiver_2 = &g_array_index (emission_chain, EventReceiver, j);
-
-          if (!receiver_2->action)
-            continue;
-
-          clutter_action_setup_sequence_relationship (receiver_1->action,
-                                                      receiver_2->action,
-                                                      device,
-                                                      sequence);
-        }
-    }
+  g_warn_if_reached ();
+  return FALSE;
 }
 
 void
 clutter_stage_emit_event (ClutterStage       *self,
                           const ClutterEvent *event)
 {
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (self);
-  ClutterInputDevice *device = clutter_event_get_device (event);
-  ClutterEventSequence *sequence = clutter_event_get_event_sequence (event);
-  PointerDeviceEntry *entry;
-  ClutterActor *target_actor = NULL, *seat_grab_actor = NULL;
-  gboolean is_sequence_begin, is_sequence_end;
-  ClutterEventType event_type;
+  ClutterContext *context =
+    clutter_actor_get_context (CLUTTER_ACTOR (self));
+  ClutterBackend *backend = clutter_context_get_backend (context);
+  ClutterFocus *focus = NULL;
 
   COGL_TRACE_BEGIN_SCOPED (EmitEvent, "Clutter::Stage::emit_event()");
 
-  if (sequence != NULL)
-    entry = g_hash_table_lookup (priv->touch_sequences, sequence);
+  if (is_pointing_event (event))
+    focus = CLUTTER_FOCUS (clutter_backend_get_sprite (backend, self, event));
   else
-    entry = g_hash_table_lookup (priv->pointer_devices, device);
+    focus = CLUTTER_FOCUS (clutter_backend_get_key_focus (backend, self));
 
-  event_type = clutter_event_type (event);
+  clutter_focus_propagate_event (focus, event);
 
-  switch (event_type)
+  if (clutter_event_type (event) == CLUTTER_PROXIMITY_OUT)
     {
-    case CLUTTER_NOTHING:
-    case CLUTTER_DEVICE_REMOVED:
-    case CLUTTER_DEVICE_ADDED:
-    case CLUTTER_EVENT_LAST:
-      return;
-
-    case CLUTTER_KEY_PRESS:
-    case CLUTTER_KEY_RELEASE:
-    case CLUTTER_PAD_BUTTON_PRESS:
-    case CLUTTER_PAD_BUTTON_RELEASE:
-    case CLUTTER_PAD_STRIP:
-    case CLUTTER_PAD_RING:
-    case CLUTTER_IM_COMMIT:
-    case CLUTTER_IM_DELETE:
-    case CLUTTER_IM_PREEDIT:
-      {
-        target_actor = priv->key_focused_actor ?
-                       priv->key_focused_actor : CLUTTER_ACTOR (self);
-        break;
-      }
-
-    /* x11 stage enter/leave events */
-    case CLUTTER_ENTER:
-    case CLUTTER_LEAVE:
-      {
-        target_actor = entry->current_actor;
-        break;
-      }
-
-    case CLUTTER_MOTION:
-    case CLUTTER_BUTTON_PRESS:
-    case CLUTTER_BUTTON_RELEASE:
-    case CLUTTER_SCROLL:
-    case CLUTTER_TOUCHPAD_PINCH:
-    case CLUTTER_TOUCHPAD_SWIPE:
-    case CLUTTER_TOUCHPAD_HOLD:
-    case CLUTTER_TOUCH_UPDATE:
-    case CLUTTER_TOUCH_BEGIN:
-    case CLUTTER_TOUCH_CANCEL:
-    case CLUTTER_TOUCH_END:
-    case CLUTTER_PROXIMITY_IN:
-    case CLUTTER_PROXIMITY_OUT:
-      {
-        float x, y;
-
-        clutter_event_get_coords (event, &x, &y);
-
-        CLUTTER_NOTE (EVENT,
-                      "Reactive event received at %.2f, %.2f - actor: %p",
-                      x, y, entry->current_actor);
-
-        target_actor = entry->current_actor;
-        break;
-      }
-    }
-
-  if (!target_actor)
-    return;
-
-  seat_grab_actor = priv->topmost_grab ? priv->topmost_grab->actor : CLUTTER_ACTOR (self);
-
-  is_sequence_begin =
-    event_type == CLUTTER_BUTTON_PRESS || event_type == CLUTTER_TOUCH_BEGIN;
-  is_sequence_end =
-    event_type == CLUTTER_BUTTON_RELEASE || event_type == CLUTTER_TOUCH_END ||
-    event_type == CLUTTER_TOUCH_CANCEL;
-
-  if (is_sequence_begin && setup_implicit_grab (entry))
-    {
-      g_assert (entry->implicit_grab_actor == NULL);
-      entry->implicit_grab_actor = target_actor;
-      clutter_actor_set_implicitly_grabbed (entry->implicit_grab_actor, TRUE);
-
-      create_event_emission_chain (self, entry->event_emission_chain, seat_grab_actor, target_actor);
-      setup_sequence_actions (entry->event_emission_chain, event);
-    }
-
-  if (entry && entry->press_count)
-    {
-      EventHandledState state;
-
-      state = emit_event (event, entry->event_emission_chain);
-
-      if (state == EVENT_HANDLED_BY_ACTOR)
-        remove_all_actions_from_chain (entry);
-    }
-  else
-    {
-      create_event_emission_chain (self, priv->cur_event_emission_chain, seat_grab_actor, target_actor);
-
-      emit_event (event, priv->cur_event_emission_chain);
-
-      g_array_remove_range (priv->cur_event_emission_chain, 0, priv->cur_event_emission_chain->len);
-    }
-
-  if (is_sequence_end && release_implicit_grab (entry))
-    {
-      /* Sync crossings after the implicit grab for mice */
-      if (event_type == CLUTTER_BUTTON_RELEASE)
-        sync_crossings_on_implicit_grab_end (self, entry);
-
-      cleanup_implicit_grab (entry);
+      clutter_focus_set_current_actor (focus, NULL,
+                                       clutter_event_get_source_device (event),
+                                       clutter_event_get_time (event));
     }
 }
 
-static void
-cancel_implicit_grab_on_actor (PointerDeviceEntry *entry,
-                               ClutterActor       *actor)
+static gboolean
+break_implicit_grab_foreach_cb (ClutterStage  *self,
+                                ClutterSprite *sprite,
+                                gpointer       user_data)
 {
-  unsigned int i;
-  ClutterActor *parent = clutter_actor_get_parent (actor);
+  ClutterActor *actor = user_data;
 
-  CLUTTER_NOTE (GRABS,
-                "[device=%p sequence=%p] Cancelling implicit grab on actor (%s) "
-                "due to unmap",
-                entry->device, entry->sequence,
-                _clutter_actor_get_debug_name (actor));
-
-  for (i = 0; i < entry->event_emission_chain->len; i++)
-    {
-      EventReceiver *receiver =
-        &g_array_index (entry->event_emission_chain, EventReceiver, i);
-
-      if (receiver->actor)
-        {
-          if (receiver->actor == actor)
-            g_clear_object (&receiver->actor);
-        }
-      else if (receiver->action)
-        {
-          ClutterActor *action_actor =
-            clutter_actor_meta_get_actor (CLUTTER_ACTOR_META (receiver->action));
-
-          if (!action_actor || action_actor == actor)
-            {
-              clutter_action_sequence_cancelled (receiver->action,
-                                                 entry->device,
-                                                 entry->sequence);
-              g_clear_object (&receiver->action);
-            }
-        }
-    }
-
-  clutter_actor_set_implicitly_grabbed (entry->implicit_grab_actor, FALSE);
-  entry->implicit_grab_actor = NULL;
-
-  if (parent)
-    {
-      g_assert (clutter_actor_is_mapped (parent));
-
-      entry->implicit_grab_actor = parent;
-      clutter_actor_set_implicitly_grabbed (entry->implicit_grab_actor, TRUE);
-    }
+  clutter_sprite_maybe_break_implicit_grab (sprite, actor);
+  return TRUE;
 }
 
 void
 clutter_stage_implicit_grab_actor_unmapped (ClutterStage *self,
                                             ClutterActor *actor)
 {
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (self);
-  GHashTableIter iter;
-  PointerDeviceEntry *entry;
-
-  g_hash_table_iter_init (&iter, priv->pointer_devices);
-  while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &entry))
-    {
-      if (entry->implicit_grab_actor == actor)
-        cancel_implicit_grab_on_actor (entry, actor);
-    }
-
-  g_hash_table_iter_init (&iter, priv->touch_sequences);
-  while (g_hash_table_iter_next (&iter, NULL, (gpointer *) &entry))
-    {
-      if (entry->implicit_grab_actor == actor)
-        cancel_implicit_grab_on_actor (entry, actor);
-    }
+  clutter_stage_foreach_sprite (self, break_implicit_grab_foreach_cb, actor);
 }
 
 void
-clutter_stage_notify_action_implicit_grab (ClutterStage         *self,
-                                           ClutterInputDevice   *device,
-                                           ClutterEventSequence *sequence)
+clutter_stage_notify_action_implicit_grab (ClutterStage  *self,
+                                           ClutterSprite *sprite)
 {
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (self);
-  PointerDeviceEntry *entry;
-
-  if (sequence != NULL)
-    entry = g_hash_table_lookup (priv->touch_sequences, sequence);
-  else
-    entry = g_hash_table_lookup (priv->pointer_devices, device);
-
-  g_assert (entry->press_count > 0);
-
-  remove_all_actors_from_chain (entry);
+  clutter_sprite_remove_all_actors_from_chain (sprite);
 }
 
 /**
- * clutter_stage_pointing_input_foreach:
+ * clutter_stage_foreach_sprite:
  * @self: The stage
  * @func: (scope call): Iterator function
  * @user_data: user data
@@ -4625,32 +3483,20 @@ clutter_stage_notify_action_implicit_grab (ClutterStage         *self,
  * Returns: %TRUE if the foreach function did not stop.
  **/
 gboolean
-clutter_stage_pointing_input_foreach (ClutterStage                 *self,
-                                      ClutterStageInputForeachFunc  func,
-                                      gpointer                      user_data)
+clutter_stage_foreach_sprite (ClutterStage                 *self,
+                              ClutterStageInputForeachFunc  func,
+                              gpointer                      user_data)
 {
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (self);
-  GHashTableIter iter;
-  PointerDeviceEntry *entry;
+  ClutterContext *context;
+  ClutterBackend *backend;
 
   g_return_val_if_fail (CLUTTER_IS_STAGE (self), FALSE);
   g_return_val_if_fail (func != NULL, FALSE);
 
-  g_hash_table_iter_init (&iter, priv->pointer_devices);
-  while (g_hash_table_iter_next (&iter, NULL, (gpointer*) &entry))
-    {
-      if (!func (self, entry->device, entry->sequence, user_data))
-        return FALSE;
-    }
+  context = clutter_actor_get_context (CLUTTER_ACTOR (self));
+  backend = clutter_context_get_backend (context);
 
-  g_hash_table_iter_init (&iter, priv->touch_sequences);
-  while (g_hash_table_iter_next (&iter, NULL, (gpointer*) &entry))
-    {
-      if (!func (self, entry->device, entry->sequence, user_data))
-        return FALSE;
-    }
-
-  return TRUE;
+  return clutter_backend_foreach_sprite (backend, self, func, user_data);
 }
 
 GPtrArray *
@@ -4661,59 +3507,147 @@ clutter_stage_get_active_gestures_array (ClutterStage *self)
   return priv->all_active_gestures;
 }
 
-ClutterActor *
+void
 clutter_stage_update_device_for_event (ClutterStage *stage,
                                        ClutterEvent *event)
 {
-  ClutterInputDevice *device = clutter_event_get_device (event);
+  ClutterEventType event_type = clutter_event_type (event);
   ClutterInputDevice *source_device = clutter_event_get_source_device (event);
-  ClutterEventSequence *sequence = clutter_event_get_event_sequence (event);
-  ClutterDeviceUpdateFlags flags;
+  ClutterContext *context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
+  ClutterBackend *clutter_backend = clutter_context_get_backend (context);
+  ClutterInputDeviceType device_type;
+  ClutterSprite *sprite;
   graphene_point_t point;
   uint32_t time_ms;
 
-  clutter_event_get_coords (event, &point.x, &point.y);
-  time_ms = clutter_event_get_time (event);
+  device_type = clutter_input_device_get_device_type (source_device);
 
-  flags = CLUTTER_DEVICE_UPDATE_EMIT_CROSSING;
+  if (event_type == CLUTTER_TOUCH_END ||
+      event_type == CLUTTER_TOUCH_CANCEL ||
+      event_type == CLUTTER_DEVICE_REMOVED)
+    {
+      if (clutter_event_type (event) == CLUTTER_DEVICE_REMOVED)
+        {
+          if (device_type != CLUTTER_TABLET_DEVICE &&
+              device_type != CLUTTER_PEN_DEVICE &&
+              device_type != CLUTTER_ERASER_DEVICE &&
+              device_type != CLUTTER_CURSOR_DEVICE)
+            return;
+        }
 
-  return clutter_stage_pick_and_update_device (stage,
-                                               device,
-                                               sequence,
-                                               source_device,
-                                               flags,
-                                               point,
-                                               time_ms);
+      clutter_event_get_coords (event, &point.x, &point.y);
+      time_ms = clutter_event_get_time (event);
+
+      sprite = clutter_backend_get_sprite (clutter_backend, stage, event);
+      g_assert (sprite != NULL);
+      clutter_sprite_update (sprite, point, NULL);
+      clutter_focus_set_current_actor (CLUTTER_FOCUS (sprite), NULL,
+                                       source_device, time_ms);
+      clutter_backend_destroy_sprite (clutter_backend, sprite);
+    }
+  else if (event_type == CLUTTER_PROXIMITY_OUT)
+    {
+      sprite = clutter_backend_get_sprite (clutter_backend, stage, event);
+      clutter_sprite_get_coords (sprite, &point);
+      clutter_sprite_update (sprite, point, NULL);
+    }
+  else if (event_type != CLUTTER_PROXIMITY_IN)
+    {
+      g_assert (device_type != CLUTTER_KEYBOARD_DEVICE &&
+                device_type != CLUTTER_PAD_DEVICE);
+
+      clutter_event_get_coords (event, &point.x, &point.y);
+      time_ms = clutter_event_get_time (event);
+
+      sprite = clutter_backend_get_sprite (clutter_backend, stage, event);
+
+      clutter_focus_update_from_event (CLUTTER_FOCUS (sprite), event);
+
+      clutter_stage_pick_and_update_sprite (stage,
+                                            sprite,
+                                            source_device,
+                                            CLUTTER_DEVICE_UPDATE_NONE,
+                                            point,
+                                            time_ms);
+    }
+}
+
+static gboolean
+update_devices_in_view_foreach_cb (ClutterStage  *stage,
+                                   ClutterSprite *sprite,
+                                   gpointer       user_data)
+{
+  ClutterStageView *pointer_view, *view = user_data;
+  graphene_point_t coords;
+
+  /* touchpoints are implicitly grabbed */
+  if (clutter_sprite_get_role (sprite) == CLUTTER_SPRITE_ROLE_TOUCHPOINT)
+    return TRUE;
+
+  if (!clutter_focus_get_current_actor (CLUTTER_FOCUS (sprite)))
+    return TRUE;
+
+  clutter_sprite_get_coords (sprite, &coords);
+  pointer_view = clutter_stage_get_view_at (stage,
+                                            coords.x,
+                                            coords.y);
+  if (pointer_view && pointer_view == view)
+    {
+      clutter_stage_pick_and_update_sprite (stage,
+                                            sprite,
+                                            NULL,
+                                            CLUTTER_DEVICE_UPDATE_IGNORE_CACHE,
+                                            coords,
+                                            CLUTTER_CURRENT_TIME);
+    }
+
+  return TRUE;
 }
 
 void
 clutter_stage_update_devices_in_view (ClutterStage     *stage,
                                       ClutterStageView *view)
 {
-  ClutterStagePrivate *priv = clutter_stage_get_instance_private (stage);
-  GHashTableIter iter;
-  gpointer value;
+  clutter_stage_foreach_sprite (stage,
+                                update_devices_in_view_foreach_cb,
+                                view);
+}
 
-  g_hash_table_iter_init (&iter, priv->pointer_devices);
-  while (g_hash_table_iter_next (&iter, NULL, &value))
+void
+clutter_stage_set_grab_chrome (ClutterStage *stage,
+                               ClutterActor *actor)
+{
+  ClutterStagePrivate *priv =
+    clutter_stage_get_instance_private (stage);
+
+  g_return_if_fail (CLUTTER_IS_STAGE (stage));
+  g_return_if_fail (!actor || CLUTTER_IS_ACTOR (actor));
+
+  if (priv->chrome_actor == actor)
+    return;
+
+  if (priv->chrome_actor)
     {
-      PointerDeviceEntry *entry = value;
-      ClutterStageView *pointer_view;
-
-      pointer_view = clutter_stage_get_view_at (stage,
-                                                entry->coords.x,
-                                                entry->coords.y);
-      if (!pointer_view)
-        continue;
-      if (pointer_view != view)
-        continue;
-
-      clutter_stage_pick_and_update_device (stage,
-                                            entry->device,
-                                            NULL, NULL,
-                                            CLUTTER_DEVICE_UPDATE_IGNORE_CACHE |
-                                            CLUTTER_DEVICE_UPDATE_EMIT_CROSSING,
-                                            entry->coords,
-                                            CLUTTER_CURRENT_TIME);
+      g_object_remove_weak_pointer (G_OBJECT (priv->chrome_actor),
+                                    (gpointer *) &priv->chrome_actor);
     }
+
+  priv->chrome_actor = actor;
+
+  if (actor)
+    {
+      g_object_add_weak_pointer (G_OBJECT (priv->chrome_actor),
+                                 (gpointer *) &priv->chrome_actor);
+    }
+}
+
+ClutterActor *
+clutter_stage_get_grab_chrome (ClutterStage *stage)
+{
+  ClutterStagePrivate *priv =
+    clutter_stage_get_instance_private (stage);
+
+  g_return_val_if_fail (CLUTTER_IS_STAGE (stage), NULL);
+
+  return priv->chrome_actor;
 }

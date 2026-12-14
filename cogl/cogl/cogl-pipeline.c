@@ -46,6 +46,7 @@
 #include "cogl/cogl-profile.h"
 #include "cogl/cogl-depth-state-private.h"
 #include "cogl/cogl-snippet-private.h"
+#include "cogl/cogl-driver-private.h"
 
 #include <glib.h>
 #include <glib/gprintf.h>
@@ -55,14 +56,6 @@ typedef gboolean (*CoglPipelineChildCallback) (CoglPipeline *child, void *user_d
 
 static void recursively_free_layer_caches (CoglPipeline *pipeline);
 static gboolean _cogl_pipeline_is_weak (CoglPipeline *pipeline);
-
-const CoglPipelineFragend *_cogl_pipeline_fragend;
-const CoglPipelineVertend *_cogl_pipeline_vertend;
-const CoglPipelineProgend *_cogl_pipeline_progend;
-
-#include "cogl/driver/gl/cogl-pipeline-fragend-glsl-private.h"
-#include "cogl/driver/gl/cogl-pipeline-vertend-glsl-private.h"
-#include "cogl/driver/gl/cogl-pipeline-progend-glsl-private.h"
 
 G_DEFINE_FINAL_TYPE (CoglPipeline, cogl_pipeline, G_TYPE_OBJECT)
 
@@ -121,11 +114,14 @@ cogl_pipeline_foreach_child (CoglPipeline              *pipeline,
 {
 
   for (CoglPipeline *child = pipeline->first_child;
-       child != NULL;
-       child = child->next_sibling)
+       child != NULL;)
     {
+      CoglPipeline *next = child->next_sibling;
+
       if (!callback (child, user_data))
         break;
+
+      child = next;
     }
 }
 
@@ -162,10 +158,6 @@ cogl_pipeline_dispose (GObject *object)
   g_assert (pipeline->first_child == NULL);
 
   cogl_pipeline_unparent (pipeline);
-
-  if (pipeline->differences & COGL_PIPELINE_STATE_USER_SHADER &&
-      pipeline->big_state->user_program)
-    g_object_unref (pipeline->big_state->user_program);
 
   if (pipeline->differences & COGL_PIPELINE_STATE_UNIFORMS)
     {
@@ -225,7 +217,6 @@ create_default_big_state (void)
   CoglPipelineCullFaceState *cull_face_state = &big_state->cull_face_state;
   CoglPipelineUniformsState *uniforms_state = &big_state->uniforms_state;
 
-  big_state->user_program = NULL;
   big_state->point_size = 0.0f;
   cogl_depth_state_init (&big_state->depth_state);
 
@@ -280,12 +271,7 @@ _cogl_pipeline_init_default_pipeline (CoglContext *context)
   pipeline->has_static_breadcrumb = TRUE;
 #endif
 
-  context->default_pipeline = pipeline;
-
-  /* Take this opportunity to setup the backends... */
-  _cogl_pipeline_fragend = &_cogl_pipeline_glsl_fragend;
-  _cogl_pipeline_progend = &_cogl_pipeline_glsl_progend;
-  _cogl_pipeline_vertend = &_cogl_pipeline_glsl_vertend;
+  cogl_context_set_default_pipeline (context, pipeline);
 }
 
 
@@ -444,7 +430,8 @@ _cogl_pipeline_weak_copy (CoglPipeline *pipeline,
 CoglPipeline *
 cogl_pipeline_new (CoglContext *context)
 {
-  CoglPipeline *new = cogl_pipeline_copy (context->default_pipeline);
+  CoglPipeline *default_pipeline = cogl_context_get_default_pipeline (context);
+  CoglPipeline *new = cogl_pipeline_copy (default_pipeline);
 
 #ifdef COGL_ENABLE_DEBUG
   _cogl_pipeline_set_static_breadcrumb (new, "new");
@@ -594,41 +581,6 @@ _cogl_pipeline_layer_numbers_equal (CoglPipeline *pipeline0,
   return TRUE;
 }
 
-gboolean
-_cogl_pipeline_layer_and_unit_numbers_equal (CoglPipeline *pipeline0,
-                                             CoglPipeline *pipeline1)
-{
-  CoglPipeline *authority0 =
-    _cogl_pipeline_get_authority (pipeline0, COGL_PIPELINE_STATE_LAYERS);
-  CoglPipeline *authority1 =
-    _cogl_pipeline_get_authority (pipeline1, COGL_PIPELINE_STATE_LAYERS);
-  int n_layers = authority0->n_layers;
-  int i;
-
-  if (authority1->n_layers != n_layers)
-    return FALSE;
-
-  _cogl_pipeline_update_layers_cache (authority0);
-  _cogl_pipeline_update_layers_cache (authority1);
-
-  for (i = 0; i < n_layers; i++)
-    {
-      CoglPipelineLayer *layer0 = authority0->layers_cache[i];
-      CoglPipelineLayer *layer1 = authority1->layers_cache[i];
-      int unit0, unit1;
-
-      if (layer0->index != layer1->index)
-        return FALSE;
-
-      unit0 = _cogl_pipeline_layer_get_unit_index (layer0);
-      unit1 = _cogl_pipeline_layer_get_unit_index (layer1);
-      if (unit0 != unit1)
-        return FALSE;
-    }
-
-  return TRUE;
-}
-
 typedef struct
 {
   int i;
@@ -721,17 +673,6 @@ _cogl_pipeline_change_implies_transparency (CoglPipeline *pipeline,
       CoglColor tmp;
       cogl_pipeline_get_color (pipeline, &tmp);
       if (!G_APPROX_VALUE (cogl_color_get_alpha (&tmp), 1.0, FLT_EPSILON))
-        return TRUE;
-    }
-
-  if (changes & COGL_PIPELINE_STATE_USER_SHADER)
-    {
-      /* We can't make any assumptions about the alpha channel if the user
-       * is using an unknown fragment shader.
-       *
-       * TODO: check that it isn't just a vertex shader!
-       */
-      if (cogl_pipeline_get_user_program (pipeline) != NULL)
         return TRUE;
     }
 
@@ -914,15 +855,6 @@ _cogl_pipeline_copy_differences (CoglPipeline *dest,
               sizeof (CoglPipelineBlendState));
     }
 
-  if (differences & COGL_PIPELINE_STATE_USER_SHADER)
-    {
-      if (src->big_state->user_program)
-        big_state->user_program =
-          g_object_ref (src->big_state->user_program);
-      else
-        big_state->user_program = NULL;
-    }
-
   if (differences & COGL_PIPELINE_STATE_DEPTH)
     {
       memcpy (&big_state->depth_state,
@@ -1014,7 +946,6 @@ _cogl_pipeline_init_multi_property_sparse_state (CoglPipeline *pipeline,
     case COGL_PIPELINE_STATE_ALPHA_FUNC_REFERENCE:
     case COGL_PIPELINE_STATE_NON_ZERO_POINT_SIZE:
     case COGL_PIPELINE_STATE_POINT_SIZE:
-    case COGL_PIPELINE_STATE_USER_SHADER:
     case COGL_PIPELINE_STATE_PER_VERTEX_POINT_SIZE:
     case COGL_PIPELINE_STATE_REAL_BLEND_ENABLE:
       g_return_if_reached ();
@@ -1180,21 +1111,11 @@ _cogl_pipeline_pre_change_notify (CoglPipeline     *pipeline,
    */
   if (!from_layer_change)
     {
-      const CoglPipelineProgend *progend = _cogl_pipeline_progend;
-      const CoglPipelineVertend *vertend = _cogl_pipeline_vertend;
-      const CoglPipelineFragend *fragend = _cogl_pipeline_fragend;
+      CoglDriver *driver = cogl_context_get_driver (pipeline->context);
+      CoglDriverClass *klass = COGL_DRIVER_GET_CLASS (driver);
 
-      if (vertend->pipeline_pre_change_notify)
-        vertend->pipeline_pre_change_notify (pipeline, change, new_color);
-
-      /* TODO: make the vertend and fragend implementation details
-       * of the progend */
-
-      if (fragend->pipeline_pre_change_notify)
-        fragend->pipeline_pre_change_notify (pipeline, change, new_color);
-
-      if (progend->pipeline_pre_change_notify)
-        progend->pipeline_pre_change_notify (pipeline, change, new_color);
+      if (klass->pipeline_pre_change_notify)
+        klass->pipeline_pre_change_notify (driver, pipeline, change, new_color);
     }
 
   /* There may be an arbitrary tree of descendants of this pipeline;
@@ -1308,8 +1229,8 @@ _cogl_pipeline_pre_change_notify (CoglPipeline     *pipeline,
    * minimize redundant OpenGL calls if the same pipeline is flushed
    * again.
    */
-  if (ctx->current_pipeline == pipeline)
-    ctx->current_pipeline_changes_since_flush |= change;
+  if (cogl_context_get_current_pipeline (ctx) == pipeline)
+    cogl_context_add_current_pipeline_changes_since_flush (ctx, change);
 }
 
 
@@ -1671,11 +1592,14 @@ _cogl_pipeline_get_layer_with_flags (CoglPipeline *pipeline,
 
   unit_index = layer_info.insert_after + 1;
   if (unit_index == 0)
-    layer = _cogl_pipeline_layer_copy (ctx->default_layer_0);
+    layer = _cogl_pipeline_layer_copy (cogl_context_get_default_layer_0 (ctx));
   else
     {
-      CoglPipelineLayer *new;
-      layer = _cogl_pipeline_layer_copy (ctx->default_layer_n);
+      G_GNUC_UNUSED CoglPipelineLayer *new;
+      CoglPipelineLayer *default_layer_n;
+
+      default_layer_n = cogl_context_get_default_layer_n (ctx);
+      layer = _cogl_pipeline_layer_copy (default_layer_n);
       new = _cogl_pipeline_set_layer_unit (NULL, layer, unit_index);
       /* Since we passed a newly allocated layer we wouldn't expect
        * _set_layer_unit() to have to allocate *another* layer. */
@@ -1805,7 +1729,7 @@ fallback_layer_cb (CoglPipelineLayer *layer, void *user_data)
 
   COGL_COUNTER_INC (_cogl_uprof_context, layer_fallback_counter);
 
-  texture = ctx->default_gl_texture_2d_tex;
+  texture = cogl_context_get_default_2d_texture (ctx);
 
   if (texture == NULL)
     {
@@ -1813,7 +1737,7 @@ fallback_layer_cb (CoglPipelineLayer *layer, void *user_data)
                  "in for an invalid pipeline layer, since it was "
                  "using an unsupported texture target ");
       /* might get away with this... */
-      texture = ctx->default_gl_texture_2d_tex;
+      texture = cogl_context_get_default_2d_texture (ctx);
     }
 
   cogl_pipeline_set_layer_texture (pipeline, layer->index, texture);
@@ -2166,11 +2090,6 @@ _cogl_pipeline_equal (CoglPipeline *pipeline0,
                                                            authorities1[bit]))
             goto done;
           break;
-        case COGL_PIPELINE_STATE_USER_SHADER_INDEX:
-          if (!_cogl_pipeline_user_shader_equal (authorities0[bit],
-                                                 authorities1[bit]))
-            goto done;
-          break;
         case COGL_PIPELINE_STATE_UNIFORMS_INDEX:
           if (!_cogl_pipeline_uniforms_state_equal (authorities0[bit],
                                                     authorities1[bit]))
@@ -2275,14 +2194,6 @@ _cogl_pipeline_update_authority (CoglPipeline *pipeline,
       pipeline->differences |= state;
       _cogl_pipeline_prune_redundant_ancestry (pipeline);
     }
-}
-
-unsigned long
-_cogl_pipeline_get_age (CoglPipeline *pipeline)
-{
-  g_return_val_if_fail (COGL_IS_PIPELINE (pipeline), 0);
-
-  return pipeline->age;
 }
 
 void
@@ -2427,7 +2338,7 @@ _cogl_pipeline_init_layer_state_hash_functions (void)
      * pipeline state and update assert
      * in _cogl_pipeline_init_state_hash_functions
      */
-    G_STATIC_ASSERT (COGL_PIPELINE_STATE_SPARSE_COUNT == 14);
+    G_STATIC_ASSERT (COGL_PIPELINE_STATE_SPARSE_COUNT == 13);
   }
 }
 
@@ -2511,8 +2422,6 @@ _cogl_pipeline_init_state_hash_functions (void)
     _cogl_pipeline_hash_alpha_func_reference_state;
   state_hash_functions[COGL_PIPELINE_STATE_BLEND_INDEX] =
     _cogl_pipeline_hash_blend_state;
-  state_hash_functions[COGL_PIPELINE_STATE_USER_SHADER_INDEX] =
-    _cogl_pipeline_hash_user_shader_state;
   state_hash_functions[COGL_PIPELINE_STATE_DEPTH_INDEX] =
     _cogl_pipeline_hash_depth_state;
   state_hash_functions[COGL_PIPELINE_STATE_CULL_FACE_INDEX] =
@@ -2536,7 +2445,7 @@ _cogl_pipeline_init_state_hash_functions (void)
      * pipeline state and update assert
      * in _cogl_pipeline_init_state_hash_functions
      */
-    G_STATIC_ASSERT (COGL_PIPELINE_STATE_SPARSE_COUNT == 14);
+    G_STATIC_ASSERT (COGL_PIPELINE_STATE_SPARSE_COUNT == 13);
   }
 }
 
@@ -2596,7 +2505,6 @@ _cogl_pipeline_hash (CoglPipeline *pipeline,
 typedef struct
 {
   CoglContext *context;
-  CoglPipeline *src_pipeline;
   CoglPipeline *dst_pipeline;
   unsigned int layer_differences;
 } DeepCopyData;
@@ -2611,8 +2519,8 @@ deep_copy_layer_cb (CoglPipelineLayer *src_layer,
 
   dst_layer = _cogl_pipeline_get_layer (data->dst_pipeline, src_layer->index);
 
-  while (src_layer != data->context->default_layer_n &&
-         src_layer != data->context->default_layer_0 &&
+  while (src_layer != cogl_context_get_default_layer_n (data->context) &&
+         src_layer != cogl_context_get_default_layer_0 (data->context) &&
          differences)
     {
       unsigned long to_copy = differences & src_layer->differences;
@@ -2649,7 +2557,7 @@ _cogl_pipeline_deep_copy (CoglPipeline *pipeline,
   new = cogl_pipeline_new (ctx);
 
   for (authority = pipeline;
-       authority != ctx->default_pipeline && differences;
+       authority != cogl_context_get_default_pipeline (ctx) && differences;
        authority = authority->parent)
     {
       unsigned long to_copy = differences & authority->differences;
@@ -2671,7 +2579,6 @@ _cogl_pipeline_deep_copy (CoglPipeline *pipeline,
       layer_differences &= ~COGL_PIPELINE_LAYER_STATE_UNIT;
 
       data.context = ctx;
-      data.src_pipeline = pipeline;
       data.dst_pipeline = new;
       data.layer_differences = layer_differences;
 
@@ -2801,7 +2708,6 @@ CoglPipelineState
 _cogl_pipeline_get_state_for_vertex_codegen (CoglContext *context)
 {
   CoglPipelineState state = (COGL_PIPELINE_STATE_LAYERS |
-                             COGL_PIPELINE_STATE_USER_SHADER |
                              COGL_PIPELINE_STATE_PER_VERTEX_POINT_SIZE |
                              COGL_PIPELINE_STATE_VERTEX_SNIPPETS);
   state |= COGL_PIPELINE_STATE_NON_ZERO_POINT_SIZE;
@@ -2829,7 +2735,6 @@ CoglPipelineState
 _cogl_pipeline_get_state_for_fragment_codegen (CoglContext *context)
 {
   CoglPipelineState state = (COGL_PIPELINE_STATE_LAYERS |
-                             COGL_PIPELINE_STATE_USER_SHADER |
                              COGL_PIPELINE_STATE_FRAGMENT_SNIPPETS |
                              COGL_PIPELINE_STATE_ALPHA_FUNC);
 
@@ -2841,6 +2746,8 @@ cogl_pipeline_get_uniform_location (CoglPipeline *pipeline,
                                     const char *uniform_name)
 {
   CoglContext *ctx = pipeline->context;
+  int n_uniform_names = cogl_context_get_n_uniform_names (ctx);
+  GHashTable *uniform_name_hash = cogl_context_get_uniform_name_hash (ctx);
   void *location_ptr;
   char *uniform_name_copy;
 
@@ -2852,19 +2759,19 @@ cogl_pipeline_get_uniform_location (CoglPipeline *pipeline,
      be. */
 
   /* Look for an existing uniform with this name */
-  if (g_hash_table_lookup_extended (ctx->uniform_name_hash,
+  if (g_hash_table_lookup_extended (uniform_name_hash,
                                     uniform_name,
                                     NULL,
                                     &location_ptr))
     return GPOINTER_TO_INT (location_ptr);
 
   uniform_name_copy = g_strdup (uniform_name);
-  g_ptr_array_add (ctx->uniform_names, uniform_name_copy);
-  g_hash_table_insert (ctx->uniform_name_hash,
+  g_ptr_array_add (cogl_context_get_uniform_names (ctx), uniform_name_copy);
+  g_hash_table_insert (uniform_name_hash,
                        uniform_name_copy,
-                       GINT_TO_POINTER (ctx->n_uniform_names));
+                       GINT_TO_POINTER (n_uniform_names));
 
-  return ctx->n_uniform_names++;
+  return cogl_context_increment_n_uniform_names (ctx);
 }
 
 typedef struct
@@ -2873,7 +2780,7 @@ typedef struct
   unsigned int capability;
 } CapabilityEntry;
 
-static void
+void
 cogl_pipeline_add_capability (CoglPipeline *pipeline,
                               GQuark        domain,
                               unsigned int  capability)
@@ -2935,4 +2842,10 @@ const char *
 cogl_pipeline_get_name (CoglPipeline *pipeline)
 {
   return pipeline->name;
+}
+
+CoglContext *
+cogl_pipeline_get_context (CoglPipeline *pipeline)
+{
+  return pipeline->context;
 }

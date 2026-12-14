@@ -24,6 +24,8 @@
 #include "core/display-private.h"
 #include "core/util-private.h"
 
+#include <gio/gunixinputstream.h>
+#include <glib/gstdio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -72,8 +74,22 @@ static const GDebugKey meta_debug_keys[] = {
   { "workspaces", META_DEBUG_WORKSPACES },
 };
 
+static const GDebugKey meta_paint_debug_keys[] = {
+  { "opaque-region", META_DEBUG_PAINT_OPAQUE_REGION },
+  { "sync-cursor-primary", META_DEBUG_PAINT_SYNC_CURSOR_PRIMARY },
+  { "disable-direct-scanout", META_DEBUG_PAINT_DISABLE_DIRECT_SCANOUT },
+  { "ignore-color-state-for-direct-scanout", META_DEBUG_PAINT_IGNORE_COLOR_STATE_FOR_DIRECT_SCANOUT },
+};
+
+typedef struct _MetaReadBytesContext
+{
+  int fd;
+  uint32_t offset;
+  uint32_t length;
+  uint8_t *bytes;
+} MetaReadBytesContext;
+
 static gint verbose_topics = 0;
-static gboolean is_wayland_compositor = FALSE;
 static int debug_paint_flags = 0;
 static GLogLevelFlags mutter_log_level = G_LOG_LEVEL_MESSAGE;
 
@@ -88,23 +104,21 @@ ensure_logfile (void)
       char *filename = NULL;
       char *tmpl;
       int fd;
-      GError *err;
+      g_autoptr (GError) error = NULL;
 
       tmpl = g_strdup_printf ("mutter-%d-debug-log-XXXXXX",
                               (int) getpid ());
 
-      err = NULL;
       fd = g_file_open_tmp (tmpl,
                             &filename,
-                            &err);
+                            &error);
 
       g_free (tmpl);
 
-      if (err != NULL)
+      if (error != NULL)
         {
           g_warning ("Failed to open debug log: %s",
-                     err->message);
-          g_error_free (err);
+                     error->message);
           return;
         }
 
@@ -212,20 +226,19 @@ meta_init_debug_utils (void)
       meta_add_verbose_topic (topics);
     }
 
+  debug_env = g_getenv ("MUTTER_DEBUG_PAINT");
+  if (debug_env)
+    {
+      MetaDebugPaintFlag flags;
+
+      flags = g_parse_debug_string (debug_env,
+                                    meta_paint_debug_keys,
+                                    G_N_ELEMENTS (meta_paint_debug_keys));
+      meta_add_debug_paint_flag (flags);
+    }
+
   if (g_test_initialized ())
     mutter_log_level = G_LOG_LEVEL_DEBUG;
-}
-
-gboolean
-meta_is_wayland_compositor (void)
-{
-  return is_wayland_compositor;
-}
-
-void
-meta_set_is_wayland_compositor (gboolean value)
-{
-  is_wayland_compositor = value;
 }
 
 char *
@@ -240,6 +253,93 @@ meta_g_utf8_strndup (const gchar *src,
     }
 
   return g_strndup (src, s - src);
+}
+
+static void
+meta_read_bytes_context_free (MetaReadBytesContext *context)
+{
+  g_clear_fd (&context->fd, NULL);
+  g_clear_pointer (&context->bytes, g_free);
+  g_free (context);
+}
+
+static void
+meta_read_bytes_in_thread (GTask        *task,
+                           gpointer      source_object,
+                           gpointer      task_data,
+                           GCancellable *cancellable)
+{
+  MetaReadBytesContext *context = task_data;
+  g_autoptr (GInputStream) input_stream = NULL;
+  g_autofree uint8_t *bytes = NULL;
+  g_autoptr (GError) error = NULL;
+  int skipped;
+
+  input_stream = G_INPUT_STREAM (g_unix_input_stream_new (context->fd, FALSE));
+
+  skipped = g_input_stream_skip (input_stream,
+                                 context->offset,
+                                 NULL,
+                                 &error);
+  if (skipped < 0)
+    {
+      g_task_return_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  bytes = g_malloc (context->length);
+  if (!g_input_stream_read_all (input_stream,
+                                bytes,
+                                context->length,
+                                NULL,
+                                NULL,
+                                &error))
+    {
+      g_task_return_error (task, g_steal_pointer (&error));
+      return;
+    }
+
+  context->bytes = g_steal_pointer (&bytes);
+
+  g_task_return_boolean (task, TRUE);
+}
+
+void
+meta_read_bytes (int                 fd,
+                 uint32_t            offset,
+                 uint32_t            length,
+                 GAsyncReadyCallback callback,
+                 gpointer            user_data)
+{
+  g_autoptr (GTask) task = NULL;
+  MetaReadBytesContext *context;
+
+  task = g_task_new (NULL, NULL, callback, user_data);
+
+  context = g_new0 (MetaReadBytesContext, 1);
+  context->fd = dup (fd);
+  context->offset = offset;
+  context->length = length;
+
+  g_task_set_task_data (task, context,
+                        (GDestroyNotify) meta_read_bytes_context_free);
+  g_task_run_in_thread (task, meta_read_bytes_in_thread);
+}
+
+gboolean
+meta_read_bytes_finish (GAsyncResult  *result,
+                        uint8_t      **bytes,
+                        uint32_t      *length,
+                        GError       **error)
+{
+  MetaReadBytesContext *context = g_task_get_task_data (G_TASK (result));
+
+  *bytes = g_steal_pointer (&context->bytes);
+
+  if (length)
+    *length = context->length;
+
+  return g_task_propagate_boolean (G_TASK (result), error);
 }
 
 static int
@@ -344,6 +444,14 @@ meta_is_topic_enabled (MetaDebugTopic topic)
     return FALSE;
 
   return !!(verbose_topics & topic);
+}
+
+#else /* WITH_VERBOSE_MODE */
+
+gboolean
+meta_is_topic_enabled (MetaDebugTopic topic)
+{
+  return FALSE;
 }
 #endif /* WITH_VERBOSE_MODE */
 
@@ -526,4 +634,19 @@ meta_log (const char *format, ...)
   va_start (args, format);
   g_logv (G_LOG_DOMAIN, mutter_log_level, format, args);
   va_end (args);
+}
+
+char *
+meta_encode_hex (gpointer data,
+                 size_t   size)
+{
+  uint8_t *data_u8 = data;
+  GString *encoded;
+  size_t i;
+
+  encoded = g_string_new (NULL);
+  for (i = 0; i < size; i++)
+    g_string_append_printf (encoded, "%02x", data_u8[i]);
+
+  return g_string_free_and_steal (encoded);
 }

@@ -28,13 +28,13 @@
 #include "backends/meta-remote-desktop-session.h"
 #include "backends/meta-screen-cast-session.h"
 
-#ifdef HAVE_NATIVE_BACKEND
+#include "backends/native/meta-device-pool.h"
 #include "backends/native/meta-drm-buffer.h"
 #include "backends/native/meta-render-device.h"
+#include "backends/native/meta-renderer-egl.h"
 #include "backends/native/meta-renderer-native-private.h"
 
 #include "common/meta-cogl-drm-formats.h"
-#endif
 
 #define META_SCREEN_CAST_DBUS_SERVICE "org.gnome.Mutter.ScreenCast"
 #define META_SCREEN_CAST_DBUS_PATH "/org/gnome/Mutter/ScreenCast"
@@ -43,6 +43,8 @@
 struct _MetaScreenCast
 {
   MetaDbusSessionManager parent;
+
+  MetaRenderDevice *screen_cast_device;
 };
 
 G_DEFINE_TYPE (MetaScreenCast, meta_screen_cast,
@@ -56,15 +58,9 @@ meta_screen_cast_get_backend (MetaScreenCast *screen_cast)
   return meta_dbus_session_manager_get_backend (session_manager);
 }
 
-gboolean
-meta_screen_cast_get_preferred_modifier (MetaScreenCast  *screen_cast,
-                                         CoglPixelFormat  format,
-                                         GArray          *modifiers,
-                                         int              width,
-                                         int              height,
-                                         uint64_t        *preferred_modifier)
+static MetaRenderDevice *
+get_render_device (MetaScreenCast *screen_cast)
 {
-#ifdef HAVE_NATIVE_BACKEND
   MetaBackend *backend =
     meta_screen_cast_get_backend (screen_cast);
   ClutterBackend *clutter_backend =
@@ -73,22 +69,37 @@ meta_screen_cast_get_preferred_modifier (MetaScreenCast  *screen_cast,
     clutter_backend_get_cogl_context (clutter_backend);
   CoglRenderer *cogl_renderer =
     cogl_context_get_renderer (cogl_context);
-  CoglRendererEGL *cogl_renderer_egl =
-    cogl_renderer->winsys;
   MetaRendererNativeGpuData *renderer_gpu_data =
-    cogl_renderer_egl->platform;
+    meta_renderer_egl_get_renderer_gpu_data (META_RENDERER_EGL (cogl_renderer));
+
+  return renderer_gpu_data->render_device;
+}
+
+gboolean
+meta_screen_cast_get_preferred_modifier (MetaScreenCast  *screen_cast,
+                                         CoglPixelFormat  format,
+                                         GArray          *modifiers,
+                                         int              width,
+                                         int              height,
+                                         uint64_t        *preferred_modifier)
+{
+  MetaBackend *backend =
+    meta_screen_cast_get_backend (screen_cast);
+  MetaRenderer *renderer = meta_backend_get_renderer (backend);
+  MetaRendererNative *renderer_native = META_RENDERER_NATIVE (renderer);
+  CoglContext *cogl_context =
+    meta_renderer_native_get_cogl_context (renderer_native);
+  CoglDisplay *cogl_display = cogl_context_get_display (cogl_context);
+  CoglRenderer *cogl_renderer =
+    cogl_display_get_renderer (cogl_display);
   MetaRenderDevice *render_device =
-    renderer_gpu_data->render_device;
-  MetaRendererNative *renderer_native =
-    renderer_gpu_data->renderer_native;
+    get_render_device (screen_cast);
   int dmabuf_fd;
   uint32_t stride;
   uint32_t offset;
   g_autoptr (GError) error = NULL;
   const MetaFormatInfo *format_info;
   gboolean use_implicit_modifier;
-
-  g_assert (cogl_renderer_is_dma_buf_supported (cogl_renderer));
 
   format_info = meta_format_info_from_cogl_format (format);
   g_assert (format_info);
@@ -124,28 +135,32 @@ meta_screen_cast_get_preferred_modifier (MetaScreenCast  *screen_cast,
       if (use_implicit_modifier)
         {
           *preferred_modifier = DRM_FORMAT_MOD_INVALID;
-          fb = meta_renderer_native_create_dma_buf_framebuffer (renderer_native,
-                                                                width, height,
-                                                                format_info->drm_format,
-                                                                1,
-                                                                &dmabuf_fd,
-                                                                &stride,
-                                                                &offset,
-                                                                NULL,
-                                                                &error);
+          fb = cogl_renderer_create_dma_buf_framebuffer (cogl_renderer,
+                                                         cogl_context,
+                                                         width, height,
+                                                         format_info->drm_format,
+                                                         format,
+                                                         1,
+                                                         &dmabuf_fd,
+                                                         &stride,
+                                                         &offset,
+                                                         NULL,
+                                                         &error);
         }
       else
         {
           *preferred_modifier = meta_drm_buffer_get_modifier (dmabuf);
-          fb = meta_renderer_native_create_dma_buf_framebuffer (renderer_native,
-                                                                width, height,
-                                                                format_info->drm_format,
-                                                                1,
-                                                                &dmabuf_fd,
-                                                                &stride,
-                                                                &offset,
-                                                                preferred_modifier,
-                                                                &error);
+          fb = cogl_renderer_create_dma_buf_framebuffer (cogl_renderer,
+                                                         cogl_context,
+                                                         width, height,
+                                                         format_info->drm_format,
+                                                         format,
+                                                         1,
+                                                         &dmabuf_fd,
+                                                         &stride,
+                                                         &offset,
+                                                         preferred_modifier,
+                                                         &error);
         }
       close (dmabuf_fd);
 
@@ -169,7 +184,6 @@ meta_screen_cast_get_preferred_modifier (MetaScreenCast  *screen_cast,
           return TRUE;
         }
     }
-#endif
 
   g_array_set_size (modifiers, 0);
   return FALSE;
@@ -213,39 +227,6 @@ meta_screen_cast_query_modifiers (MetaScreenCast  *screen_cast,
   return modifiers;
 }
 
-CoglDmaBufHandle *
-meta_screen_cast_create_dma_buf_handle (MetaScreenCast  *screen_cast,
-                                        CoglPixelFormat  format,
-                                        uint64_t         modifier,
-                                        int              width,
-                                        int              height)
-{
-  MetaBackend *backend =
-    meta_screen_cast_get_backend (screen_cast);
-  ClutterBackend *clutter_backend =
-    meta_backend_get_clutter_backend (backend);
-  CoglContext *cogl_context =
-    clutter_backend_get_cogl_context (clutter_backend);
-  CoglRenderer *cogl_renderer = cogl_context_get_renderer (cogl_context);
-  g_autoptr (GError) error = NULL;
-  CoglDmaBufHandle *dmabuf_handle;
-  int n_modifiers;
-
-  g_return_val_if_fail (cogl_renderer_is_dma_buf_supported (cogl_renderer), NULL);
-
-  if (cogl_renderer_is_implicit_drm_modifier (cogl_renderer, modifier))
-    n_modifiers = 0;
-  else
-    n_modifiers = 1;
-
-  dmabuf_handle = cogl_renderer_create_dma_buf (cogl_renderer,
-                                                format,
-                                                &modifier, n_modifiers,
-                                                width, height,
-                                                &error);
-  return dmabuf_handle;
-}
-
 static MetaRemoteDesktopSession *
 find_remote_desktop_session (MetaDbusSessionManager  *session_manager,
                              const char              *remote_desktop_session_id,
@@ -279,7 +260,7 @@ handle_create_session (MetaDBusScreenCast    *skeleton,
 {
   MetaDbusSessionManager *session_manager =
     META_DBUS_SESSION_MANAGER (screen_cast);
-  char *remote_desktop_session_id = NULL;
+  const char *remote_desktop_session_id = NULL;
   MetaRemoteDesktopSession *remote_desktop_session = NULL;
   MetaDbusSession *dbus_session;
   MetaScreenCastSession *session;
@@ -287,7 +268,7 @@ handle_create_session (MetaDBusScreenCast    *skeleton,
   gboolean disable_animations;
   const char *session_path;
 
-  g_variant_lookup (properties, "remote-desktop-session-id", "s",
+  g_variant_lookup (properties, "remote-desktop-session-id", "&s",
                     &remote_desktop_session_id);
 
   if (remote_desktop_session_id)
@@ -341,11 +322,16 @@ meta_screen_cast_constructed (GObject *object)
   GDBusInterfaceSkeleton *interface_skeleton =
     meta_dbus_session_manager_get_interface_skeleton (session_manager);
   MetaDBusScreenCast *skeleton = META_DBUS_SCREEN_CAST (interface_skeleton);
+  MetaRenderDevice *render_device;
 
   g_signal_connect (interface_skeleton, "handle-create-session",
                     G_CALLBACK (handle_create_session), screen_cast);
 
   meta_dbus_screen_cast_set_version (skeleton, META_SCREEN_CAST_API_VERSION);
+
+  render_device = get_render_device (screen_cast);
+  if (meta_render_device_is_hardware_accelerated (render_device))
+    screen_cast->screen_cast_device = render_device;
 
   G_OBJECT_CLASS (meta_screen_cast_parent_class)->constructed (object);
 }
@@ -387,4 +373,28 @@ meta_screen_cast_class_init (MetaScreenCastClass *klass)
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
 
   object_class->constructed = meta_screen_cast_constructed;
+}
+
+gboolean
+meta_screen_cast_is_enabled (MetaScreenCast *screen_cast)
+{
+  MetaDbusSessionManager *session_manager =
+    META_DBUS_SESSION_MANAGER (screen_cast);
+
+  return meta_dbus_session_manager_is_enabled (session_manager);
+}
+
+dev_t
+meta_screen_cast_get_device_id (MetaScreenCast *screen_cast)
+{
+  MetaDeviceFile *device_file;
+
+  if (!screen_cast->screen_cast_device)
+    return DEVICE_ID_INVALID;
+
+  device_file = meta_render_device_get_device_file (screen_cast->screen_cast_device);
+  if (device_file)
+    return meta_device_file_get_device_id (device_file);
+  else
+    return DEVICE_ID_INVALID;
 }

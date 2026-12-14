@@ -52,7 +52,7 @@ typedef struct _MetaThreadCallbackData
 
 typedef struct _MetaThreadCallbackSource
 {
-  GSource base;
+  GSource parent;
 
   GMutex mutex;
   GCond cond;
@@ -551,6 +551,10 @@ thread_impl_func (gpointer user_data)
 
   meta_thread_impl_run (impl, effective_scheduling_priority);
 
+  g_clear_object (&priv->kernel.rtkit_proxy);
+  while (g_main_context_iteration (thread_context, FALSE))
+    ;
+
 #ifdef HAVE_PROFILER
   meta_profiler_unregister_thread (profiler, thread_context);
 #endif
@@ -562,7 +566,7 @@ thread_impl_func (gpointer user_data)
 
 typedef struct _WrapperSource
 {
-  GSource base;
+  GSource parent;
 
   GMainContext *thread_main_context;
 
@@ -668,12 +672,15 @@ wrap_main_context (MetaThread   *thread,
                    GMainContext *thread_main_context)
 {
   MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
+  g_autoptr (GMainContext) main_context = NULL;
   g_autoptr (GSource) source = NULL;
   WrapperSource *wrapper_source;
   g_autofree char *name = NULL;
 
   if (!g_main_context_acquire (thread_main_context))
     g_return_if_reached ();
+
+  main_context = g_main_context_ref_thread_default ();
 
   source = g_source_new (&wrapper_source_funcs,
                          sizeof (WrapperSource));
@@ -683,7 +690,7 @@ wrap_main_context (MetaThread   *thread,
   wrapper_source = (WrapperSource *) source;
   wrapper_source->thread_main_context = thread_main_context;
   g_source_set_ready_time (source, -1);
-  g_source_attach (source, NULL);
+  g_source_attach (source, main_context);
 
   priv->wrapper_source = source;
 }
@@ -733,7 +740,7 @@ meta_thread_initable_init (GInitable     *initable,
                               MetaThreadClassPrivate);
   g_autoptr (GMainContext) thread_context = NULL;
 
-  priv->main_context = g_main_context_default ();
+  priv->main_context = g_main_context_ref_thread_default ();
 
   priv->callback_sources =
     g_hash_table_new_full (NULL, NULL,
@@ -779,8 +786,6 @@ finalize_thread_kernel (MetaThread *thread)
   priv->kernel.thread = NULL;
   priv->kernel.thread_id = 0;
 
-  g_clear_object (&priv->kernel.rtkit_proxy);
-
   g_mutex_clear (&priv->kernel.init_mutex);
 }
 
@@ -818,6 +823,7 @@ meta_thread_finalize (GObject *object)
   g_warn_if_fail (g_hash_table_size (priv->callback_sources) == 0);
   g_clear_pointer (&priv->callback_sources, g_hash_table_unref);
   g_mutex_clear (&priv->callbacks_mutex);
+  g_clear_pointer (&priv->main_context, g_main_context_unref);
 
   G_OBJECT_CLASS (meta_thread_parent_class)->finalize (object);
 }
@@ -885,33 +891,6 @@ meta_thread_class_register_impl_type (MetaThreadClass *thread_class,
   class_priv->impl_type = impl_type;
 }
 
-void
-meta_thread_reset_thread_type (MetaThread     *thread,
-                               MetaThreadType  thread_type)
-{
-  MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
-
-  if (priv->thread_type == thread_type)
-    return;
-
-  tear_down_thread (thread);
-  g_assert (!priv->wrapper_source);
-
-  priv->thread_type = thread_type;
-
-  start_thread (thread);
-
-  switch (priv->thread_type)
-    {
-    case META_THREAD_TYPE_USER:
-      g_assert (priv->wrapper_source);
-      break;
-    case META_THREAD_TYPE_KERNEL:
-      g_assert (!priv->wrapper_source);
-      break;
-    }
-}
-
 static int
 dispatch_callbacks (MetaThread *thread,
                     GList      *pending_callbacks)
@@ -932,28 +911,6 @@ dispatch_callbacks (MetaThread *thread,
 }
 
 void
-meta_thread_dispatch_callbacks (MetaThread   *thread,
-                                GMainContext *main_context)
-{
-  MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
-  MetaThreadCallbackSource *callback_source;
-  g_autoptr (GList) pending_callbacks = NULL;
-
-  if (!main_context)
-    main_context = g_main_context_default ();
-
-  callback_source = g_hash_table_lookup (priv->callback_sources, main_context);
-
-  g_assert (callback_source->main_context == main_context);
-
-  g_mutex_lock (&priv->callbacks_mutex);
-  pending_callbacks = g_steal_pointer (&callback_source->callbacks);
-  g_mutex_unlock (&priv->callbacks_mutex);
-
-  dispatch_callbacks (thread, pending_callbacks);
-}
-
-void
 meta_thread_flush_callbacks (MetaThread *thread)
 {
   MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
@@ -961,7 +918,7 @@ meta_thread_flush_callbacks (MetaThread *thread)
   g_autoptr (GPtrArray) main_thread_sources = NULL;
   GList *l;
 
-  g_assert (!g_main_context_get_thread_default ());
+  g_assert (g_main_context_get_thread_default () != priv->main_context);
   main_thread_sources = g_ptr_array_new ();
   source = g_hash_table_lookup (priv->callback_sources,
                                 priv->main_context);
@@ -1120,7 +1077,7 @@ meta_thread_register_callback_context (MetaThread   *thread,
   callback_source->thread = thread;
   callback_source->main_context = main_context;
 
-  g_source_set_ready_time (&callback_source->base, -1);
+  g_source_set_ready_time (&callback_source->parent, -1);
   g_source_set_priority (source, G_PRIORITY_HIGH + 1);
   g_source_attach (source, main_context);
   g_source_unref (source);
@@ -1158,7 +1115,7 @@ meta_thread_queue_callback (MetaThread         *thread,
   MetaThreadCallbackData *callback_data;
 
   if (!main_context)
-    main_context = g_main_context_default ();
+    main_context = priv->main_context;
 
   locker = g_mutex_locker_new (&priv->callbacks_mutex);
 
@@ -1176,8 +1133,21 @@ meta_thread_queue_callback (MetaThread         *thread,
   callback_source->needs_flush = TRUE;
   callback_source->callbacks = g_list_append (callback_source->callbacks,
                                               callback_data);
-  g_source_set_ready_time (&callback_source->base, 0);
+  g_source_set_ready_time (&callback_source->parent, 0);
   g_mutex_unlock (&callback_source->mutex);
+}
+
+void
+meta_thread_attach_source (MetaThread   *thread,
+                           GMainContext *main_context,
+                           GSource      *source)
+{
+  MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
+
+  if (!main_context)
+    main_context = priv->main_context;
+
+  g_source_attach (source, main_context);
 }
 
 typedef struct _MetaSyncTaskData

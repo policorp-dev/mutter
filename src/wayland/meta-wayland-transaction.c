@@ -304,8 +304,7 @@ meta_wayland_transaction_maybe_apply (MetaWaylandTransaction *transaction)
         return;
 
       transaction = first_candidate;
-      first_candidate = transaction->next_candidate;
-      transaction->next_candidate = NULL;
+      first_candidate = g_steal_pointer (&transaction->next_candidate);
     }
 }
 
@@ -375,6 +374,7 @@ static gboolean
 meta_wayland_transaction_add_dma_buf_source (MetaWaylandTransaction *transaction,
                                              MetaWaylandBuffer      *buffer)
 {
+  g_autoptr (GMainContext) main_context = NULL;
   GSource *source;
 
   if (transaction->buf_sources &&
@@ -387,10 +387,11 @@ meta_wayland_transaction_add_dma_buf_source (MetaWaylandTransaction *transaction
   if (!source)
     return FALSE;
 
+  main_context = g_main_context_ref_thread_default ();
   ensure_buf_sources (transaction);
 
   g_hash_table_insert (transaction->buf_sources, buffer, source);
-  g_source_attach (source, NULL);
+  g_source_attach (source, main_context);
   g_source_unref (source);
 
   return TRUE;
@@ -401,6 +402,7 @@ meta_wayland_transaction_add_drm_syncobj_source (MetaWaylandTransaction *transac
                                                  MetaWaylandBuffer      *buffer,
                                                  MetaWaylandSyncPoint   *acquire)
 {
+  g_autoptr (GMainContext) main_context = NULL;
   GSource *source;
 
   if (transaction->buf_sources &&
@@ -415,10 +417,11 @@ meta_wayland_transaction_add_drm_syncobj_source (MetaWaylandTransaction *transac
   if (!source)
     return FALSE;
 
+  main_context = g_main_context_ref_thread_default ();
   ensure_buf_sources (transaction);
 
   g_hash_table_insert (transaction->buf_sources, buffer, source);
-  g_source_attach (source, NULL);
+  g_source_attach (source, main_context);
   g_source_unref (source);
 
   return TRUE;
@@ -501,11 +504,19 @@ meta_wayland_transaction_commit (MetaWaylandTransaction *transaction)
   /* If we have a time constraint, we always defer application until just before the
    * appropriate frame clock tick.
    */
-  if (max_time_us)
+  if (max_time_us > g_get_monotonic_time ())
     {
-      MetaSurfaceActor *actor = meta_wayland_surface_get_actor (max_time_surface);
-      ClutterFrameClock *frame_clock =
-        clutter_actor_pick_frame_clock (CLUTTER_ACTOR (actor), NULL);
+      MetaSurfaceActor *actor;
+      ClutterFrameClock *frame_clock = NULL;
+
+      /* When the surface has no role assigned yet, it doesn't have an actor.
+       * Ideally we would still manage to schedule the commits, but for now we
+       * just ignore the time constraint.
+       * See: https://gitlab.gnome.org/GNOME/mutter/-/issues/4108
+       */
+      actor = meta_wayland_surface_get_actor (max_time_surface);
+      if (actor)
+        frame_clock = clutter_actor_pick_frame_clock (CLUTTER_ACTOR (actor), NULL);
 
       if (frame_clock)
         {

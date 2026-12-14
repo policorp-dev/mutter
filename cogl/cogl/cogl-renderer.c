@@ -42,31 +42,8 @@
 
 #include "cogl/cogl-renderer.h"
 #include "cogl/cogl-renderer-private.h"
-#include "cogl/cogl-display-private.h"
-
-#include "cogl/winsys/cogl-winsys-private.h"
-
-#ifdef HAVE_EGL_PLATFORM_XLIB
-#include "cogl/winsys/cogl-winsys-egl-x11-private.h"
-#endif
-#ifdef HAVE_GLX
-#include "cogl/winsys/cogl-winsys-glx-private.h"
-#endif
-
-#ifdef HAVE_GL
-#include "cogl/driver/gl/gl3/cogl-driver-gl3-private.h"
-#include "cogl/driver/gl/gl3/cogl-texture-driver-gl3-private.h"
-#endif
-#ifdef HAVE_GLES2
-#include "cogl/driver/gl/gles2/cogl-driver-gles2-private.h"
-#include "cogl/driver/gl/gles2/cogl-texture-driver-gles2-private.h"
-#endif
+#include "cogl/cogl-driver-private.h"
 #include "cogl/driver/nop/cogl-driver-nop-private.h"
-
-#ifdef HAVE_X11
-#include "cogl/cogl-xlib-renderer.h"
-#include "cogl/cogl-xlib-renderer-private.h"
-#endif
 
 
 static CoglDriverId _cogl_drivers[] =
@@ -80,63 +57,86 @@ static CoglDriverId _cogl_drivers[] =
   COGL_DRIVER_ID_NOP,
 };
 
-static CoglWinsysVtableGetter _cogl_winsys_vtable_getters[] =
+typedef struct _CoglRendererPrivate
 {
-#ifdef HAVE_GLX
-  _cogl_winsys_glx_get_vtable,
-#endif
-#ifdef HAVE_EGL_PLATFORM_XLIB
-  _cogl_winsys_egl_xlib_get_vtable,
-#endif
+  GObject parent_instance;
+
+  gboolean connected;
+  CoglDriver *driver;
+
+  CoglDriverId driver_id;
+} CoglRendererPrivate;
+
+G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE (CoglRenderer, cogl_renderer, G_TYPE_OBJECT);
+
+enum
+{
+  PROP_0,
+  PROP_DRIVER,
+  N_PROPS
 };
 
-static const CoglWinsysVtable *
-_cogl_renderer_get_winsys (CoglRenderer *renderer)
-{
-  return renderer->winsys_vtable;
-}
-
-typedef struct _CoglNativeFilterClosure
-{
-  CoglNativeFilterFunc func;
-  void *data;
-} CoglNativeFilterClosure;
-
-static void
-native_filter_closure_free (CoglNativeFilterClosure *closure)
-{
-  g_free (closure);
-}
-
-G_DEFINE_FINAL_TYPE (CoglRenderer, cogl_renderer, G_TYPE_OBJECT);
+static GParamSpec *props[N_PROPS] = { NULL };
 
 static void
 cogl_renderer_dispose (GObject *object)
 {
   CoglRenderer *renderer = COGL_RENDERER (object);
+  CoglRendererPrivate *priv =
+    cogl_renderer_get_instance_private (renderer);
 
-  const CoglWinsysVtable *winsys = _cogl_renderer_get_winsys (renderer);
-
-  _cogl_closure_list_disconnect_all (&renderer->idle_closures);
-
-  if (winsys)
-    winsys->renderer_disconnect (renderer);
-
-  if (renderer->libgl_module)
-    g_module_close (renderer->libgl_module);
-
-  g_slist_free_full (renderer->event_filters,
-                     (GDestroyNotify) native_filter_closure_free);
-
-  g_clear_object (&renderer->driver);
-  g_clear_object (&renderer->texture_driver);
+  g_clear_object (&priv->driver);
 
   G_OBJECT_CLASS (cogl_renderer_parent_class)->dispose (object);
 }
 
 static void
+cogl_renderer_get_property (GObject      *object,
+                            unsigned int  prop_id,
+                            GValue       *value,
+                            GParamSpec   *pspec)
+{
+  CoglRenderer *renderer = COGL_RENDERER (object);
+  CoglRendererPrivate *priv = cogl_renderer_get_instance_private (renderer);
+
+  switch (prop_id)
+    {
+    case PROP_DRIVER:
+      g_value_set_object (value, priv->driver);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
+}
+
+static void
+cogl_renderer_set_property (GObject      *object,
+                            unsigned int  prop_id,
+                            const GValue *value,
+                            GParamSpec   *pspec)
+{
+  CoglRenderer *renderer = COGL_RENDERER (object);
+  CoglRendererPrivate *priv = cogl_renderer_get_instance_private (renderer);
+
+  switch (prop_id)
+    {
+    case PROP_DRIVER:
+      g_set_object (&priv->driver, g_value_get_object (value));
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
+}
+
+static void
 cogl_renderer_init (CoglRenderer *renderer)
 {
+  CoglRendererPrivate *priv =
+    cogl_renderer_get_instance_private (renderer);
+
+  priv->connected = FALSE;
 }
 
 static void
@@ -145,73 +145,23 @@ cogl_renderer_class_init (CoglRendererClass *class)
   GObjectClass *object_class = G_OBJECT_CLASS (class);
 
   object_class->dispose = cogl_renderer_dispose;
+  object_class->get_property = cogl_renderer_get_property;
+  object_class->set_property = cogl_renderer_set_property;
+
+  props[PROP_DRIVER] =
+    g_param_spec_object ("driver", NULL, NULL,
+                         COGL_TYPE_DRIVER,
+                         G_PARAM_READWRITE |
+                         G_PARAM_CONSTRUCT_ONLY |
+                         G_PARAM_STATIC_STRINGS);
+
+  g_object_class_install_properties (object_class, N_PROPS, props);
 }
 
 uint32_t
 cogl_renderer_error_quark (void)
 {
   return g_quark_from_static_string ("cogl-renderer-error-quark");
-}
-
-CoglRenderer *
-cogl_renderer_new (void)
-{
-  CoglRenderer *renderer = g_object_new (COGL_TYPE_RENDERER, NULL);
-
-  renderer->connected = FALSE;
-  renderer->event_filters = NULL;
-
-  _cogl_list_init (&renderer->idle_closures);
-
-  return renderer;
-}
-
-#ifdef HAVE_X11
-void
-cogl_xlib_renderer_set_foreign_display (CoglRenderer *renderer,
-                                        Display *xdisplay)
-{
-  CoglXlibRenderer *xlib_renderer;
-  g_return_if_fail (COGL_IS_RENDERER (renderer));
-
-  /* NB: Renderers are considered immutable once connected */
-  g_return_if_fail (!renderer->connected);
-
-  xlib_renderer = _cogl_xlib_renderer_get_data (renderer);
-  xlib_renderer->xdpy = xdisplay;
-}
-#endif /* HAVE_X11 */
-
-typedef gboolean (*CoglDriverCallback) (CoglDriverId  driver_id,
-                                        void         *user_data);
-
-static void
-foreach_driver_description (CoglDriverId        driver_override,
-                            CoglDriverCallback  callback,
-                            void               *user_data)
-{
-  int i;
-
-  if (driver_override != COGL_DRIVER_ID_ANY)
-    {
-      for (i = 0; i < G_N_ELEMENTS (_cogl_drivers); i++)
-        {
-          if (_cogl_drivers[i] == driver_override)
-            {
-              callback (_cogl_drivers[i], user_data);
-              return;
-            }
-        }
-
-      g_warn_if_reached ();
-      return;
-    }
-
-  for (i = 0; i < G_N_ELEMENTS (_cogl_drivers); i++)
-    {
-      if (!callback (_cogl_drivers[i], user_data))
-        return;
-    }
 }
 
 static CoglDriverId
@@ -224,349 +174,115 @@ driver_name_to_id (const char *name)
   else if (g_ascii_strcasecmp ("nop", name) == 0)
     return COGL_DRIVER_ID_NOP;
 
-  g_warn_if_reached ();
   return COGL_DRIVER_ID_ANY;
 }
 
-static const char *
-driver_id_to_name (CoglDriverId id)
-{
-  switch (id)
-    {
-      case COGL_DRIVER_ID_GL3:
-        return "gl3";
-      case COGL_DRIVER_ID_GLES2:
-        return "gles2";
-      case COGL_DRIVER_ID_NOP:
-        return "nop";
-      case COGL_DRIVER_ID_ANY:
-        g_warn_if_reached ();
-        return "any";
-    }
-
-  g_warn_if_reached ();
-  return "unknown";
-}
-
-/* XXX this is still uglier than it needs to be */
 static gboolean
-satisfy_constraints (CoglDriverId  driver_id,
-                     void         *user_data)
+_cogl_renderer_choose_driver (CoglRenderer  *renderer,
+                              GError       **error)
 {
-  CoglDriverId *state = user_data;
-
-  *state = driver_id;
-
-  return FALSE;
-}
-
-static gboolean
-_cogl_renderer_choose_driver (CoglRenderer *renderer,
-                              GError **error)
-{
+  CoglRendererPrivate *priv =
+    cogl_renderer_get_instance_private (renderer);
   const char *driver_name = g_getenv ("COGL_DRIVER");
-  CoglDriverId picked_driver, driver_override;
-  const char *invalid_override = NULL;
-  const char *libgl_name = NULL;
+  CoglDriverId driver_override = COGL_DRIVER_ID_ANY;
   int i;
-
-  picked_driver = driver_override = COGL_DRIVER_ID_ANY;
 
   if (driver_name)
     {
       driver_override = driver_name_to_id (driver_name);
       if (driver_override == COGL_DRIVER_ID_ANY)
-        invalid_override = driver_name;
-    }
-
-  if (renderer->driver_override != COGL_DRIVER_ID_ANY)
-    {
-      if (driver_override != COGL_DRIVER_ID_ANY &&
-          renderer->driver_override != driver_override)
         {
           g_set_error (error, COGL_RENDERER_ERROR,
                        COGL_RENDERER_ERROR_BAD_CONSTRAINT,
-                       "Application driver selection conflicts with driver "
-                       "specified in configuration");
+                       "Driver \"%s\" is not available",
+                       driver_name);
           return FALSE;
         }
-
-      driver_override = renderer->driver_override;
     }
 
   if (driver_override != COGL_DRIVER_ID_ANY)
     {
-      gboolean found = FALSE;
+      priv->driver_id = driver_override;
 
-      for (i = 0; i < G_N_ELEMENTS (_cogl_drivers); i++)
-        {
-          if (_cogl_drivers[i] == driver_override)
-            {
-              found = TRUE;
-              break;
-            }
-        }
-      if (!found)
-        invalid_override = driver_id_to_name (driver_override);
-    }
+      if (!COGL_RENDERER_GET_CLASS (renderer)->load_driver (renderer,
+                                                            driver_override,
+                                                            error))
+        return FALSE;
 
-  if (invalid_override)
-    {
-      g_set_error (error, COGL_RENDERER_ERROR,
-                   COGL_RENDERER_ERROR_BAD_CONSTRAINT,
-                   "Driver \"%s\" is not available",
-                   invalid_override);
-      return FALSE;
-    }
-
-
-  foreach_driver_description (driver_override,
-                              satisfy_constraints,
-                              &picked_driver);
-
-  if (picked_driver == COGL_DRIVER_ID_ANY)
-    {
-      g_set_error (error, COGL_RENDERER_ERROR,
-                   COGL_RENDERER_ERROR_BAD_CONSTRAINT,
-                   "No suitable driver found");
-      return FALSE;
-    }
-
-  renderer->driver_id = picked_driver;
-
-  switch (renderer->driver_id)
-    {
-#ifdef HAVE_GL
-    case COGL_DRIVER_ID_GL3:
-      renderer->driver = g_object_new (COGL_TYPE_DRIVER_GL3, NULL);
-      renderer->texture_driver = g_object_new (COGL_TYPE_TEXTURE_DRIVER_GL3, NULL);
-      libgl_name = COGL_GL_LIBNAME;
-      break;
-#endif
-#ifdef HAVE_GLES2
-    case COGL_DRIVER_ID_GLES2:
-      renderer->driver = g_object_new (COGL_TYPE_DRIVER_GLES2, NULL);
-      renderer->texture_driver = g_object_new (COGL_TYPE_TEXTURE_DRIVER_GLES2, NULL);
-      libgl_name = COGL_GLES2_LIBNAME;
-      break;
-#endif
-
-    case COGL_DRIVER_ID_NOP:
-    default:
-      renderer->driver = g_object_new (COGL_TYPE_DRIVER_NOP, NULL);
-      renderer->texture_driver = NULL;
-      break;
-    }
-
-  if (libgl_name)
-    {
-      renderer->libgl_module = g_module_open (libgl_name,
-                                              G_MODULE_BIND_LAZY);
-
-      if (renderer->libgl_module == NULL)
-        {
-          g_set_error (error, COGL_DRIVER_ERROR,
-                       COGL_DRIVER_ERROR_FAILED_TO_LOAD_LIBRARY,
-                       "Failed to dynamically open the GL library \"%s\"",
-                       libgl_name);
-          return FALSE;
-        }
-    }
-
-  return TRUE;
-}
-
-/* Final connection API */
-
-void
-cogl_renderer_set_custom_winsys (CoglRenderer                *renderer,
-                                 CoglCustomWinsysVtableGetter winsys_vtable_getter,
-                                 void                        *user_data)
-{
-  renderer->custom_winsys_user_data = user_data;
-  renderer->custom_winsys_vtable_getter = winsys_vtable_getter;
-}
-
-static gboolean
-connect_custom_winsys (CoglRenderer *renderer,
-                       GError **error)
-{
-  const CoglWinsysVtable *winsys;
-  GError *tmp_error = NULL;
-  GString *error_message;
-
-  winsys = renderer->custom_winsys_vtable_getter (renderer);
-  renderer->winsys_vtable = winsys;
-
-  error_message = g_string_new ("");
-  if (!winsys->renderer_connect (renderer, &tmp_error))
-    {
-      g_string_append_c (error_message, '\n');
-      g_string_append (error_message, tmp_error->message);
-      g_error_free (tmp_error);
-    }
-  else
-    {
-      renderer->connected = TRUE;
-      g_string_free (error_message, TRUE);
       return TRUE;
     }
 
-  renderer->winsys_vtable = NULL;
-  g_set_error (error, COGL_WINSYS_ERROR, COGL_WINSYS_ERROR_INIT,
-               "Failed to connected to any renderer: %s", error_message->str);
-  g_string_free (error_message, TRUE);
-  return FALSE;
-}
-
-gboolean
-cogl_renderer_connect (CoglRenderer *renderer, GError **error)
-{
-  int i;
-  g_autoptr (GString) error_message = NULL;
-
-  if (renderer->connected)
-    return TRUE;
-
-  /* The driver needs to be chosen before connecting the renderer
-     because eglInitialize requires the library containing the GL API
-     to be loaded before its called */
-  if (!_cogl_renderer_choose_driver (renderer, error))
-    return FALSE;
-
-  if (renderer->custom_winsys_vtable_getter)
-    return connect_custom_winsys (renderer, error);
-
-  error_message = g_string_new ("");
-  for (i = 0; i < G_N_ELEMENTS (_cogl_winsys_vtable_getters); i++)
+  for (i = 0; i < G_N_ELEMENTS (_cogl_drivers); i++)
     {
-      const CoglWinsysVtable *winsys = _cogl_winsys_vtable_getters[i]();
-      GError *tmp_error = NULL;
+      CoglDriverId candidate = _cogl_drivers[i];
 
-      /* At least temporarily we will associate this winsys with
-       * the renderer in-case ->renderer_connect calls API that
-       * wants to query the current winsys... */
-      renderer->winsys_vtable = winsys;
+      if (candidate == COGL_DRIVER_ID_NOP)
+        continue;
 
-      if (!winsys->renderer_connect (renderer, &tmp_error))
+      if (COGL_RENDERER_GET_CLASS (renderer)->load_driver (renderer,
+                                                           candidate,
+                                                           NULL))
         {
-          g_string_append_c (error_message, '\n');
-          g_string_append (error_message, tmp_error->message);
-          g_error_free (tmp_error);
-        }
-      else
-        {
-          renderer->connected = TRUE;
+          priv->driver_id = candidate;
           return TRUE;
         }
     }
 
-  if (!renderer->connected)
-    {
-      renderer->winsys_vtable = NULL;
-      g_set_error (error, COGL_WINSYS_ERROR, COGL_WINSYS_ERROR_INIT,
-                   "Failed to connected to any renderer: %s",
-                   error_message->str);
-      return FALSE;
-    }
+  g_set_error (error, COGL_RENDERER_ERROR,
+               COGL_RENDERER_ERROR_BAD_CONSTRAINT,
+               "No suitable driver found");
+  return FALSE;
+}
 
+/* Final connection API */
+
+gboolean
+cogl_renderer_connect (CoglRenderer *renderer, GError **error)
+{
+  CoglRendererPrivate *priv =
+    cogl_renderer_get_instance_private (renderer);
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
+
+  if (priv->connected)
+    return TRUE;
+
+  if (class->connect && !class->connect (renderer, error))
+    return FALSE;
+
+  if (!_cogl_renderer_choose_driver (renderer, error))
+    return FALSE;
+
+  priv->connected = TRUE;
   return TRUE;
-}
-
-CoglFilterReturn
-cogl_renderer_handle_event (CoglRenderer *renderer,
-                            void         *event)
-{
-  GSList *l, *next;
-
-  /* Pass the event on to all of the registered filters in turn */
-  for (l = renderer->event_filters; l; l = next)
-    {
-      CoglNativeFilterClosure *closure = l->data;
-
-      /* The next pointer is taken now so that we can handle the
-         closure being removed during emission */
-      next = l->next;
-
-      if (closure->func (event, closure->data) == COGL_FILTER_REMOVE)
-        return COGL_FILTER_REMOVE;
-    }
-
-  /* If the backend for the renderer also wants to see the events, it
-     should just register its own filter */
-
-  return COGL_FILTER_CONTINUE;
-}
-
-void
-_cogl_renderer_add_native_filter (CoglRenderer *renderer,
-                                  CoglNativeFilterFunc func,
-                                  void *data)
-{
-  CoglNativeFilterClosure *closure;
-
-  closure = g_new0 (CoglNativeFilterClosure, 1);
-  closure->func = func;
-  closure->data = data;
-
-  renderer->event_filters = g_slist_prepend (renderer->event_filters, closure);
-}
-
-void
-_cogl_renderer_remove_native_filter (CoglRenderer *renderer,
-                                     CoglNativeFilterFunc func,
-                                     void *data)
-{
-  GSList *l, *prev = NULL;
-
-  for (l = renderer->event_filters; l; prev = l, l = l->next)
-    {
-      CoglNativeFilterClosure *closure = l->data;
-
-      if (closure->func == func && closure->data == data)
-        {
-          native_filter_closure_free (closure);
-          if (prev)
-            prev->next = g_slist_delete_link (prev->next, l);
-          else
-            renderer->event_filters =
-              g_slist_delete_link (renderer->event_filters, l);
-          break;
-        }
-    }
-}
-
-CoglWinsysID
-cogl_renderer_get_winsys_id (CoglRenderer *renderer)
-{
-  g_return_val_if_fail (renderer->connected, 0);
-
-  return renderer->winsys_vtable->id;
 }
 
 void *
 cogl_renderer_get_proc_address (CoglRenderer *renderer,
-                                 const char   *name)
+                                const char   *name)
 {
-  const CoglWinsysVtable *winsys = _cogl_renderer_get_winsys (renderer);
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
 
-  return winsys->renderer_get_proc_address (renderer, name);
+  return class->get_proc_address (renderer, name);
 }
 
 void
 cogl_renderer_set_driver (CoglRenderer *renderer,
-                          CoglDriverId  driver)
+                          CoglDriver   *driver)
 {
-  g_return_if_fail (!renderer->connected);
-  renderer->driver_override = driver;
+  CoglRendererPrivate *priv =
+    cogl_renderer_get_instance_private (renderer);
+
+  priv->driver = driver;
 }
+
 
 CoglDriverId
 cogl_renderer_get_driver_id (CoglRenderer *renderer)
 {
-  g_return_val_if_fail (renderer->connected, 0);
+  CoglRendererPrivate *priv =
+    cogl_renderer_get_instance_private (renderer);
 
-  return renderer->driver_id;
+  return priv->driver_id;
 }
 
 GArray *
@@ -575,14 +291,14 @@ cogl_renderer_query_drm_modifiers (CoglRenderer           *renderer,
                                    CoglDrmModifierFilter   filter,
                                    GError                **error)
 {
-  const CoglWinsysVtable *winsys = _cogl_renderer_get_winsys (renderer);
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
 
-  if (winsys->renderer_query_drm_modifiers)
+  if (class->query_drm_modifiers)
     {
-      return winsys->renderer_query_drm_modifiers (renderer,
-                                                   format,
-                                                   filter,
-                                                   error);
+      return class->query_drm_modifiers (renderer,
+                                         format,
+                                         filter,
+                                         error);
     }
 
   g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
@@ -594,23 +310,23 @@ cogl_renderer_query_drm_modifiers (CoglRenderer           *renderer,
 uint64_t
 cogl_renderer_get_implicit_drm_modifier (CoglRenderer *renderer)
 {
-  const CoglWinsysVtable *winsys = _cogl_renderer_get_winsys (renderer);
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
 
-  g_return_val_if_fail (winsys->renderer_get_implicit_drm_modifier, 0);
+  g_return_val_if_fail (class->get_implicit_drm_modifier, 0);
 
-  return winsys->renderer_get_implicit_drm_modifier (renderer);
+  return class->get_implicit_drm_modifier (renderer);
 }
 
 gboolean
 cogl_renderer_is_implicit_drm_modifier (CoglRenderer *renderer,
                                         uint64_t      modifier)
 {
-  const CoglWinsysVtable *winsys = _cogl_renderer_get_winsys (renderer);
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
   uint64_t implicit_modifier;
 
-  g_return_val_if_fail (winsys->renderer_get_implicit_drm_modifier, FALSE);
+  g_return_val_if_fail (class->get_implicit_drm_modifier, FALSE);
 
-  implicit_modifier = winsys->renderer_get_implicit_drm_modifier (renderer);
+  implicit_modifier = class->get_implicit_drm_modifier (renderer);
   return modifier == implicit_modifier;
 }
 
@@ -623,14 +339,14 @@ cogl_renderer_create_dma_buf (CoglRenderer     *renderer,
                               int               height,
                               GError          **error)
 {
-  const CoglWinsysVtable *winsys = _cogl_renderer_get_winsys (renderer);
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
 
-  if (winsys->renderer_create_dma_buf)
-    return winsys->renderer_create_dma_buf (renderer,
-                                            format,
-                                            modifiers, n_modifiers,
-                                            width, height,
-                                            error);
+  if (class->create_dma_buf)
+    return class->create_dma_buf (renderer,
+                                  format,
+                                  modifiers, n_modifiers,
+                                  width, height,
+                                  error);
 
   g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
                "CoglRenderer doesn't support creating DMA buffers");
@@ -641,10 +357,52 @@ cogl_renderer_create_dma_buf (CoglRenderer     *renderer,
 gboolean
 cogl_renderer_is_dma_buf_supported (CoglRenderer *renderer)
 {
-  const CoglWinsysVtable *winsys = _cogl_renderer_get_winsys (renderer);
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
 
-  if (winsys->renderer_is_dma_buf_supported)
-    return winsys->renderer_is_dma_buf_supported (renderer);
+  if (class->is_dma_buf_supported)
+    return class->is_dma_buf_supported (renderer);
+  else
+    return FALSE;
+}
+
+CoglFramebuffer *
+cogl_renderer_create_dma_buf_framebuffer (CoglRenderer     *renderer,
+                                          CoglContext      *context,
+                                          uint32_t          width,
+                                          uint32_t          height,
+                                          uint32_t          drm_format,
+                                          CoglPixelFormat   cogl_format,
+                                          int               n_planes,
+                                          const int        *fds,
+                                          const uint32_t   *strides,
+                                          const uint32_t   *offsets,
+                                          const uint64_t   *modifiers,
+                                          GError          **error)
+{
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
+
+  if (class->create_dma_buf_framebuffer)
+    return class->create_dma_buf_framebuffer (renderer, context,
+                                              width, height,
+                                              drm_format, cogl_format,
+                                              n_planes,
+                                              fds, strides,
+                                              offsets, modifiers,
+                                              error);
+
+  g_set_error (error, COGL_RENDERER_ERROR,
+               COGL_RENDERER_ERROR_BAD_CONSTRAINT,
+               "DMA buf framebuffers not supported by this renderer");
+  return NULL;
+}
+
+gboolean
+cogl_renderer_is_hardware_accelerated (CoglRenderer *renderer)
+{
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
+
+  if (class->is_hardware_accelerated)
+    return class->is_hardware_accelerated (renderer);
   else
     return FALSE;
 }
@@ -652,7 +410,38 @@ cogl_renderer_is_dma_buf_supported (CoglRenderer *renderer)
 void
 cogl_renderer_bind_api (CoglRenderer *renderer)
 {
-  const CoglWinsysVtable *winsys = _cogl_renderer_get_winsys (renderer);
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
 
-  winsys->renderer_bind_api (renderer);
+  class->bind_api (renderer);
+}
+
+CoglDriver *
+cogl_renderer_get_driver (CoglRenderer *renderer)
+{
+  CoglRendererPrivate *priv =
+    cogl_renderer_get_instance_private (renderer);
+
+  return priv->driver;
+}
+
+void
+cogl_renderer_update_sync (CoglRenderer *renderer)
+{
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
+
+  if (!class->update_sync)
+    return;
+
+  class->update_sync (renderer);
+}
+
+int
+cogl_renderer_get_latest_sync_fd (CoglRenderer *renderer)
+{
+  CoglRendererClass *class = COGL_RENDERER_GET_CLASS (renderer);
+
+  if (!class->get_sync_fd)
+    return -1;
+
+  return class->get_sync_fd (renderer);
 }

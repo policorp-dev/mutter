@@ -38,8 +38,6 @@ gboolean meta_is_udev_device_boot_vga (GUdevDevice *device);
 
 gboolean meta_is_udev_device_disable_modifiers (GUdevDevice *device);
 
-gboolean meta_is_udev_device_disable_vrr (GUdevDevice *device);
-
 gboolean meta_is_udev_device_ignore (GUdevDevice *device);
 
 META_EXPORT_TEST
@@ -54,6 +52,10 @@ META_EXPORT_TEST
 GList * meta_udev_list_drm_devices (MetaUdev            *udev,
                                     MetaUdevDeviceType   device_type,
                                     GError             **error);
+
+GUdevDevice * meta_udev_backlight_find (MetaUdev   *udev,
+                                        const char *connector_name,
+                                        gboolean    is_internal);
 
 void meta_udev_pause (MetaUdev *udev);
 

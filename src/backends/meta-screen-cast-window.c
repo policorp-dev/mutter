@@ -51,7 +51,7 @@ meta_screen_cast_window_transform_relative_position (MetaScreenCastWindow *scree
 
 gboolean
 meta_screen_cast_window_transform_cursor_position (MetaScreenCastWindow *screen_cast_window,
-                                                   MetaCursorSprite     *cursor_sprite,
+                                                   ClutterCursor        *cursor,
                                                    graphene_point_t     *cursor_position,
                                                    graphene_point_t     *out_relative_cursor_position,
                                                    float                *out_view_scale)
@@ -60,7 +60,7 @@ meta_screen_cast_window_transform_cursor_position (MetaScreenCastWindow *screen_
     META_SCREEN_CAST_WINDOW_GET_IFACE (screen_cast_window);
 
   return iface->transform_cursor_position (screen_cast_window,
-                                           cursor_sprite,
+                                           cursor,
                                            cursor_position,
                                            out_relative_cursor_position,
                                            out_view_scale);
@@ -85,15 +85,6 @@ meta_screen_cast_window_blit_to_framebuffer (MetaScreenCastWindow *screen_cast_w
     META_SCREEN_CAST_WINDOW_GET_IFACE (screen_cast_window);
 
   return iface->blit_to_framebuffer (screen_cast_window, bounds, framebuffer);
-}
-
-gboolean
-meta_screen_cast_window_has_damage (MetaScreenCastWindow *screen_cast_window)
-{
-  MetaScreenCastWindowInterface *iface =
-    META_SCREEN_CAST_WINDOW_GET_IFACE (screen_cast_window);
-
-  return iface->has_damage (screen_cast_window);
 }
 
 void

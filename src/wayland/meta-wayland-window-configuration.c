@@ -18,6 +18,7 @@
 
 #include "config.h"
 
+#include "compositor/compositor-private.h"
 #include "core/meta-window-config-private.h"
 #include "core/window-private.h"
 #include "wayland/meta-wayland-window-configuration.h"
@@ -40,6 +41,8 @@ meta_wayland_window_configuration_new (MetaWindow          *window,
 
   configuration = g_new0 (MetaWaylandWindowConfiguration, 1);
   *configuration = (MetaWaylandWindowConfiguration) {
+    .ref_count = G_REF_COUNT_INIT,
+
     .serial = ++global_serial_counter,
 
     .bounds_width = bounds_width,
@@ -49,14 +52,15 @@ meta_wayland_window_configuration_new (MetaWindow          *window,
     .gravity = gravity,
     .flags = flags,
 
-    .is_fullscreen = meta_window_is_fullscreen (window),
+    .config = meta_window_config_new_from (window->config),
     .is_suspended = meta_window_is_suspended (window),
   };
 
   meta_window_config_get_position (window->config, &x, &y);
   if (flags & META_MOVE_RESIZE_MOVE_ACTION ||
       x != rect.x ||
-      y != rect.y)
+      y != rect.y ||
+      !meta_window_config_is_floating (configuration->config))
     {
       configuration->has_position = TRUE;
       configuration->x = rect.x;
@@ -85,6 +89,8 @@ meta_wayland_window_configuration_new_relative (MetaWindow *window,
 
   configuration = g_new0 (MetaWaylandWindowConfiguration, 1);
   *configuration = (MetaWaylandWindowConfiguration) {
+    .ref_count = G_REF_COUNT_INIT,
+
     .serial = ++global_serial_counter,
 
     .has_relative_position = TRUE,
@@ -103,92 +109,80 @@ meta_wayland_window_configuration_new_relative (MetaWindow *window,
 }
 
 MetaWaylandWindowConfiguration *
-meta_wayland_window_configuration_new_empty (int bounds_width,
-                                             int bounds_height,
-                                             int scale)
+meta_wayland_window_configuration_new_from_other (MetaWaylandWindowConfiguration *other)
 {
   MetaWaylandWindowConfiguration *configuration;
 
   configuration = g_new0 (MetaWaylandWindowConfiguration, 1);
   *configuration = (MetaWaylandWindowConfiguration) {
+    .ref_count = G_REF_COUNT_INIT,
     .serial = ++global_serial_counter,
-    .scale = scale,
-    .bounds_width = bounds_width,
-    .bounds_height = bounds_height,
+
+    .has_position = other->has_position,
+    .x = other->x,
+    .y = other->y,
+    .has_relative_position = other->has_relative_position,
+    .rel_x = other->rel_x,
+    .rel_y = other->rel_y,
+    .has_size = other->has_size,
+    .is_resizing = other->is_resizing,
+    .width = other->width,
+    .height = other->height,
+    .scale = other->scale,
+    .gravity = other->gravity,
+    .flags = other->flags,
+    .bounds_width = other->bounds_width,
+    .bounds_height = other->bounds_height,
+    .config = meta_window_config_new_from (other->config),
+    .is_suspended = other->is_suspended,
   };
 
   return configuration;
 }
 
-void
-meta_wayland_window_configuration_free (MetaWaylandWindowConfiguration *configuration)
-{
-  g_free (configuration);
-}
-
-MetaWindowConfig *
-meta_window_config_new_from_wayland_window_configuration (MetaWindow                     *window,
-                                                          MetaWaylandWindowConfiguration *configuration)
-{
-  MetaWindowConfig *window_config;
-  MtkRectangle rect;
-
-  window_config = meta_window_new_window_config (window);
-  rect = meta_window_config_get_rect (window->config);
-  meta_window_config_set_rect (window_config, rect);
-  meta_window_config_set_is_fullscreen (window_config,
-                                        meta_window_config_get_is_fullscreen (window->config));
-
-  if (configuration->has_position)
-    meta_window_config_set_position (window_config,
-                                     configuration->x,
-                                     configuration->y);
-
-  if (configuration->has_size &&
-      configuration->width > 0 &&
-      configuration->height > 0)
-    meta_window_config_set_size (window_config,
-                                 configuration->width,
-                                 configuration->height);
-
-  return window_config;
-}
-
 MetaWaylandWindowConfiguration *
-meta_wayland_window_configuration_apply_window_config (MetaWindow                     *window,
-                                                       MetaWaylandWindowConfiguration *configuration,
-                                                       MetaWindowConfig               *window_config)
+meta_wayland_window_configuration_ref (MetaWaylandWindowConfiguration *configuration)
 {
-  MtkRectangle rect;
-  int prev_x = configuration->x;
-  int prev_y = configuration->y;
-  int prev_width = configuration->width;
-  int prev_height = configuration->height;
-  gboolean is_fullscreen;
-
-  rect = meta_window_config_get_rect (window_config);
-  configuration->x = rect.x;
-  configuration->y = rect.y;
-  configuration->width = rect.width;
-  configuration->height = rect.height;
-
-  is_fullscreen = meta_window_config_get_is_fullscreen (window_config);
-  meta_window_config_set_is_fullscreen (window->config, is_fullscreen);
-  configuration->is_fullscreen = is_fullscreen;
-
-  if (prev_x != configuration->x || prev_y != configuration->y)
-    {
-      configuration->has_position = TRUE;
-      meta_window_config_set_position (window->config,
-                                       configuration->x,
-                                       configuration->y);
-      window->placed = TRUE;
-    }
-
-  if (prev_width != configuration->width ||
-      prev_height != configuration->height)
-    configuration->has_size = (configuration->width > 0 &&
-                               configuration->height > 0);
-
+  g_ref_count_inc (&configuration->ref_count);
   return configuration;
+}
+
+void
+meta_wayland_window_configuration_unref (MetaWaylandWindowConfiguration *configuration)
+{
+  if (g_ref_count_dec (&configuration->ref_count))
+    {
+      g_clear_object (&configuration->config);
+      g_clear_object (&configuration->window_drag);
+      g_free (configuration);
+    }
+}
+
+gboolean
+meta_wayland_window_configuration_is_equivalent (MetaWaylandWindowConfiguration *configuration,
+                                                 MetaWaylandWindowConfiguration *other)
+{
+  g_return_val_if_fail (configuration, FALSE);
+
+  if (!other)
+    return FALSE;
+
+  return (configuration->has_position == other->has_position &&
+          configuration->x == other->x &&
+          configuration->y == other->y &&
+          configuration->has_relative_position == other->has_relative_position &&
+          configuration->rel_x == other->rel_x &&
+          configuration->rel_y == other->rel_y &&
+          configuration->has_size == other->has_size &&
+          configuration->is_resizing == other->is_resizing &&
+          configuration->width == other->width &&
+          configuration->height == other->height &&
+          configuration->scale == other->scale &&
+          configuration->gravity == other->gravity &&
+          configuration->flags == other->flags &&
+          configuration->bounds_width == other->bounds_width &&
+          configuration->bounds_height == other->bounds_height &&
+          configuration->is_suspended == other->is_suspended &&
+          meta_window_config_is_equivalent (configuration->config,
+                                            other->config));
 }

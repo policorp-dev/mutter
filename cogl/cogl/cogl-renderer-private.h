@@ -30,51 +30,14 @@
 
 #pragma once
 
-#include <gmodule.h>
-
 #include "cogl/cogl-driver-private.h"
 #include "cogl/cogl-texture-driver.h"
 #include "cogl/cogl-context.h"
 #include "cogl/cogl-closure-list-private.h"
-#include "cogl/winsys/cogl-winsys-private.h"
 
-typedef const CoglWinsysVtable *(*CoglCustomWinsysVtableGetter) (CoglRenderer *renderer);
+CoglDriver * cogl_renderer_get_driver (CoglRenderer *renderer);
 
-struct _CoglRenderer
-{
-  GObject parent_instance;
+void cogl_renderer_set_driver (CoglRenderer *renderer,
+                               CoglDriver   *driver);
 
-  CoglDisplay *display;
-
-  gboolean connected;
-  CoglDriverId driver_override;
-  CoglDriver *driver;
-  CoglTextureDriver *texture_driver;
-  const CoglWinsysVtable *winsys_vtable;
-  void *custom_winsys_user_data;
-  CoglCustomWinsysVtableGetter custom_winsys_vtable_getter;
-
-  CoglList idle_closures;
-
-  CoglDriverId driver_id;
-  unsigned long private_features
-    [COGL_FLAGS_N_LONGS_FOR_SIZE (COGL_N_PRIVATE_FEATURES)];
-  GModule *libgl_module;
-
-  /* List of callback functions that will be given every native event */
-  GSList *event_filters;
-  void *winsys;
-};
-
-typedef CoglFilterReturn (* CoglNativeFilterFunc) (void *native_event,
-                                                   void *data);
-
-void
-_cogl_renderer_add_native_filter (CoglRenderer *renderer,
-                                  CoglNativeFilterFunc func,
-                                  void *data);
-
-void
-_cogl_renderer_remove_native_filter (CoglRenderer *renderer,
-                                     CoglNativeFilterFunc func,
-                                     void *data);
+void cogl_renderer_update_sync (CoglRenderer *renderer);

@@ -43,15 +43,14 @@
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xfixes.h>
 #include <X11/extensions/Xinerama.h>
+#include <X11/extensions/XInput2.h>
 #include <X11/extensions/Xrandr.h>
 
 #include "backends/meta-backend-private.h"
 #include "backends/meta-dnd-private.h"
-#include "backends/meta-cursor-sprite-xcursor.h"
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-cursor-xcursor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "backends/meta-settings-private.h"
-#include "backends/x11/meta-backend-x11.h"
-#include "backends/x11/meta-stage-x11.h"
 #include "core/meta-workspace-manager-private.h"
 #include "core/util-private.h"
 #include "core/workspace-private.h"
@@ -61,15 +60,11 @@
 #include "x11/events.h"
 #include "x11/group-props.h"
 #include "x11/meta-x11-frame.h"
-#include "x11/meta-x11-keybindings-private.h"
 #include "x11/meta-x11-selection-private.h"
 #include "x11/window-props.h"
 #include "x11/window-x11.h"
 #include "x11/xprops.h"
-
-#ifdef HAVE_XWAYLAND
 #include "wayland/meta-xwayland-private.h"
-#endif
 
 #include "meta-dbus-x11.h"
 
@@ -142,24 +137,12 @@ stage_to_protocol (MetaX11Display *x11_display,
   MetaContext *context = meta_display_get_context (display);
   int scale = 1;
 
-  switch (meta_context_get_compositor_type (context))
-    {
-    case META_COMPOSITOR_TYPE_WAYLAND:
-      {
-#ifdef HAVE_XWAYLAND
-        MetaWaylandCompositor *wayland_compositor =
-          meta_context_get_wayland_compositor (context);
-        MetaXWaylandManager *xwayland_manager =
-          &wayland_compositor->xwayland_manager;
+  MetaWaylandCompositor *wayland_compositor =
+    meta_context_get_wayland_compositor (context);
+  MetaXWaylandManager *xwayland_manager =
+    &wayland_compositor->xwayland_manager;
 
-        scale = meta_xwayland_get_effective_scale (xwayland_manager);
-#endif
-        break;
-      }
-
-    case META_COMPOSITOR_TYPE_X11:
-      break;
-    }
+  scale = meta_xwayland_get_effective_scale (xwayland_manager);
 
   if (protocol_x)
     *protocol_x = stage_x * scale;
@@ -218,30 +201,12 @@ update_ui_scaling_factor (MetaX11Display *x11_display)
     meta_x11_display_get_instance_private (x11_display);
   MetaBackend *backend = backend_from_x11_display (x11_display);
   MetaContext *context = meta_backend_get_context (backend);
-  int ui_scaling_factor = 1;
-
-  switch (meta_context_get_compositor_type (context))
-    {
-    case META_COMPOSITOR_TYPE_WAYLAND:
-      {
-#ifdef HAVE_XWAYLAND
-        MetaWaylandCompositor *wayland_compositor =
-          meta_context_get_wayland_compositor (context);
-        MetaXWaylandManager *xwayland_manager =
-          &wayland_compositor->xwayland_manager;
-
-        ui_scaling_factor = meta_xwayland_get_x11_ui_scaling_factor (xwayland_manager);
-#endif
-        break;
-      }
-    case META_COMPOSITOR_TYPE_X11:
-      {
-        MetaSettings *settings = meta_backend_get_settings (backend);
-
-        ui_scaling_factor = meta_settings_get_ui_scaling_factor (settings);
-        break;
-      }
-    }
+  MetaWaylandCompositor *wayland_compositor =
+    meta_context_get_wayland_compositor (context);
+  MetaXWaylandManager *xwayland_manager =
+    &wayland_compositor->xwayland_manager;
+  int ui_scaling_factor =
+    meta_xwayland_get_x11_ui_scaling_factor (xwayland_manager);
 
   meta_dbus_x11_set_ui_scaling_factor (priv->dbus_api, ui_scaling_factor);
 }
@@ -252,8 +217,13 @@ meta_x11_display_dispose (GObject *object)
   MetaX11Display *x11_display = META_X11_DISPLAY (object);
   MetaX11DisplayPrivate *priv =
     meta_x11_display_get_instance_private (x11_display);
+  MetaContext *context = meta_display_get_context (x11_display->display);
+  MetaBackend *backend = meta_context_get_backend (context);
+  MetaSettings *settings = meta_backend_get_settings (backend);
 
   x11_display->closing = TRUE;
+
+  g_signal_handlers_disconnect_by_data (settings, x11_display);
 
   g_clear_handle_id (&priv->dbus_name_id, g_bus_unown_name);
   g_clear_object (&priv->dbus_api);
@@ -287,8 +257,6 @@ meta_x11_display_dispose (GObject *object)
   meta_x11_startup_notification_release (x11_display);
 
   meta_prefs_remove_listener (prefs_changed_callback, x11_display);
-
-  meta_x11_display_ungrab_keys (x11_display);
 
   g_clear_object (&x11_display->x11_stack);
 
@@ -348,14 +316,8 @@ meta_x11_display_dispose (GObject *object)
       x11_display->group_prop_hooks = NULL;
     }
 
-  if (x11_display->xids)
-    {
-      /* Must be after all calls to meta_window_unmanage() since they
-       * unregister windows
-       */
-      g_hash_table_destroy (x11_display->xids);
-      x11_display->xids = NULL;
-    }
+  /* Must be after all calls to meta_window_unmanage() since they unregister windows */
+  g_clear_pointer (&x11_display->xids, g_hash_table_destroy);
 
   g_clear_pointer (&x11_display->alarms, g_hash_table_unref);
 
@@ -383,15 +345,13 @@ meta_x11_display_dispose (GObject *object)
       x11_display->xdisplay = NULL;
     }
 
-  g_clear_handle_id (&x11_display->display_close_idle, g_source_remove);
+  g_clear_handle_id (&x11_display->display_close_idle, mtk_source_remove);
 
   meta_x11_display_remove_cursor_later (x11_display);
 
-  g_free (x11_display->name);
-  x11_display->name = NULL;
+  g_clear_pointer (&x11_display->name, g_free);
 
-  g_free (x11_display->screen_name);
-  x11_display->screen_name = NULL;
+  g_clear_pointer (&x11_display->screen_name, g_free);
 
   G_OBJECT_CLASS (meta_x11_display_parent_class)->dispose (object);
 }
@@ -408,32 +368,7 @@ static void
 on_x11_display_opened (MetaX11Display *x11_display,
                        MetaDisplay    *display)
 {
-  Window old_active_xwindow = None;
-
-  if (!meta_is_wayland_compositor ())
-    {
-      meta_prop_get_window (display->x11_display,
-                            display->x11_display->xroot,
-                            display->x11_display->atom__NET_ACTIVE_WINDOW,
-                            &old_active_xwindow);
-    }
-
   meta_display_manage_all_xwindows (display);
-
-  if (old_active_xwindow != None)
-    {
-      MetaWindow *old_active_window;
-
-      old_active_window = meta_x11_display_lookup_x_window (x11_display,
-                                                            old_active_xwindow);
-      if (old_active_window)
-        {
-          uint32_t timestamp;
-
-          timestamp = display->x11_display->timestamp;
-          meta_window_focus (old_active_window, timestamp);
-        }
-    }
 }
 
 static void
@@ -554,30 +489,6 @@ query_xcomposite_extension (MetaX11Display *x11_display)
 }
 
 static void
-query_xdamage_extension (MetaX11Display *x11_display)
-{
-  x11_display->have_damage = FALSE;
-
-  x11_display->damage_error_base = 0;
-  x11_display->damage_event_base = 0;
-
-  if (!XDamageQueryExtension (x11_display->xdisplay,
-                              &x11_display->damage_event_base,
-                              &x11_display->damage_error_base))
-    {
-      x11_display->damage_error_base = 0;
-      x11_display->damage_event_base = 0;
-    }
-  else
-    x11_display->have_damage = TRUE;
-
-  meta_topic (META_DEBUG_X11,
-              "Attempted to init Damage, found error base %d event base %d",
-              x11_display->damage_error_base,
-              x11_display->damage_event_base);
-}
-
-static void
 query_xfixes_extension (MetaX11Display *x11_display)
 {
   x11_display->xfixes_error_base = 0;
@@ -653,21 +564,10 @@ init_x11_bell (MetaX11Display *x11_display)
     }
   else
     {
-      unsigned int mask = XkbBellNotifyMask;
-      gboolean visual_bell_auto_reset = FALSE;
-      /* TRUE if and when non-broken version is available */
       XkbSelectEvents (x11_display->xdisplay,
                        XkbUseCoreKbd,
                        XkbBellNotifyMask,
                        XkbBellNotifyMask);
-
-      if (visual_bell_auto_reset)
-        {
-          XkbSetAutoResetControls (x11_display->xdisplay,
-                                   XkbAudibleBellMask,
-                                   &mask,
-                                   &mask);
-        }
     }
 
   /* We are playing sounds using libcanberra support, we handle the
@@ -676,21 +576,6 @@ init_x11_bell (MetaX11Display *x11_display)
                             XkbUseCoreKbd,
                             XkbAudibleBellMask,
                             0);
-}
-
-/*
- * \bug This is never called! If we had XkbSetAutoResetControls
- * enabled in meta_x11_bell_init(), this wouldn't be a problem,
- * but we don't.
- */
-G_GNUC_UNUSED static void
-shutdown_x11_bell (MetaX11Display *x11_display)
-{
-  /* TODO: persist initial bell state in display, reset here */
-  XkbChangeEnabledControls (x11_display->xdisplay,
-                            XkbUseCoreKbd,
-                            XkbAudibleBellMask,
-                            XkbAudibleBellMask);
 }
 
 static void
@@ -834,33 +719,16 @@ static Window
 take_manager_selection (MetaX11Display *x11_display,
                         Window          xroot,
                         Atom            manager_atom,
-                        int             timestamp,
-                        gboolean        should_replace)
+                        int             timestamp)
 {
   Window current_owner, new_owner;
 
   current_owner = XGetSelectionOwner (x11_display->xdisplay, manager_atom);
   if (current_owner != None)
     {
-      XSetWindowAttributes attrs;
-
-      if (should_replace)
-        {
-          /* We want to find out when the current selection owner dies */
-          mtk_x11_error_trap_push (x11_display->xdisplay);
-          attrs.event_mask = StructureNotifyMask;
-          XChangeWindowAttributes (x11_display->xdisplay, current_owner, CWEventMask, &attrs);
-          if (mtk_x11_error_trap_pop_with_return (x11_display->xdisplay) != Success)
-            current_owner = None; /* don't wait for it to die later on */
-        }
-      else
-        {
-          g_warning (_("Display “%s” already has a window manager; "
-                       "try using the --replace option to replace "
-                       "the current window manager."),
-                     x11_display->name);
-          return None;
-        }
+      g_warning (_("Display “%s” already has a window manager"),
+                 x11_display->name);
+      return None;
     }
 
   /* We need SelectionClear and SelectionRequest events on the new owner,
@@ -890,23 +758,6 @@ take_manager_selection (MetaX11Display *x11_display,
 
     XSendEvent (x11_display->xdisplay, xroot, False, StructureNotifyMask, (XEvent *) &ev);
   }
-
-  /* Wait for old window manager to go away */
-  if (current_owner != None)
-    {
-      XEvent event;
-
-#ifdef HAVE_XWAYLAND
-      g_return_val_if_fail (!meta_is_wayland_compositor (), new_owner);
-#endif
-
-      /* We sort of block infinitely here which is probably lame. */
-
-      meta_topic (META_DEBUG_X11, "Waiting for old window manager to exit");
-      do
-        XWindowEvent (x11_display->xdisplay, current_owner, StructureNotifyMask, &event);
-      while (event.type != DestroyNotify);
-    }
 
   return new_owner;
 }
@@ -1206,7 +1057,6 @@ set_work_area_hint (MetaDisplay    *display,
 static const char *
 get_display_name (MetaDisplay *display)
 {
-#ifdef HAVE_XWAYLAND
   MetaContext *context = meta_display_get_context (display);
   MetaWaylandCompositor *compositor =
     meta_context_get_wayland_compositor (context);
@@ -1214,7 +1064,6 @@ get_display_name (MetaDisplay *display)
   if (compositor)
     return meta_wayland_get_private_xwayland_display_name (compositor);
   else
-#endif
     return g_getenv ("DISPLAY");
 }
 
@@ -1281,50 +1130,6 @@ on_frames_client_died (GObject      *source,
     }
 }
 
-#ifdef HAVE_X11
-static gboolean
-stage_is_focused (MetaX11Display *x11_display)
-{
-  MetaDisplay *display = x11_display->display;
-  ClutterStage *stage = CLUTTER_STAGE (meta_compositor_get_stage (display->compositor));
-  Window xwindow = meta_x11_get_stage_window (stage);
-
-  return x11_display->focus_xwindow == xwindow;
-}
-
-static gboolean
-stage_has_focus_actor (MetaX11Display *x11_display)
-{
-  MetaDisplay *display = x11_display->display;
-  ClutterStage *stage = CLUTTER_STAGE (meta_compositor_get_stage (display->compositor));
-  ClutterActor *key_focus;
-
-  key_focus = clutter_stage_get_key_focus (stage);
-
-  return key_focus != NULL;
-}
-
-static void
-on_stage_key_focus_changed (MetaX11Display *x11_display)
-{
-  MetaDisplay *display = x11_display->display;
-  uint32_t timestamp;
-  gboolean has_actor_focus, has_stage_focus;
-
-  has_actor_focus = stage_has_focus_actor (x11_display);
-  has_stage_focus = stage_is_focused (x11_display);
-  if (has_actor_focus == has_stage_focus)
-    return;
-
-  timestamp = meta_display_get_current_time_roundtrip (display);
-
-  if (has_actor_focus)
-    meta_display_unset_input_focus (display, timestamp);
-  else
-    meta_display_focus_default_window (display, timestamp);
-}
-#endif
-
 static void
 focus_window_cb (MetaX11Display *x11_display,
                  MetaWindow     *window,
@@ -1366,38 +1171,9 @@ initialize_dbus_interface (MetaX11Display *x11_display)
 }
 
 static void
-experimental_features_changed (MetaSettings           *settings,
-                               MetaExperimentalFeature old_experimental_features,
-                               MetaX11Display         *x11_display)
+ui_scaling_factor_changed (MetaX11Display *x11_display)
 {
-  gboolean was_xwayland_native_scaling;
-  gboolean was_stage_views_scaled;
-  gboolean is_xwayland_native_scaling;
-  gboolean is_stage_views_scaled;
-
-  was_xwayland_native_scaling =
-    !!(old_experimental_features &
-       META_EXPERIMENTAL_FEATURE_XWAYLAND_NATIVE_SCALING);
-  was_stage_views_scaled =
-    !!(old_experimental_features &
-       META_EXPERIMENTAL_FEATURE_SCALE_MONITOR_FRAMEBUFFER);
-
-  is_xwayland_native_scaling =
-    meta_settings_is_experimental_feature_enabled (
-      settings,
-      META_EXPERIMENTAL_FEATURE_XWAYLAND_NATIVE_SCALING);
-  is_stage_views_scaled =
-    meta_settings_is_experimental_feature_enabled (
-      settings,
-      META_EXPERIMENTAL_FEATURE_SCALE_MONITOR_FRAMEBUFFER);
-
-  if (is_xwayland_native_scaling != was_xwayland_native_scaling ||
-      is_stage_views_scaled != was_stage_views_scaled)
-    {
-      update_ui_scaling_factor (x11_display);
-      set_desktop_geometry_hint (x11_display);
-      set_work_area_hint (x11_display->display, x11_display);
-    }
+  update_cursor_theme (x11_display);
 }
 
 /**
@@ -1419,20 +1195,17 @@ meta_x11_display_new (MetaDisplay  *display,
   MetaMonitorManager *monitor_manager =
     meta_backend_get_monitor_manager (backend);
   MetaSettings *settings = meta_backend_get_settings (backend);
+  MetaWaylandCompositor *compositor =
+    meta_context_get_wayland_compositor (context);
   g_autoptr (MetaX11Display) x11_display = NULL;
   Display *xdisplay;
-  Screen *xscreen;
   Window xroot;
   int i, number;
   Window new_wm_sn_owner;
-  gboolean replace_current_wm;
   Atom wm_sn_atom;
   Atom wm_cm_atom;
   char buf[128];
   guint32 timestamp;
-  Atom atom_restart_helper;
-  Window restart_helper_window = None;
-  gboolean is_restart = FALSE;
 
   /* A list of all atom names, so that we can intern them in one go. */
   const char *atom_names[] = {
@@ -1446,22 +1219,9 @@ meta_x11_display_new (MetaDisplay  *display,
   if (!xdisplay)
     return NULL;
 
-#ifdef HAVE_X11
-  XSynchronize (xdisplay, meta_context_is_x11_sync (context));
-#endif
+  XSynchronize (xdisplay, !!g_getenv ("MUTTER_SYNC"));
 
-#ifdef HAVE_XWAYLAND
-  if (meta_is_wayland_compositor ())
-    {
-      MetaWaylandCompositor *compositor =
-        meta_context_get_wayland_compositor (context);
-
-      meta_xwayland_setup_xdisplay (&compositor->xwayland_manager, xdisplay);
-    }
-#endif
-
-  replace_current_wm =
-    meta_context_is_replacing (meta_backend_get_context (backend));
+  meta_xwayland_setup_xdisplay (&compositor->xwayland_manager, xdisplay);
 
   number = DefaultScreen (xdisplay);
 
@@ -1482,16 +1242,6 @@ meta_x11_display_new (MetaDisplay  *display,
       return NULL;
     }
 
-  xscreen = ScreenOfDisplay (xdisplay, number);
-
-  atom_restart_helper = XInternAtom (xdisplay, "_MUTTER_RESTART_HELPER", False);
-  restart_helper_window = XGetSelectionOwner (xdisplay, atom_restart_helper);
-  if (restart_helper_window)
-    {
-      is_restart = TRUE;
-      meta_set_is_restart (TRUE);
-    }
-
   x11_display = g_object_new (META_TYPE_X11_DISPLAY, NULL);
   x11_display->display = display;
 
@@ -1506,8 +1256,6 @@ meta_x11_display_new (MetaDisplay  *display,
 
   x11_display->name = g_strdup (XDisplayName (NULL));
   x11_display->screen_name = get_screen_name (xdisplay, number);
-  x11_display->default_xvisual = DefaultVisualOfScreen (xscreen);
-  x11_display->default_depth = DefaultDepthOfScreen (xscreen);
 
   meta_topic (META_DEBUG_X11, "Creating %d atoms", (int) G_N_ELEMENTS (atom_names));
   XInternAtoms (xdisplay, (char **)atom_names, G_N_ELEMENTS (atom_names),
@@ -1523,15 +1271,8 @@ meta_x11_display_new (MetaDisplay  *display,
   query_xsync_extension (x11_display);
   query_xshape_extension (x11_display);
   query_xcomposite_extension (x11_display);
-  query_xdamage_extension (x11_display);
   query_xfixes_extension (x11_display);
   query_xi_extension (x11_display);
-
-  g_signal_connect_object (display,
-                           "cursor-updated",
-                           G_CALLBACK (update_cursor_theme),
-                           x11_display,
-                           G_CONNECT_SWAPPED);
 
   g_signal_connect_object (display,
                            "x11-display-opened",
@@ -1545,20 +1286,6 @@ meta_x11_display_new (MetaDisplay  *display,
                            G_CALLBACK (focus_window_cb),
                            x11_display,
                            G_CONNECT_SWAPPED);
-
-#ifdef HAVE_X11
-  if (!meta_is_wayland_compositor ())
-    {
-      ClutterStage *stage =
-        CLUTTER_STAGE (meta_backend_get_stage (backend));
-
-      g_signal_connect_object (stage,
-                               "notify::key-focus",
-                               G_CALLBACK (on_stage_key_focus_changed),
-                               x11_display,
-                               G_CONNECT_SWAPPED);
-    }
-#endif
 
   x11_display->xids = g_hash_table_new (meta_unsigned_long_hash,
                                         meta_unsigned_long_equal);
@@ -1605,16 +1332,6 @@ meta_x11_display_new (MetaDisplay  *display,
   /* Select for cursor changes so the cursor tracker is up to date. */
   XFixesSelectCursorInput (xdisplay, xroot, XFixesDisplayCursorNotifyMask);
 
-  /* If we're a Wayland compositor, then we don't grab the COW, since it
-   * will map it. */
-  if (!meta_is_wayland_compositor ())
-    x11_display->composite_overlay_window = XCompositeGetOverlayWindow (xdisplay, xroot);
-
-  /* Now that we've gotten taken a reference count on the COW, we
-   * can close the helper that is holding on to it */
-  if (is_restart)
-    XSetSelectionOwner (xdisplay, atom_restart_helper, None, META_CURRENT_TIME);
-
   /* Handle creating a no_focus_window for this screen */
   x11_display->no_focus_window =
     meta_x11_display_create_offscreen_window (x11_display,
@@ -1633,9 +1350,6 @@ meta_x11_display_new (MetaDisplay  *display,
   set_desktop_geometry_hint (x11_display);
 
   x11_display->x11_stack = meta_x11_stack_new (x11_display);
-
-  x11_display->keys_grabbed = FALSE;
-  meta_x11_display_grab_keys (x11_display);
 
   meta_x11_display_update_workspace_layout (x11_display);
 
@@ -1682,10 +1396,10 @@ meta_x11_display_new (MetaDisplay  *display,
 
   meta_prefs_add_listener (prefs_changed_callback, x11_display);
 
-  g_signal_connect_object (settings,
-                           "experimental-features-changed",
-                           G_CALLBACK (experimental_features_changed),
-                           x11_display, 0);
+  g_signal_connect_swapped (settings,
+                            "ui-scaling-factor-changed",
+                            G_CALLBACK (ui_scaling_factor_changed),
+                            x11_display);
 
   set_work_area_hint (display, x11_display);
 
@@ -1698,10 +1412,20 @@ meta_x11_display_new (MetaDisplay  *display,
   meta_x11_startup_notification_init (x11_display);
   meta_x11_selection_init (x11_display);
 
-#ifdef HAVE_X11
-  if (!meta_is_wayland_compositor ())
-    meta_dnd_init_xdnd (x11_display);
-#endif
+  g_snprintf (buf, sizeof (buf), "_NET_WM_CM_S%d", number);
+  wm_cm_atom = XInternAtom (x11_display->xdisplay, buf, False);
+
+  x11_display->wm_cm_selection_window =
+    take_manager_selection (x11_display, xroot, wm_cm_atom, timestamp);
+
+  if (x11_display->wm_cm_selection_window == None)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "Failed to acquire compositor ownership");
+
+      g_object_run_dispose (G_OBJECT (x11_display));
+      return NULL;
+    }
 
   sprintf (buf, "WM_S%d", number);
 
@@ -1709,8 +1433,7 @@ meta_x11_display_new (MetaDisplay  *display,
   new_wm_sn_owner = take_manager_selection (x11_display,
                                             xroot,
                                             wm_sn_atom,
-                                            timestamp,
-                                            replace_current_wm);
+                                            timestamp);
   if (new_wm_sn_owner == None)
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -1723,22 +1446,6 @@ meta_x11_display_new (MetaDisplay  *display,
   x11_display->wm_sn_selection_window = new_wm_sn_owner;
   x11_display->wm_sn_atom = wm_sn_atom;
   x11_display->wm_sn_timestamp = timestamp;
-
-  g_snprintf (buf, sizeof (buf), "_NET_WM_CM_S%d", number);
-  wm_cm_atom = XInternAtom (x11_display->xdisplay, buf, False);
-
-  x11_display->wm_cm_selection_window =
-    take_manager_selection (x11_display, xroot, wm_cm_atom, timestamp,
-                            replace_current_wm);
-
-  if (x11_display->wm_cm_selection_window == None)
-    {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "Failed to acquire compositor ownership");
-
-      g_object_run_dispose (G_OBJECT (x11_display));
-      return NULL;
-    }
 
   init_event_masks (x11_display);
 
@@ -1818,12 +1525,6 @@ meta_x11_display_get_xroot (MetaX11Display *x11_display)
   return x11_display->xroot;
 }
 
-int
-meta_x11_display_get_damage_event_base (MetaX11Display *x11_display)
-{
-  return x11_display->damage_event_base;
-}
-
 Window
 meta_x11_display_create_offscreen_window (MetaX11Display *x11_display,
                                           Window          parent,
@@ -1885,11 +1586,11 @@ meta_x11_display_reload_cursor (MetaX11Display *x11_display)
   Cursor xcursor;
   /* Set a cursor for X11 applications that don't specify their own */
   xcursor = XcursorLibraryLoadCursor (x11_display->xdisplay,
-                                      meta_cursor_get_name (META_CURSOR_DEFAULT));
+                                      clutter_cursor_type_to_name (CLUTTER_CURSOR_DEFAULT));
   if (!xcursor)
     {
       xcursor = XcursorLibraryLoadCursor (x11_display->xdisplay,
-                                          meta_cursor_get_legacy_name (META_CURSOR_DEFAULT));
+                                          meta_cursor_get_legacy_name (CLUTTER_CURSOR_DEFAULT));
     }
 
   XDefineCursor (x11_display->xdisplay, x11_display->xroot, xcursor);
@@ -1958,30 +1659,14 @@ update_cursor_theme (MetaX11Display *x11_display)
 {
   MetaBackend *backend = backend_from_x11_display (x11_display);
   MetaContext *context = meta_backend_get_context (backend);
-  MetaSettings *settings = meta_backend_get_settings (backend);
-  int scale = 1;
+  MetaWaylandCompositor *wayland_compositor =
+    meta_context_get_wayland_compositor (context);
+  MetaXWaylandManager *xwayland_manager =
+    &wayland_compositor->xwayland_manager;
+  int scale =
+    meta_xwayland_get_x11_ui_scaling_factor (xwayland_manager);
   int size;
   const char *theme;
-
-  switch (meta_context_get_compositor_type (context))
-    {
-    case META_COMPOSITOR_TYPE_WAYLAND:
-      {
-#ifdef HAVE_XWAYLAND
-        MetaWaylandCompositor *wayland_compositor =
-          meta_context_get_wayland_compositor (context);
-        MetaXWaylandManager *xwayland_manager =
-          &wayland_compositor->xwayland_manager;
-
-        scale = meta_xwayland_get_x11_ui_scaling_factor (xwayland_manager);
-#endif
-        break;
-      }
-
-    case META_COMPOSITOR_TYPE_X11:
-      scale = meta_settings_get_ui_scaling_factor (settings);
-      break;
-    }
 
   size = meta_prefs_get_cursor_size () * scale;
 
@@ -1989,17 +1674,6 @@ update_cursor_theme (MetaX11Display *x11_display)
 
   set_cursor_theme (x11_display->xdisplay, theme, size);
   schedule_reload_x11_cursor (x11_display);
-
-#ifdef HAVE_X11
-  if (META_IS_BACKEND_X11 (backend))
-    {
-      MetaBackendX11 *backend_x11 = META_BACKEND_X11 (backend);
-      Display *xdisplay = meta_backend_x11_get_xdisplay (backend_x11);
-
-      set_cursor_theme (xdisplay, theme, size);
-      meta_backend_x11_reload_cursor (backend_x11);
-    }
-#endif
 }
 
 MetaWindow *
@@ -2121,28 +1795,6 @@ create_guard_window (MetaX11Display *x11_display)
   /* https://bugzilla.gnome.org/show_bug.cgi?id=710346 */
   XStoreName (x11_display->xdisplay, guard_window, "mutter guard window");
 
-#ifdef HAVE_X11
-  if (!meta_is_wayland_compositor ())
-    {
-      MetaBackendX11 *backend =
-        META_BACKEND_X11 (backend_from_x11_display (x11_display));
-      Display *backend_xdisplay = meta_backend_x11_get_xdisplay (backend);
-      unsigned char mask_bits[XIMaskLen (XI_LASTEVENT)] = { 0 };
-      XIEventMask mask = { XIAllMasterDevices, sizeof (mask_bits), mask_bits };
-
-      XISetMask (mask.mask, XI_ButtonPress);
-      XISetMask (mask.mask, XI_ButtonRelease);
-      XISetMask (mask.mask, XI_Motion);
-
-      /* Sync on the connection we created the window on to
-        * make sure it's created before we select on it on the
-        * backend connection. */
-      XSync (x11_display->xdisplay, False);
-
-      XISelectEvents (backend_xdisplay, guard_window, &mask, 1);
-    }
-#endif
-
   meta_stack_tracker_record_add (x11_display->display->stack_tracker,
                                  guard_window,
                                  create_serial);
@@ -2261,6 +1913,12 @@ meta_x11_display_update_active_window_hint (MetaX11Display *x11_display)
 
   if (focus_window)
     data[0] = meta_window_x11_get_xwindow (focus_window);
+  else if (x11_display->focus_xwindow)
+    /* On Wayland, when a Wayland window is focused, indicate that an
+     * actual window is focused rather than None, as None is otherwise
+     * also used during transient focus changes.
+     */
+    data[0] = x11_display->no_focus_window;
   else
     data[0] = None;
 
@@ -2333,10 +1991,6 @@ meta_x11_display_set_input_focus (MetaX11Display *x11_display,
   Window xwindow = x11_display->no_focus_window;
   gulong serial;
   MetaFrame *frame;
-#ifdef HAVE_X11
-  MetaDisplay *display = x11_display->display;
-  ClutterStage *stage = CLUTTER_STAGE (meta_compositor_get_stage (display->compositor));
-#endif
 
   if (window && META_IS_WINDOW_X11 (window))
     {
@@ -2352,16 +2006,6 @@ meta_x11_display_set_input_focus (MetaX11Display *x11_display,
       else
         xwindow = meta_window_x11_get_xwindow (window);
     }
-#ifdef HAVE_X11
-  else if (!meta_is_wayland_compositor () &&
-           stage_has_focus_actor (x11_display))
-    {
-      /* If we expect keyboard focus (e.g. there is a focused actor, keep
-       * focus on the stage window, otherwise focus the no focus window.
-       */
-      xwindow = meta_x11_get_stage_window (stage);
-    }
-#endif
 
   meta_topic (META_DEBUG_FOCUS, "Setting X11 input focus for window %s to 0x%lx",
               window ? window->desc : "none", xwindow);
@@ -2380,11 +2024,6 @@ meta_x11_display_set_input_focus (MetaX11Display *x11_display,
 
   meta_x11_display_update_focus_window (x11_display, xwindow, serial,
                                         !x11_display->is_server_focus);
-
-#ifdef HAVE_X11
-  if (window && !meta_is_wayland_compositor ())
-    clutter_stage_set_key_focus (stage, NULL);
-#endif
 }
 
 static MetaX11DisplayLogicalMonitorData *
@@ -2661,40 +2300,18 @@ prefs_changed_callback (MetaPreference pref,
 {
   MetaX11Display *x11_display = data;
 
-  if (pref == META_PREF_WORKSPACE_NAMES)
+  switch (pref)
     {
+    case META_PREF_WORKSPACE_NAMES:
       set_workspace_names (x11_display);
+      break;
+    case META_PREF_CURSOR_THEME:
+    case META_PREF_CURSOR_SIZE:
+      update_cursor_theme (x11_display);
+      break;
+    default:
+      break;
     }
-}
-
-/**
- * meta_x11_display_set_stage_input_region: (skip)
- */
-void
-meta_x11_display_set_stage_input_region (MetaX11Display *x11_display,
-                                         XRectangle     *rects,
-                                         int             n_rects)
-{
-#ifdef HAVE_X11
-  Display *xdisplay = x11_display->xdisplay;
-  MetaBackend *backend = backend_from_x11_display (x11_display);
-  ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
-  Window stage_xwindow;
-
-  g_return_if_fail (!meta_is_wayland_compositor ());
-
-  if (x11_display->stage_input_region)
-    XFixesDestroyRegion (xdisplay, x11_display->stage_input_region);
-
-  x11_display->stage_input_region = XFixesCreateRegion (xdisplay, rects, n_rects);
-
-  stage_xwindow = meta_x11_get_stage_window (stage);
-  XFixesSetWindowShapeRegion (xdisplay, stage_xwindow,
-                              ShapeInput, 0, 0, x11_display->stage_input_region);
-  XFixesSetWindowShapeRegion (xdisplay,
-                              x11_display->composite_overlay_window,
-                              ShapeInput, 0, 0, x11_display->stage_input_region);
-#endif
 }
 
 /**
@@ -2765,17 +2382,11 @@ void
 meta_x11_display_redirect_windows (MetaX11Display *x11_display,
                                    MetaDisplay    *display)
 {
-  MetaContext *context = meta_display_get_context (display);
   Display *xdisplay = meta_x11_display_get_xdisplay (x11_display);
   Window xroot = meta_x11_display_get_xroot (x11_display);
   int screen_number = meta_x11_display_get_screen_number (x11_display);
   guint n_retries;
-  guint max_retries;
-
-  if (meta_context_is_replacing (context))
-    max_retries = 5;
-  else
-    max_retries = 1;
+  guint max_retries = 1;
 
   n_retries = 0;
 

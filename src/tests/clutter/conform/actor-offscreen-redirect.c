@@ -1,4 +1,4 @@
-#include <clutter/clutter.h>
+#include <clutter/clutter-mutter.h>
 
 #include "tests/clutter-test-utils.h"
 
@@ -29,7 +29,7 @@ typedef struct
   gboolean was_painted;
 } Data;
 
-GType foo_actor_get_type (void) G_GNUC_CONST;
+GType foo_actor_get_type (void);
 
 G_DEFINE_TYPE (FooActor, foo_actor, CLUTTER_TYPE_ACTOR);
 
@@ -165,8 +165,10 @@ verify_results (Data *data,
 static void
 verify_redraw (Data *data, int expected_paint_count)
 {
-  GMainLoop *main_loop = g_main_loop_new (NULL, TRUE);
+  g_autoptr (GMainLoop) main_loop = NULL;
   gulong paint_handler;
+
+  main_loop = g_main_loop_new (NULL, TRUE);
 
   paint_handler = g_signal_connect_data (CLUTTER_STAGE (data->stage),
                                          "after-paint",
@@ -209,6 +211,9 @@ verify_redraws (gpointer user_data)
      any transformation. */
   clutter_actor_set_translation (data->parent_container, 0.f, -1.f, 0.f);
   verify_redraw (data, 0);
+
+  clutter_actor_invalidate_paint_cache (data->child);
+  verify_redraw (data, 1);
 
   /* Redrawing an unrelated actor shouldn't cause a redraw */
   clutter_actor_set_position (data->unrelated_actor, 0, 1);

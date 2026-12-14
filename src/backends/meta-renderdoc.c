@@ -20,14 +20,9 @@
 #include "config.h"
 
 #include "backends/meta-renderdoc.h"
-#include "backends/meta-monitor.h"
+#include "backends/meta-monitor-private.h"
 #include "backends/meta-output.h"
-#ifdef HAVE_NATIVE_BACKEND
 #include "backends/native/meta-stage-native.h"
-#endif
-#ifdef HAVE_X11
-#include "backends/x11/meta-stage-x11.h"
-#endif
 
 #include <dlfcn.h>
 
@@ -89,7 +84,8 @@ capture_onscreen_end (MetaRenderdoc    *renderdoc,
   meta_topic (META_DEBUG_BACKEND, "Renderdoc is ending capture of %p %p",
               device, window);
 
-  renderdoc->api->EndFrameCapture (device, window);
+  if (renderdoc->api->EndFrameCapture (device, window) == 0)
+    g_warning ("Renderdoc capture failed");
 }
 
 static void
@@ -106,7 +102,6 @@ meta_renderdoc_capture_start (MetaRenderdoc    *renderdoc,
   if (!g_hash_table_contains (renderdoc->queued_views, stage_view))
     return;
 
-#ifdef HAVE_NATIVE_BACKEND
   if (META_IS_STAGE_NATIVE (stage_window))
     {
       CoglFramebuffer *framebuffer =
@@ -117,18 +112,6 @@ meta_renderdoc_capture_start (MetaRenderdoc    *renderdoc,
                               COGL_ONSCREEN (framebuffer));
     }
   else
-#endif
-#ifdef HAVE_X11
-  if (META_IS_STAGE_X11 (stage_window))
-    {
-      MetaStageX11 *stage_x11 = META_STAGE_X11 (stage_window);
-
-      capture_onscreen_start (renderdoc,
-                              stage_view,
-                              COGL_ONSCREEN (stage_x11->onscreen));
-    }
-  else
-#endif
     {
       g_warning ("capturing stage of type %s is not supported",
                  G_OBJECT_TYPE_NAME (stage_window));
@@ -151,7 +134,6 @@ meta_renderdoc_capture_end (MetaRenderdoc    *renderdoc,
 
   g_hash_table_remove (renderdoc->queued_views, stage_view);
 
-#ifdef HAVE_NATIVE_BACKEND
   if (META_IS_STAGE_NATIVE (stage_window))
     {
       CoglFramebuffer *framebuffer =
@@ -160,21 +142,6 @@ meta_renderdoc_capture_end (MetaRenderdoc    *renderdoc,
       capture_onscreen_end (renderdoc,
                             stage_view,
                             COGL_ONSCREEN (framebuffer));
-    }
-  else
-#endif
-#ifdef HAVE_X11
-  if (META_IS_STAGE_X11 (stage_window))
-    {
-      MetaStageX11 *stage_x11 = META_STAGE_X11 (stage_window);
-
-      capture_onscreen_end (renderdoc,
-                            stage_view,
-                            COGL_ONSCREEN (stage_x11->onscreen));
-    }
-  else
-#endif
-    {
     }
 }
 

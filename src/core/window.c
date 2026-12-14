@@ -66,7 +66,7 @@
 #include <string.h>
 
 #include "backends/meta-backend-private.h"
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "cogl/cogl.h"
 #include "compositor/compositor-private.h"
 #include "core/boxes-private.h"
@@ -80,46 +80,30 @@
 #include "core/workspace-private.h"
 #include "meta/meta-cursor-tracker.h"
 #include "meta/meta-enum-types.h"
+#include "meta/meta-external-constraint.h"
 #include "meta/prefs.h"
 #include "meta/meta-window-config.h"
+#include "mtk/mtk.h"
+#include "wayland/meta-wayland-private.h"
+#include "wayland/meta-wayland-surface-private.h"
+#include "wayland/meta-window-wayland.h"
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
 #include "mtk/mtk-x11.h"
 #include "x11/meta-x11-display-private.h"
 #include "x11/meta-x11-frame.h"
 #include "x11/meta-x11-group-private.h"
-#include "x11/meta-x11-keybindings-private.h"
 #include "x11/window-props.h"
 #include "x11/window-x11-private.h"
 #include "x11/window-x11.h"
 #include "x11/xprops.h"
-#endif
-
-#ifdef HAVE_WAYLAND
-#include "wayland/meta-wayland-private.h"
-#include "wayland/meta-wayland-surface-private.h"
-#include "wayland/meta-window-wayland.h"
-#endif
-
-#ifdef HAVE_X11_CLIENT
 #include "x11/window-x11-private.h"
-#endif
-
-#ifdef HAVE_XWAYLAND
 #include "wayland/meta-window-xwayland.h"
 #endif
 
-#ifdef HAVE_LOGIND
 #include <systemd/sd-login.h>
-#endif
 
 #include "meta-private-enum-types.h"
-
-/* Windows that unmaximize to a size bigger than that fraction of the workarea
- * will be scaled down to that size (while maintaining aspect ratio).
- * Windows that cover an area greater then this size are automaximized on map.
- */
-#define MAX_UNMAXIMIZED_WINDOW_AREA .8
 
 #define SNAP_SECURITY_LABEL_PREFIX "snap."
 
@@ -164,6 +148,11 @@ static void meta_window_move_between_rects (MetaWindow          *window,
 static void unmaximize_window_before_freeing (MetaWindow        *window);
 static void unminimize_window_and_all_transient_parents (MetaWindow *window);
 
+static void reset_pending_auto_maximize (MetaWindow *window);
+
+static void apply_maximize_config (MetaWindow       *window,
+                                   MetaWindowConfig *config);
+
 static void meta_window_propagate_focus_appearance (MetaWindow *window,
                                                     gboolean    focused);
 static void set_workspace_state (MetaWindow    *window,
@@ -176,12 +165,11 @@ static void update_edge_constraints (MetaWindow *window);
 
 static void set_hidden_suspended_state (MetaWindow *window);
 
-static void initable_iface_init (GInitableIface *initable_iface);
+static void move_rect_between_rects (MtkRectangle       *rect,
+                                     const MtkRectangle *old_area,
+                                     const MtkRectangle *new_area);
 
-static void meta_window_move_resize_internal (MetaWindow          *window,
-                                              MetaMoveResizeFlags  flags,
-                                              MetaPlaceFlag        place_flags,
-                                              MtkRectangle         frame_rect);
+static void initable_iface_init (GInitableIface *initable_iface);
 
 typedef struct _MetaWindowPrivate
 {
@@ -190,6 +178,21 @@ typedef struct _MetaWindowPrivate
   MetaWindowSuspendState suspend_state;
   int suspend_state_inhibitors;
   guint suspend_timoeut_id;
+
+  GPtrArray *transient_children;
+
+  struct {
+    gboolean is_queued;
+    guint idle_handle_id;
+  } auto_maximize;
+
+  unsigned int mapped_inhibit_count;
+
+  GHashTable *external_constraints;
+
+  MetaWindowConfig *pending_config;
+
+  gboolean is_ready;
 } MetaWindowPrivate;
 
 G_DEFINE_ABSTRACT_TYPE_WITH_CODE (MetaWindow, meta_window, G_TYPE_OBJECT,
@@ -230,6 +233,9 @@ enum
   PROP_SUSPEND_STATE,
   PROP_MAPPED,
   PROP_MAIN_MONITOR,
+  PROP_TAG,
+  PROP_A11Y_DBUS_NAME,
+  PROP_A11Y_OBJECT_PATH,
 
   PROP_LAST,
 };
@@ -346,20 +352,55 @@ meta_window_real_get_gravity (MetaWindow *window)
 }
 
 static void
+meta_window_add_transient_child (MetaWindow *window,
+                                 MetaWindow *transient_child)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  if (!priv->transient_children)
+    priv->transient_children = g_ptr_array_new ();
+
+  g_ptr_array_add (priv->transient_children, transient_child);
+}
+
+static void
+meta_window_remove_transient_child (MetaWindow *window,
+                                    MetaWindow *transient_child)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  g_ptr_array_remove (priv->transient_children, transient_child);
+}
+
+GPtrArray *
+meta_window_get_transient_children (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  return priv->transient_children;
+}
+
+static void
 meta_window_finalize (GObject *object)
 {
   MetaWindow *window = META_WINDOW (object);
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
 
-  if (window->transient_for)
-    g_object_unref (window->transient_for);
-
-  if (window->cgroup_path)
-    g_object_unref (window->cgroup_path);
-
+  g_clear_object (&window->transient_for);
+  g_clear_object (&window->cgroup_path);
   g_clear_pointer (&window->preferred_logical_monitor,
                    meta_logical_monitor_id_free);
-
+  g_clear_object (&window->monitor);
+  g_clear_object (&window->target_monitor);
+  g_clear_object (&window->highest_scale_monitor);
   g_clear_object (&window->config);
+  g_clear_object (&priv->pending_config);
+
+  if (priv->transient_children)
+    {
+      g_warn_if_fail (priv->transient_children->len == 0);
+      g_ptr_array_unref (priv->transient_children);
+    }
 
   g_free (window->startup_id);
   g_free (window->role);
@@ -368,115 +409,131 @@ meta_window_finalize (GObject *object)
   g_free (window->title);
   g_free (window->desc);
   g_free (window->sandboxed_app_id);
-  g_free (window->gtk_theme_variant);
   g_free (window->gtk_application_id);
   g_free (window->gtk_unique_bus_name);
   g_free (window->gtk_application_object_path);
   g_free (window->gtk_window_object_path);
   g_free (window->gtk_app_menu_object_path);
   g_free (window->gtk_menubar_object_path);
+  g_free (window->a11y_dbus_name);
+  g_free (window->a11y_object_path);
   g_free (window->placement.rule);
+  g_free (window->tag);
+
+  g_clear_pointer (&priv->external_constraints, g_hash_table_destroy);
 
   G_OBJECT_CLASS (meta_window_parent_class)->finalize (object);
 }
 
 static void
-meta_window_get_property(GObject         *object,
-                         guint            prop_id,
-                         GValue          *value,
-                         GParamSpec      *pspec)
+meta_window_get_property (GObject         *object,
+                          guint            prop_id,
+                          GValue          *value,
+                          GParamSpec      *pspec)
 {
-  MetaWindow *win = META_WINDOW (object);
-  MetaWindowPrivate *priv = meta_window_get_instance_private (win);
+  MetaWindow *window = META_WINDOW (object);
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+  MetaWindowConfig *config = window->config;
 
   switch (prop_id)
     {
     case PROP_TITLE:
-      g_value_set_string (value, win->title);
+      g_value_set_string (value, window->title);
       break;
     case PROP_DECORATED:
-      g_value_set_boolean (value, win->decorated);
+      g_value_set_boolean (value, window->decorated);
       break;
     case PROP_FULLSCREEN:
-      g_value_set_boolean (value, meta_window_is_fullscreen (win));
+      g_value_set_boolean (value, meta_window_is_fullscreen (window));
       break;
     case PROP_MAXIMIZED_HORIZONTALLY:
-      g_value_set_boolean (value, win->maximized_horizontally);
+      g_value_set_boolean (value,
+                           meta_window_config_is_maximized_horizontally (config));
       break;
     case PROP_MAXIMIZED_VERTICALLY:
-      g_value_set_boolean (value, win->maximized_vertically);
+      g_value_set_boolean (value,
+                           meta_window_config_is_maximized_vertically (config));
       break;
     case PROP_MINIMIZED:
-      g_value_set_boolean (value, win->minimized);
+      g_value_set_boolean (value, window->minimized);
       break;
     case PROP_WINDOW_TYPE:
-      g_value_set_enum (value, win->type);
+      g_value_set_enum (value, window->type);
       break;
     case PROP_USER_TIME:
-      g_value_set_uint (value, win->net_wm_user_time);
+      g_value_set_uint (value, window->net_wm_user_time);
       break;
     case PROP_DEMANDS_ATTENTION:
-      g_value_set_boolean (value, win->wm_state_demands_attention);
+      g_value_set_boolean (value, window->wm_state_demands_attention);
       break;
     case PROP_URGENT:
-      g_value_set_boolean (value, win->urgent);
+      g_value_set_boolean (value, window->urgent);
       break;
     case PROP_SKIP_TASKBAR:
-      g_value_set_boolean (value, win->skip_taskbar);
+      g_value_set_boolean (value, window->skip_taskbar);
       break;
     case PROP_MUTTER_HINTS:
-      g_value_set_string (value, win->mutter_hints);
+      g_value_set_string (value, window->mutter_hints);
       break;
     case PROP_APPEARS_FOCUSED:
-      g_value_set_boolean (value, win->appears_focused);
+      g_value_set_boolean (value, window->appears_focused);
       break;
     case PROP_WM_CLASS:
-      g_value_set_string (value, win->res_class);
+      g_value_set_string (value, window->res_class);
       break;
     case PROP_RESIZEABLE:
-      g_value_set_boolean (value, win->has_resize_func);
+      g_value_set_boolean (value, window->has_resize_func);
       break;
     case PROP_ABOVE:
-      g_value_set_boolean (value, win->wm_state_above);
+      g_value_set_boolean (value, window->wm_state_above);
       break;
     case PROP_GTK_APPLICATION_ID:
-      g_value_set_string (value, win->gtk_application_id);
+      g_value_set_string (value, window->gtk_application_id);
       break;
     case PROP_GTK_UNIQUE_BUS_NAME:
-      g_value_set_string (value, win->gtk_unique_bus_name);
+      g_value_set_string (value, window->gtk_unique_bus_name);
       break;
     case PROP_GTK_APPLICATION_OBJECT_PATH:
-      g_value_set_string (value, win->gtk_application_object_path);
+      g_value_set_string (value, window->gtk_application_object_path);
       break;
     case PROP_GTK_WINDOW_OBJECT_PATH:
-      g_value_set_string (value, win->gtk_window_object_path);
+      g_value_set_string (value, window->gtk_window_object_path);
       break;
     case PROP_GTK_APP_MENU_OBJECT_PATH:
-      g_value_set_string (value, win->gtk_app_menu_object_path);
+      g_value_set_string (value, window->gtk_app_menu_object_path);
       break;
     case PROP_GTK_MENUBAR_OBJECT_PATH:
-      g_value_set_string (value, win->gtk_menubar_object_path);
+      g_value_set_string (value, window->gtk_menubar_object_path);
       break;
     case PROP_ON_ALL_WORKSPACES:
-      g_value_set_boolean (value, win->on_all_workspaces);
+      g_value_set_boolean (value, window->on_all_workspaces);
       break;
     case PROP_IS_ALIVE:
-      g_value_set_boolean (value, win->is_alive);
+      g_value_set_boolean (value, window->is_alive);
       break;
     case PROP_DISPLAY:
-      g_value_set_object (value, win->display);
+      g_value_set_object (value, window->display);
       break;
     case PROP_EFFECT:
-      g_value_set_int (value, win->pending_compositor_effect);
+      g_value_set_int (value, window->pending_compositor_effect);
       break;
     case PROP_SUSPEND_STATE:
       g_value_set_enum (value, priv->suspend_state);
       break;
     case PROP_MAPPED:
-      g_value_set_boolean (value, win->mapped);
+      g_value_set_boolean (value, window->mapped);
       break;
     case PROP_MAIN_MONITOR:
-      g_value_set_object (value, win->monitor);
+      g_value_set_object (value, window->monitor);
+      break;
+    case PROP_TAG:
+      g_value_set_string (value, window->tag);
+      break;
+    case PROP_A11Y_DBUS_NAME:
+      g_value_set_string (value, window->a11y_dbus_name);
+      break;
+    case PROP_A11Y_OBJECT_PATH:
+      g_value_set_string (value, window->a11y_object_path);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -485,20 +542,20 @@ meta_window_get_property(GObject         *object,
 }
 
 static void
-meta_window_set_property(GObject         *object,
-                         guint            prop_id,
-                         const GValue    *value,
-                         GParamSpec      *pspec)
+meta_window_set_property (GObject         *object,
+                          guint            prop_id,
+                          const GValue    *value,
+                          GParamSpec      *pspec)
 {
-  MetaWindow *win = META_WINDOW (object);
+  MetaWindow *window = META_WINDOW (object);
 
   switch (prop_id)
     {
     case PROP_DISPLAY:
-      win->display = g_value_get_object (value);
+      window->display = g_value_get_object (value);
       break;
     case PROP_EFFECT:
-      win->pending_compositor_effect = g_value_get_int (value);
+      window->pending_compositor_effect = g_value_get_int (value);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -629,14 +686,14 @@ meta_window_class_init (MetaWindowClass *klass)
   obj_props[PROP_DISPLAY] =
     g_param_spec_object ("display", NULL, NULL,
                          META_TYPE_DISPLAY,
-                         G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE);
+                         G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   obj_props[PROP_EFFECT] =
     g_param_spec_int ("effect", NULL, NULL,
                       META_COMP_EFFECT_CREATE,
                       META_COMP_EFFECT_NONE,
                       META_COMP_EFFECT_NONE,
-                      G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE);
+                      G_PARAM_CONSTRUCT_ONLY | G_PARAM_READWRITE | G_PARAM_STATIC_NAME);
 
   obj_props[PROP_SUSPEND_STATE] =
     g_param_spec_enum ("suspend-state", NULL, NULL,
@@ -653,6 +710,24 @@ meta_window_class_init (MetaWindowClass *klass)
     g_param_spec_object ("main-monitor", NULL, NULL,
                          META_TYPE_LOGICAL_MONITOR,
                          G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+
+  obj_props[PROP_TAG] =
+    g_param_spec_string ("tag", NULL, NULL,
+                         NULL,
+                         G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY |
+                         G_PARAM_STATIC_STRINGS);
+
+  obj_props[PROP_A11Y_DBUS_NAME] =
+    g_param_spec_string ("a11y-dbus-name", NULL, NULL,
+                         NULL,
+                         G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY |
+                         G_PARAM_STATIC_STRINGS);
+
+  obj_props[PROP_A11Y_OBJECT_PATH] =
+    g_param_spec_string ("a11y-object-path", NULL, NULL,
+                         NULL,
+                         G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY |
+                         G_PARAM_STATIC_STRINGS);
 
   g_object_class_install_properties (object_class, PROP_LAST, obj_props);
 
@@ -787,6 +862,8 @@ meta_window_init (MetaWindow *window)
   window->stamp = next_window_stamp++;
   meta_prefs_add_listener (prefs_changed_callback, window);
   window->is_alive = TRUE;
+  priv->external_constraints =
+    g_hash_table_new_full (NULL, NULL, g_object_unref, NULL);
 }
 
 static gboolean
@@ -865,16 +942,14 @@ meta_window_should_attach_to_parent (MetaWindow *window)
 static gboolean
 client_window_should_be_mapped (MetaWindow *window)
 {
-#ifdef HAVE_WAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND)
     {
       MetaWaylandSurface *surface = meta_window_get_wayland_surface (window);
       if (!meta_wayland_surface_get_buffer (surface))
         return FALSE;
     }
-#endif
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11 &&
       window->decorated && !meta_window_x11_is_ssd (window))
     return FALSE;
@@ -994,7 +1069,7 @@ meta_window_update_desc (MetaWindow *window)
 {
   g_clear_pointer (&window->desc, g_free);
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
     {
       window->desc = g_strdup_printf ("0x%lx (%s)",
@@ -1071,6 +1146,10 @@ meta_window_constructed (GObject *object)
   MetaBackend *backend = meta_context_get_backend (context);
   MetaWorkspaceManager *workspace_manager = display->workspace_manager;
   MtkRectangle frame_rect;
+  MetaLogicalMonitor *main_monitor;
+  MetaLogicalMonitor *highest_scale_monitor;
+
+  G_OBJECT_CLASS (meta_window_parent_class)->constructed (object);
 
   COGL_TRACE_BEGIN_SCOPED (MetaWindowSharedInit,
                            "Meta::Window::constructed()");
@@ -1090,10 +1169,7 @@ meta_window_constructed (GObject *object)
   /* initialize the remaining size_hints as if size_hints.flags were zero */
   meta_window_set_normal_hints (window, NULL);
 
-  /* And this is our unmaximized size */
   frame_rect = meta_window_config_get_rect (window->config);
-  window->saved_rect = frame_rect;
-  window->saved_rect_fullscreen = frame_rect;
   window->unconstrained_rect = frame_rect;
 
   window->title = NULL;
@@ -1101,10 +1177,6 @@ meta_window_constructed (GObject *object)
   window->has_focus = FALSE;
   window->attached_focus_window = NULL;
 
-  window->maximized_horizontally = FALSE;
-  window->maximized_vertically = FALSE;
-  window->maximize_horizontally_after_placement = FALSE;
-  window->maximize_vertically_after_placement = FALSE;
   window->minimize_after_placement = FALSE;
   meta_window_config_set_is_fullscreen (window->config, FALSE);
   window->require_fully_onscreen = TRUE;
@@ -1112,9 +1184,6 @@ meta_window_constructed (GObject *object)
   window->require_titlebar_visible = TRUE;
   window->on_all_workspaces = FALSE;
   window->on_all_workspaces_requested = FALSE;
-  window->tile_mode = META_TILE_NONE;
-  window->tile_monitor_number = -1;
-  window->tile_hfraction = -1.;
   window->initially_iconic = FALSE;
   window->minimized = FALSE;
   window->iconic = FALSE;
@@ -1131,8 +1200,6 @@ meta_window_constructed (GObject *object)
   window->initial_timestamp_set = FALSE;
   window->net_wm_user_time_set = FALSE;
   window->input = TRUE;
-  window->calc_placement = FALSE;
-  window->have_focus_click_grab = FALSE;
 
   window->unmaps_pending = 0;
   window->reparents_pending = 0;
@@ -1184,25 +1251,27 @@ meta_window_constructed (GObject *object)
 
   window->compositor_private = NULL;
 
-  if (frame_rect.width > 0 && frame_rect.height > 0)
+  if (frame_rect.width > 0 && frame_rect.height > 0 &&
+      (window->size_hints.flags & META_SIZE_HINTS_USER_POSITION))
     {
-      window->monitor = meta_window_find_monitor_from_frame_rect (window);
-      window->highest_scale_monitor =
+      main_monitor = meta_window_find_monitor_from_frame_rect (window);
+      highest_scale_monitor =
         meta_window_find_highest_scale_monitor_from_frame_rect (window);
     }
   else
     {
-      window->monitor = meta_backend_get_current_logical_monitor (backend);
-      window->highest_scale_monitor = window->monitor;
+      main_monitor = meta_backend_get_current_logical_monitor (backend);
+      highest_scale_monitor = main_monitor;
     }
+  g_set_object (&window->monitor, main_monitor);
+  g_set_object (&window->target_monitor, main_monitor);
+  g_set_object (&window->highest_scale_monitor, highest_scale_monitor);
 
   if (window->monitor)
     {
       window->preferred_logical_monitor =
         meta_logical_monitor_dup_id (window->monitor);
     }
-
-  window->tile_match = NULL;
 
   /* Assign this #MetaWindow a sequence number which can be used
    * for sorting.
@@ -1435,14 +1504,6 @@ meta_window_initable_init (GInitable     *initable,
                            GCancellable  *cancellable,
                            GError       **error)
 {
-  MetaWindow *window = META_WINDOW (initable);
-  MetaDisplay *display = window->display;
-
-  meta_display_notify_window_created (display, window);
-
-  if (window->wm_state_demands_attention)
-    g_signal_emit_by_name (display, "window-demands-attention", window);
-
   return TRUE;
 }
 
@@ -1476,13 +1537,16 @@ meta_window_unmanage (MetaWindow  *window,
 {
   MetaWindowPrivate *priv = meta_window_get_instance_private (window);
   MetaWorkspaceManager *workspace_manager = window->display->workspace_manager;
+#ifndef G_DISABLE_ASSERT
   GList *tmp;
+#endif
 
   meta_topic (META_DEBUG_WINDOW_STATE, "Unmanaging %s", window->desc);
   window->unmanaging = TRUE;
 
-  g_clear_handle_id (&priv->suspend_timoeut_id, g_source_remove);
-  g_clear_handle_id (&window->close_dialog_timeout_id, g_source_remove);
+  reset_pending_auto_maximize (window);
+  g_clear_handle_id (&priv->suspend_timoeut_id, mtk_source_remove);
+  g_clear_handle_id (&window->close_dialog_timeout_id, mtk_source_remove);
 
   g_signal_emit (window, window_signals[UNMANAGING], 0);
 
@@ -1521,7 +1585,7 @@ meta_window_unmanage (MetaWindow  *window,
   if (meta_prefs_get_workspaces_only_on_primary ())
     meta_window_on_all_workspaces_changed (window);
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (meta_window_is_fullscreen (window))
     {
       MetaGroup *group = NULL;
@@ -1544,7 +1608,7 @@ meta_window_unmanage (MetaWindow  *window,
 
   /* safe to do this early as group.c won't re-add to the
    * group if window->unmanaging */
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
     meta_window_x11_shutdown_group (window);
 #endif
@@ -1586,7 +1650,7 @@ meta_window_unmanage (MetaWindow  *window,
       invalidate_work_areas (window);
     }
 
-  if (window->maximized_horizontally || window->maximized_vertically)
+  if (meta_window_config_is_any_maximized (window->config))
     unmaximize_window_before_freeing (window);
 
   meta_window_unqueue (window,
@@ -1597,7 +1661,7 @@ meta_window_unmanage (MetaWindow  *window,
 
   g_assert (window->workspace == NULL);
 
-#ifndef G_DISABLE_CHECKS
+#ifndef G_DISABLE_ASSERT
   tmp = workspace_manager->workspaces;
   while (tmp != NULL)
     {
@@ -1614,7 +1678,7 @@ meta_window_unmanage (MetaWindow  *window,
     {
       const MetaLogicalMonitor *old = window->monitor;
 
-      window->monitor = NULL;
+      g_clear_object (&window->monitor);
       meta_window_main_monitor_changed (window, old);
     }
 
@@ -1637,13 +1701,19 @@ meta_window_unmanage (MetaWindow  *window,
 
   g_signal_emit (window, window_signals[UNMANAGED], 0);
 
+  if (window->transient_for)
+    {
+      meta_window_remove_transient_child (window->transient_for, window);
+      g_clear_object (&window->transient_for);
+    }
+
   g_object_unref (window);
 }
 
 static void
 set_wm_state (MetaWindow *window)
 {
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
     meta_window_x11_set_wm_state (window);
 #endif
@@ -1652,7 +1722,7 @@ set_wm_state (MetaWindow *window)
 static void
 set_net_wm_state (MetaWindow *window)
 {
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
     meta_window_x11_set_net_wm_state (window);
 #endif
@@ -1661,7 +1731,7 @@ set_net_wm_state (MetaWindow *window)
 static void
 set_allowed_actions_hint (MetaWindow *window)
 {
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
     meta_window_x11_set_allowed_actions_hint (window);
 #endif
@@ -1719,6 +1789,7 @@ meta_window_showing_on_its_workspace (MetaWindow *window)
   gboolean showing;
   gboolean is_desktop_or_dock;
   MetaWorkspace *workspace_of_window;
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
 
   showing = TRUE;
 
@@ -1726,7 +1797,11 @@ meta_window_showing_on_its_workspace (MetaWindow *window)
   if (window->minimized)
     showing = FALSE;
 
-  /* 2. See if we're in "show desktop" mode */
+  /* 2. See if mapping state is inhibited */
+  if (priv->mapped_inhibit_count > 0)
+    showing = FALSE;
+
+  /* 3. See if we're in "show desktop" mode */
   is_desktop_or_dock = FALSE;
   is_desktop_or_dock_foreach (window,
                               &is_desktop_or_dock);
@@ -1764,28 +1839,39 @@ meta_window_showing_on_its_workspace (MetaWindow *window)
 static gboolean
 window_has_buffer (MetaWindow *window)
 {
-#ifdef HAVE_WAYLAND
-  if (meta_is_wayland_compositor ())
-    {
-      MetaWaylandSurface *surface = meta_window_get_wayland_surface (window);
-      if (!surface || !meta_wayland_surface_get_buffer (surface))
-        return FALSE;
-    }
-#endif
+  MetaWaylandSurface *surface = meta_window_get_wayland_surface (window);
+  if (!surface || !meta_wayland_surface_get_buffer (surface))
+    return FALSE;
 
   return TRUE;
 }
 
 static gboolean
+should_show_be_postponed (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  if (priv->auto_maximize.idle_handle_id)
+    return TRUE;
+
+  if (priv->auto_maximize.is_queued &&
+      window->reparents_pending > 0)
+    return TRUE;
+
+  return FALSE;
+}
+
+static gboolean
 meta_window_is_showable (MetaWindow *window)
 {
-#ifdef HAVE_WAYLAND
+  if (should_show_be_postponed (window))
+    return FALSE;
+
   if (window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND &&
       !window_has_buffer (window))
     return FALSE;
-#endif
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11 &&
       window->decorated && !meta_window_x11_is_ssd (window))
     return FALSE;
@@ -2180,12 +2266,6 @@ meta_window_force_placement (MetaWindow    *window,
    * have been mapped/placed since we last did constrain_position
    */
 
-  /* calc_placement is an efficiency hack to avoid
-   * multiple placement calculations before we finally
-   * show the window.
-   */
-  window->calc_placement = TRUE;
-
   flags = (META_MOVE_RESIZE_MOVE_ACTION |
            META_MOVE_RESIZE_RESIZE_ACTION |
            META_MOVE_RESIZE_CONSTRAIN);
@@ -2194,9 +2274,9 @@ meta_window_force_placement (MetaWindow    *window,
 
   meta_window_move_resize_internal (window,
                                     flags,
-                                    place_flags,
-                                    window->unconstrained_rect);
-  window->calc_placement = FALSE;
+                                    place_flags | META_PLACE_FLAG_CALCULATE,
+                                    window->unconstrained_rect,
+                                    NULL);
 
   /* don't ever do the initial position constraint thing again.
    * This is toggled here so that initially-iconified windows
@@ -2227,9 +2307,11 @@ set_hidden_suspended_state (MetaWindow *window)
   priv->suspend_state = META_WINDOW_SUSPEND_STATE_HIDDEN;
   g_return_if_fail (!priv->suspend_timoeut_id);
   priv->suspend_timoeut_id =
-    g_timeout_add_seconds_once (SUSPEND_HIDDEN_TIMEOUT_S,
-                                enter_suspend_state_cb,
-                                window);
+    mtk_timeout_add_seconds_once (SUSPEND_HIDDEN_TIMEOUT_S,
+                                  enter_suspend_state_cb,
+                                  window);
+  mtk_source_set_name_by_id (priv->suspend_timoeut_id,
+                             "[mutter] enter_suspend_state_cb");
 }
 
 static void
@@ -2240,14 +2322,14 @@ update_suspend_state (MetaWindow *window)
   if (window->unmanaging)
     return;
 
-  if (!window->hidden &&
-      priv->suspend_state_inhibitors > 0)
+  if (priv->suspend_state_inhibitors > 0)
     {
       priv->suspend_state = META_WINDOW_SUSPEND_STATE_ACTIVE;
       g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_SUSPEND_STATE]);
-      g_clear_handle_id (&priv->suspend_timoeut_id, g_source_remove);
+      g_clear_handle_id (&priv->suspend_timoeut_id, mtk_source_remove);
     }
-  else if (priv->suspend_state == META_WINDOW_SUSPEND_STATE_ACTIVE)
+  else if (priv->suspend_state == META_WINDOW_SUSPEND_STATE_ACTIVE &&
+           meta_window_is_showable (window))
     {
       set_hidden_suspended_state (window);
       g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_SUSPEND_STATE]);
@@ -2316,7 +2398,8 @@ implement_showing (MetaWindow *window,
        * Force placing windows only when they should be already mapped,
        * see #751887
        */
-      if (!window->placed && window_has_buffer (window))
+      if (!window->placed && window_has_buffer (window) &&
+          meta_window_config_is_floating (window->config))
         meta_window_force_placement (window, META_PLACE_FLAG_NONE);
 
       meta_window_hide (window);
@@ -2396,31 +2479,9 @@ meta_window_show (MetaWindow *window)
         place_flags |= META_PLACE_FLAG_DENIED_FOCUS_AND_NOT_TRANSIENT;
     }
 
-  if (!window->placed)
-    {
-      if (window->monitor &&
-          meta_prefs_get_auto_maximize () &&
-          window->showing_for_first_time &&
-          window->has_maximize_func)
-        {
-          MtkRectangle work_area;
-          MtkRectangle frame_rect;
-          int window_area;
-          int work_area_area;
-
-          frame_rect = meta_window_config_get_rect (window->config);
-          window_area = frame_rect.width * frame_rect.height;
-          meta_window_get_work_area_current_monitor (window, &work_area);
-          work_area_area = work_area.width * work_area.height;
-
-          if (window_area > work_area_area * MAX_UNMAXIMIZED_WINDOW_AREA)
-            {
-              window->maximize_horizontally_after_placement = TRUE;
-              window->maximize_vertically_after_placement = TRUE;
-            }
-        }
-      meta_window_force_placement (window, place_flags);
-    }
+  if (!window->placed &&
+      meta_window_config_is_floating (window->config))
+    meta_window_force_placement (window, place_flags);
 
   if (focus_window &&
       window->showing_for_first_time &&
@@ -2774,36 +2835,23 @@ ensure_size_hints_satisfied (MtkRectangle        *rect,
 static void
 meta_window_save_rect (MetaWindow *window)
 {
-  if (!(meta_window_is_maximized (window) ||
-        meta_window_is_tiled_side_by_side (window) ||
-        meta_window_is_fullscreen (window)))
-    {
-      MtkRectangle frame_rect;
-
-      frame_rect = meta_window_config_get_rect (window->config);
-      /* save size/pos as appropriate args for move_resize */
-      if (!window->maximized_horizontally)
-        {
-          window->saved_rect.x      = frame_rect.x;
-          window->saved_rect.width  = frame_rect.width;
-        }
-      if (!window->maximized_vertically)
-        {
-          window->saved_rect.y      = frame_rect.y;
-          window->saved_rect.height = frame_rect.height;
-        }
-    }
+  META_WINDOW_GET_CLASS (window)->save_rect (window);
 }
 
-void
-meta_window_maximize_internal (MetaWindow        *window,
-                               MetaMaximizeFlags  directions,
-                               MtkRectangle      *saved_rect)
+static void
+set_maximize_state (MetaWindow         *window,
+                    MetaMaximizeFlags   directions,
+                    const MtkRectangle *saved_rect)
 {
   /* At least one of the two directions ought to be set */
   gboolean maximize_horizontally, maximize_vertically;
+  gboolean was_maximized_horizontally, was_maximized_vertically;
+
+  reset_pending_auto_maximize (window);
+
   maximize_horizontally = directions & META_MAXIMIZE_HORIZONTAL;
-  maximize_vertically   = directions & META_MAXIMIZE_VERTICAL;
+  maximize_vertically = directions & META_MAXIMIZE_VERTICAL;
+
   g_assert (maximize_horizontally || maximize_vertically);
 
   meta_topic (META_DEBUG_WINDOW_OPS,
@@ -2813,6 +2861,11 @@ meta_window_maximize_internal (MetaWindow        *window,
                 maximize_horizontally ? " horizontally" :
                   maximize_vertically ? " vertically" : "BUGGGGG");
 
+  was_maximized_horizontally =
+    meta_window_config_is_maximized_horizontally (window->config);
+  was_maximized_vertically =
+    meta_window_config_is_maximized_vertically (window->config);
+
   if (saved_rect != NULL)
     window->saved_rect = *saved_rect;
   else
@@ -2821,10 +2874,10 @@ meta_window_maximize_internal (MetaWindow        *window,
   if (maximize_horizontally && maximize_vertically)
     window->saved_maximize = TRUE;
 
-  window->maximized_horizontally =
-    window->maximized_horizontally || maximize_horizontally;
-  window->maximized_vertically =
-    window->maximized_vertically   || maximize_vertically;
+  meta_window_config_set_maximized_directions (
+    window->config,
+    was_maximized_horizontally || maximize_horizontally,
+    was_maximized_vertically || maximize_vertically);
 
   /* Update the edge constraints */
   update_edge_constraints (window);
@@ -2841,12 +2894,14 @@ meta_window_maximize_internal (MetaWindow        *window,
   g_object_thaw_notify (G_OBJECT (window));
 }
 
-void
-meta_window_maximize (MetaWindow        *window,
-                      MetaMaximizeFlags  directions)
+static void
+maximize_window (MetaWindow       *window,
+                 MetaWindowConfig *config)
 {
+  MetaMaximizeFlags directions = meta_window_config_get_maximize_flags (config);
   MtkRectangle *saved_rect = NULL;
   gboolean maximize_horizontally, maximize_vertically;
+  gboolean was_maximized_horizontally, was_maximized_vertically;
 
   g_return_if_fail (META_IS_WINDOW (window));
   g_return_if_fail (!window->override_redirect);
@@ -2856,36 +2911,30 @@ meta_window_maximize (MetaWindow        *window,
   maximize_vertically   = directions & META_MAXIMIZE_VERTICAL;
   g_assert (maximize_horizontally || maximize_vertically);
 
+  was_maximized_horizontally =
+    meta_window_config_is_maximized_horizontally (window->config);
+  was_maximized_vertically =
+    meta_window_config_is_maximized_vertically (window->config);
+
   /* Only do something if the window isn't already maximized in the
    * given direction(s).
    */
-  if ((maximize_horizontally && !window->maximized_horizontally) ||
-      (maximize_vertically   && !window->maximized_vertically))
+  if ((maximize_horizontally && !was_maximized_horizontally) ||
+      (maximize_vertically   && !was_maximized_vertically))
     {
-      /* if the window hasn't been placed yet, we'll maximize it then
-       */
-      if (!window->placed)
-        {
-          window->maximize_horizontally_after_placement =
-            window->maximize_horizontally_after_placement ||
-            maximize_horizontally;
-          window->maximize_vertically_after_placement =
-            window->maximize_vertically_after_placement ||
-            maximize_vertically;
-          return;
-        }
+      MetaMoveResizeFlags flags;
 
-      if (window->tile_mode != META_TILE_NONE)
+      if (meta_window_config_get_tile_mode (window->config) != META_TILE_NONE)
         {
           saved_rect = &window->saved_rect;
 
-          window->maximized_vertically = FALSE;
-          window->tile_mode = META_TILE_NONE;
+          meta_window_config_set_maximized_directions (window->config,
+                                                       was_maximized_horizontally,
+                                                       FALSE);
+          meta_window_config_set_tile_mode (window->config, META_TILE_NONE);
         }
 
-      meta_window_maximize_internal (window,
-                                     directions,
-                                     saved_rect);
+      set_maximize_state (window, directions, saved_rect);
 
       MtkRectangle old_frame_rect, old_buffer_rect;
 
@@ -2896,17 +2945,85 @@ meta_window_maximize (MetaWindow        *window,
                                           META_SIZE_CHANGE_MAXIMIZE,
                                           &old_frame_rect, &old_buffer_rect);
 
-      meta_window_move_resize (window,
-                               (META_MOVE_RESIZE_MOVE_ACTION |
-                                META_MOVE_RESIZE_RESIZE_ACTION |
-                                META_MOVE_RESIZE_STATE_CHANGED |
-                                META_MOVE_RESIZE_CONSTRAIN),
-                               window->unconstrained_rect);
+      flags = (META_MOVE_RESIZE_MOVE_ACTION |
+               META_MOVE_RESIZE_RESIZE_ACTION |
+               META_MOVE_RESIZE_STATE_CHANGED |
+               META_MOVE_RESIZE_CONSTRAIN |
+               META_MOVE_RESIZE_RECT_INVALID);
+
+      meta_window_move_resize (window, flags, window->unconstrained_rect);
     }
 }
 
+void
+meta_window_set_maximize_flags (MetaWindow        *window,
+                                MetaMaximizeFlags  flags)
+{
+  g_autoptr (MetaWindowConfig) config = NULL;
+
+  g_return_if_fail (META_IS_WINDOW (window));
+
+  config = meta_window_config_new_from (window->config);
+  meta_window_config_set_maximize_flags (config, flags);
+
+  meta_window_process_config (window, config);
+}
+
+void
+meta_window_maximize (MetaWindow *window)
+{
+  g_return_if_fail (META_IS_WINDOW (window));
+  g_return_if_fail (!window->override_redirect);
+  g_return_if_fail (!window->unmanaging);
+
+  meta_window_set_maximize_flags (window, META_MAXIMIZE_BOTH);
+}
+
+static void
+reset_pending_auto_maximize (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  priv->auto_maximize.is_queued = FALSE;
+  g_clear_handle_id (&priv->auto_maximize.idle_handle_id, mtk_source_remove);
+}
+
+static void
+idle_auto_maximize_cb (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  priv->auto_maximize.idle_handle_id = 0;
+
+  meta_window_maximize (window);
+  meta_window_queue (window, META_QUEUE_CALC_SHOWING);
+}
+
+void
+meta_window_queue_auto_maximize (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  g_return_if_fail (window->showing_for_first_time);
+
+  if (priv->auto_maximize.is_queued ||
+      priv->auto_maximize.idle_handle_id)
+    return;
+
+  if (window->reparents_pending > 0)
+    {
+      priv->auto_maximize.is_queued = TRUE;
+      return;
+    }
+
+  priv->auto_maximize.idle_handle_id =
+    mtk_idle_add_once ((GSourceOnceFunc) idle_auto_maximize_cb, window);
+  mtk_source_set_name_by_id (priv->auto_maximize.idle_handle_id,
+                             "[mutter] idle_auto_maximize_cb");
+}
+
 /**
- * meta_window_get_maximized:
+ * meta_window_get_maximize_flags:
  * @window: a #MetaWindow
  *
  * Gets the current maximization state of the window, as combination
@@ -2915,10 +3032,16 @@ meta_window_maximize (MetaWindow        *window,
  * Return value: current maximization state
  */
 MetaMaximizeFlags
-meta_window_get_maximized (MetaWindow *window)
+meta_window_get_maximize_flags (MetaWindow *window)
 {
-  return ((window->maximized_horizontally ? META_MAXIMIZE_HORIZONTAL : 0) |
-          (window->maximized_vertically ? META_MAXIMIZE_VERTICAL : 0));
+  MetaMaximizeFlags flags = 0;
+
+  if (meta_window_config_is_maximized_horizontally (window->config))
+    flags |= META_MAXIMIZE_HORIZONTAL;
+  if (meta_window_config_is_maximized_vertically (window->config))
+    flags |= META_MAXIMIZE_VERTICAL;
+
+  return flags;
 }
 
 /**
@@ -2930,7 +3053,7 @@ meta_window_get_maximized (MetaWindow *window)
 gboolean
 meta_window_is_maximized (MetaWindow *window)
 {
-  return (window->maximized_horizontally && window->maximized_vertically);
+  return meta_window_config_is_maximized (window->config);
 }
 
 /**
@@ -3017,10 +3140,13 @@ meta_window_is_on_primary_monitor (MetaWindow *window)
 }
 
 static void
-meta_window_get_tile_fraction (MetaWindow   *window,
-                               MetaTileMode  tile_mode,
-                               double       *fraction)
+meta_window_get_tile_fraction_with_mode (MetaWindow       *window,
+                                         MetaWindowConfig *config,
+                                         MetaTileMode      tile_mode,
+                                         double           *fraction)
 {
+  double tile_hfraction =
+    meta_window_config_get_tile_hfraction (config);
   MetaWindow *tile_match;
 
   /* Make sure the tile match is up-to-date and matches the
@@ -3033,48 +3159,68 @@ meta_window_get_tile_fraction (MetaWindow   *window,
   else if (tile_mode == META_TILE_MAXIMIZED)
     *fraction = 1.;
   else if (tile_match)
-    *fraction = 1. - tile_match->tile_hfraction;
+    *fraction = 1. - meta_window_config_get_tile_hfraction (tile_match->config);
   else if (meta_window_is_tiled_side_by_side (window))
     {
-      if (window->tile_mode != tile_mode)
-        *fraction = 1. - window->tile_hfraction;
+      if (meta_window_config_get_tile_mode (window->config) != tile_mode)
+        *fraction = 1. - tile_hfraction;
       else
-        *fraction = window->tile_hfraction;
+        *fraction = tile_hfraction;
     }
   else
     *fraction = .5;
 }
 
 static void
+meta_window_get_tile_fraction (MetaWindow       *window,
+                               MetaWindowConfig *config,
+                               double           *fraction)
+{
+  MetaTileMode tile_mode = meta_window_config_get_tile_mode (config);
+
+  meta_window_get_tile_fraction_with_mode (window, config, tile_mode, fraction);
+}
+
+void
 meta_window_update_tile_fraction (MetaWindow *window,
                                   int         new_w,
                                   int         new_h)
 {
-  MetaWindow *tile_match = window->tile_match;
+  MetaWindow *tile_match;
+  int tile_monitor_number;
   MtkRectangle work_area;
   MetaWindowDrag *window_drag;
 
   if (!meta_window_is_tiled_side_by_side (window))
     return;
 
+  tile_monitor_number =
+    meta_window_config_get_tile_monitor_number (window->config);
   meta_window_get_work_area_for_monitor (window,
-                                         window->tile_monitor_number,
+                                         tile_monitor_number,
                                          &work_area);
-  window->tile_hfraction = (double)new_w / work_area.width;
+  meta_window_config_set_tile_hfraction (window->config,
+                                         (double) new_w / work_area.width);
 
   window_drag =
     meta_compositor_get_current_window_drag (window->display->compositor);
 
+  tile_match = meta_window_config_get_tile_match (window->config);
   if (tile_match &&
       window_drag &&
       meta_window_drag_get_window (window_drag) == window)
-    meta_window_tile (tile_match, tile_match->tile_mode);
+    {
+      g_autoptr (MetaWindowConfig) tile_match_config = NULL;
+
+      tile_match_config = meta_window_config_new_from (tile_match->config);
+      meta_window_process_config (tile_match, tile_match_config);
+    }
 }
 
 static void
 update_edge_constraints (MetaWindow *window)
 {
-  switch (window->tile_mode)
+  switch (meta_window_config_get_tile_mode (window->config))
     {
     case META_TILE_NONE:
       window->edge_constraints.top = META_EDGE_CONSTRAINT_NONE;
@@ -3093,7 +3239,7 @@ update_edge_constraints (MetaWindow *window)
     case META_TILE_LEFT:
       window->edge_constraints.top = META_EDGE_CONSTRAINT_MONITOR;
 
-      if (window->tile_match)
+      if (meta_window_config_get_tile_match (window->config))
         window->edge_constraints.right = META_EDGE_CONSTRAINT_WINDOW;
       else
         window->edge_constraints.right = META_EDGE_CONSTRAINT_NONE;
@@ -3107,7 +3253,7 @@ update_edge_constraints (MetaWindow *window)
       window->edge_constraints.right = META_EDGE_CONSTRAINT_MONITOR;
       window->edge_constraints.bottom = META_EDGE_CONSTRAINT_MONITOR;
 
-      if (window->tile_match)
+      if (meta_window_config_get_tile_match (window->config))
         window->edge_constraints.left = META_EDGE_CONSTRAINT_WINDOW;
       else
         window->edge_constraints.left = META_EDGE_CONSTRAINT_NONE;
@@ -3115,13 +3261,13 @@ update_edge_constraints (MetaWindow *window)
     }
 
   /* h/vmaximize also modify the edge constraints */
-  if (window->maximized_vertically)
+  if (meta_window_config_is_maximized_vertically (window->config))
     {
       window->edge_constraints.top = META_EDGE_CONSTRAINT_MONITOR;
       window->edge_constraints.bottom = META_EDGE_CONSTRAINT_MONITOR;
     }
 
-  if (window->maximized_horizontally)
+  if (meta_window_config_is_maximized_horizontally (window->config))
     {
       window->edge_constraints.right = META_EDGE_CONSTRAINT_MONITOR;
       window->edge_constraints.left = META_EDGE_CONSTRAINT_MONITOR;
@@ -3131,79 +3277,77 @@ update_edge_constraints (MetaWindow *window)
 gboolean
 meta_window_is_tiled_side_by_side (MetaWindow *window)
 {
-  return window->maximized_vertically &&
-         !window->maximized_horizontally &&
-         window->tile_mode != META_TILE_NONE;
+  return meta_window_config_is_tiled_side_by_side (window->config);
 }
 
 gboolean
 meta_window_is_tiled_left (MetaWindow *window)
 {
-  return window->tile_mode == META_TILE_LEFT &&
+  return meta_window_config_get_tile_mode (window->config) == META_TILE_LEFT &&
          meta_window_is_tiled_side_by_side (window);
 }
 
 gboolean
 meta_window_is_tiled_right (MetaWindow *window)
 {
-  return window->tile_mode == META_TILE_RIGHT &&
+  return meta_window_config_get_tile_mode (window->config) == META_TILE_RIGHT &&
          meta_window_is_tiled_side_by_side (window);
 }
 
-void
-meta_window_untile (MetaWindow *window)
+static void
+tile_window (MetaWindow       *window,
+             MetaWindowConfig *config)
 {
-  g_return_if_fail (META_IS_WINDOW (window));
-
-  window->tile_monitor_number =
-    window->saved_maximize ? window->monitor->number
-                           : -1;
-  window->tile_mode =
-    window->saved_maximize ? META_TILE_MAXIMIZED
-                           : META_TILE_NONE;
-
-  if (window->saved_maximize)
-    meta_window_maximize (window, META_MAXIMIZE_BOTH);
-  else
-    meta_window_unmaximize (window, META_MAXIMIZE_BOTH);
-}
-
-void
-meta_window_tile (MetaWindow   *window,
-                  MetaTileMode  tile_mode)
-{
+  MetaTileMode tile_mode = meta_window_config_get_tile_mode (config);
+  const MtkRectangle *saved_rect = meta_window_config_get_saved_rect (config);
   MetaMaximizeFlags directions;
   MetaWindowDrag *window_drag;
+  MetaWindow *tile_match;
+  double old_tile_hfraction;
+  double new_tile_hfraction;
 
   g_return_if_fail (META_IS_WINDOW (window));
 
-  meta_window_get_tile_fraction (window, tile_mode, &window->tile_hfraction);
-  window->tile_mode = tile_mode;
+  meta_window_get_tile_fraction (window, config, &new_tile_hfraction);
+  old_tile_hfraction = meta_window_config_get_tile_hfraction (window->config);
+  meta_window_config_set_tile_hfraction (window->config, new_tile_hfraction);
 
-  /* Don't do anything if no tiling is requested */
-  if (window->tile_mode == META_TILE_NONE)
+  if (tile_mode == meta_window_config_get_tile_mode (window->config) &&
+      meta_window_config_get_tile_monitor_number (window->config) >= 0 &&
+      meta_window_config_get_tile_monitor_number (config) ==
+      meta_window_config_get_tile_monitor_number (window->config) &&
+      old_tile_hfraction == new_tile_hfraction)
+    return;
+
+  meta_window_config_set_tile_mode (window->config, tile_mode);
+
+  if (meta_window_config_get_tile_monitor_number (config) < 0)
     {
-      window->tile_monitor_number = -1;
-      return;
+      meta_window_config_set_tile_monitor_number (window->config,
+                                                  window->target_monitor->number);
     }
-  else if (window->tile_monitor_number < 0)
+  else
     {
-      window->tile_monitor_number = window->monitor->number;
+      int number;
+
+      number = meta_window_config_get_tile_monitor_number (window->config);
+      meta_window_set_target_monitor_from_number (window, number);
     }
 
-  if (window->tile_mode == META_TILE_MAXIMIZED)
+  if (tile_mode == META_TILE_MAXIMIZED)
     directions = META_MAXIMIZE_BOTH;
   else
     directions = META_MAXIMIZE_VERTICAL;
 
-  meta_window_maximize_internal (window, directions, NULL);
+  set_maximize_state (window, directions, saved_rect);
 
   window_drag =
     meta_compositor_get_current_window_drag (window->display->compositor);
 
-  if (!window->tile_match ||
+  tile_match = meta_window_config_get_tile_match (window->config);
+  if (!tile_match ||
       !window_drag ||
-      window->tile_match != meta_window_drag_get_window (window_drag))
+      tile_match != meta_window_drag_get_window (window_drag))
     {
       MtkRectangle old_frame_rect, old_buffer_rect;
 
@@ -3221,6 +3365,61 @@ meta_window_tile (MetaWindow   *window,
                             META_MOVE_RESIZE_STATE_CHANGED |
                             META_MOVE_RESIZE_CONSTRAIN),
                            window->unconstrained_rect);
+}
+
+static void
+untile_window (MetaWindow       *window,
+               MetaWindowConfig *config)
+{
+  meta_window_config_set_tile_monitor_number (window->config, -1);
+  meta_window_config_set_tile_mode (window->config, META_TILE_NONE);
+  apply_maximize_config (window, config);
+}
+
+static void
+apply_tile_config (MetaWindow       *window,
+                   MetaWindowConfig *config)
+{
+  if (meta_window_config_get_tile_mode (config) != META_TILE_NONE)
+    tile_window (window, config);
+  else
+    untile_window (window, config);
+}
+
+void
+meta_window_tile (MetaWindow   *window,
+                  MetaTileMode  tile_mode)
+{
+  g_autoptr (MetaWindowConfig) config = NULL;
+
+  g_return_if_fail (META_IS_WINDOW (window));
+
+  config = meta_window_config_new_from (window->config);
+  meta_window_config_set_tile_mode (config, tile_mode);
+
+  meta_window_process_config (window, config);
+}
+
+void
+meta_window_untile (MetaWindow *window)
+{
+  g_autoptr (MetaWindowConfig) config = NULL;
+  MetaTileMode tile_mode;
+
+  g_return_if_fail (META_IS_WINDOW (window));
+
+  config = meta_window_config_new_from (window->config);
+  tile_mode =
+    window->saved_maximize ? META_TILE_MAXIMIZED
+                           : META_TILE_NONE;
+  meta_window_config_set_tile_mode (config, tile_mode);
+
+  if (window->saved_maximize)
+    meta_window_config_set_maximize_flags (config, META_MAXIMIZE_BOTH);
+  else
+    meta_window_config_unset_maximize_flags (config, META_MAXIMIZE_BOTH);
+
+  meta_window_process_config (window, config);
 }
 
 void
@@ -3270,31 +3469,13 @@ unmaximize_window_before_freeing (MetaWindow        *window)
               "Unmaximizing %s just before freeing",
               window->desc);
 
-  window->maximized_horizontally = FALSE;
-  window->maximized_vertically = FALSE;
+  meta_window_config_set_maximized_directions (window->config, FALSE, FALSE);
 
   if (window->withdrawn)                /* See bug #137185 */
     {
-      meta_window_config_set_rect (window->config, window->saved_rect);
+      meta_window_config_update_rect (window->config, window->saved_rect);
       set_net_wm_state (window);
     }
-#ifdef HAVE_WAYLAND
-  else if (!meta_is_wayland_compositor ())
-    {
-      /* Do NOT update net_wm_state: this screen is closing,
-       * it likely will be managed by another window manager
-       * that will need the current _NET_WM_STATE atoms.
-       * Moreover, it will need to know the unmaximized geometry,
-       * therefore move_resize the window to saved_rect here
-       * before closing it. */
-      meta_window_move_resize_frame (window,
-                                     FALSE,
-                                     window->saved_rect.x,
-                                     window->saved_rect.y,
-                                     window->saved_rect.width,
-                                     window->saved_rect.height);
-    }
-#endif
 }
 
 void
@@ -3306,14 +3487,20 @@ meta_window_maybe_apply_size_hints (MetaWindow   *window,
   meta_window_client_rect_to_frame_rect (window, target_rect, target_rect);
 }
 
-void
-meta_window_unmaximize (MetaWindow        *window,
-                        MetaMaximizeFlags  directions)
+static void
+unmaximize_window (MetaWindow       *window,
+                   MetaWindowConfig *config)
 {
+  MetaMaximizeFlags new_flags =
+    meta_window_config_get_maximize_flags (config);
+  MetaMaximizeFlags directions = META_MAXIMIZE_NONE;
   gboolean unmaximize_horizontally, unmaximize_vertically;
+  gboolean was_maximized_horizontally, was_maximized_vertically;
 
   g_return_if_fail (META_IS_WINDOW (window));
   g_return_if_fail (!window->override_redirect);
+
+  directions = ~new_flags & META_MAXIMIZE_BOTH;
 
   /* At least one of the two directions ought to be set */
   unmaximize_horizontally = directions & META_MAXIMIZE_HORIZONTAL;
@@ -3323,24 +3510,36 @@ meta_window_unmaximize (MetaWindow        *window,
   if (unmaximize_horizontally && unmaximize_vertically)
     window->saved_maximize = FALSE;
 
+  was_maximized_horizontally =
+    meta_window_config_is_maximized_horizontally (window->config);
+  was_maximized_vertically =
+    meta_window_config_is_maximized_vertically (window->config);
+
   /* Only do something if the window isn't already maximized in the
    * given direction(s).
    */
-  if ((unmaximize_horizontally && window->maximized_horizontally) ||
-      (unmaximize_vertically   && window->maximized_vertically))
+  if ((unmaximize_horizontally && was_maximized_horizontally) ||
+      (unmaximize_vertically && was_maximized_vertically))
     {
-      MtkRectangle *desired_rect;
+      MtkRectangle desired_rect;
+      gboolean has_desired_rect = FALSE;
       MtkRectangle target_rect;
       MtkRectangle work_area;
       MtkRectangle old_frame_rect, old_buffer_rect;
       gboolean has_target_size;
+      MetaPlaceFlag place_flags = META_PLACE_FLAG_NONE;
+      MetaMoveResizeFlags flags = (META_MOVE_RESIZE_RESIZE_ACTION |
+                                   META_MOVE_RESIZE_STATE_CHANGED |
+                                   META_MOVE_RESIZE_UNMAXIMIZE);
+
+      reset_pending_auto_maximize (window);
 
       meta_window_get_work_area_current_monitor (window, &work_area);
       meta_window_get_frame_rect (window, &old_frame_rect);
       meta_window_get_buffer_rect (window, &old_buffer_rect);
 
       if (unmaximize_vertically)
-        window->tile_mode = META_TILE_NONE;
+        meta_window_config_set_tile_mode (window->config, META_TILE_NONE);
 
       meta_topic (META_DEBUG_WINDOW_OPS,
                   "Unmaximizing %s%s",
@@ -3349,10 +3548,10 @@ meta_window_unmaximize (MetaWindow        *window,
                     unmaximize_horizontally ? " horizontally" :
                       unmaximize_vertically ? " vertically" : "BUGGGGG");
 
-      window->maximized_horizontally =
-        window->maximized_horizontally && !unmaximize_horizontally;
-      window->maximized_vertically =
-        window->maximized_vertically   && !unmaximize_vertically;
+      meta_window_config_set_maximized_directions (
+        window->config,
+        was_maximized_horizontally && !unmaximize_horizontally,
+        was_maximized_vertically && !unmaximize_vertically);
 
       /* Update the edge constraints */
       update_edge_constraints (window);
@@ -3363,56 +3562,75 @@ meta_window_unmaximize (MetaWindow        *window,
        */
       meta_window_frame_size_changed (window);
 
-      desired_rect = &window->saved_rect;
+      if (!window->placed &&
+          !mtk_rectangle_is_empty (&window->unconstrained_rect))
+        {
+          place_flags |= META_PLACE_FLAG_CALCULATE;
+          flags |= META_MOVE_RESIZE_CONSTRAIN;
 
-      /* Unmaximize to the saved_rect position in the direction(s)
-       * being unmaximized.
-       */
-      target_rect = old_frame_rect;
+          if (!window->unconstrained_rect_valid)
+            flags |= META_MOVE_RESIZE_RECT_INVALID;
+
+          target_rect = window->unconstrained_rect;
+        }
+      else
+        {
+          desired_rect = window->saved_rect;
+          has_desired_rect = TRUE;
+
+          /* Unmaximize to the saved_rect position in the direction(s)
+           * being unmaximized.
+           */
+          target_rect = old_frame_rect;
+        }
 
       /* Avoid unmaximizing to "almost maximized" size when the previous size
        * is greater then 80% of the work area use MAX_UNMAXIMIZED_WINDOW_AREA of
        * the work area as upper limit while maintaining the aspect ratio.
        */
       if (unmaximize_horizontally && unmaximize_vertically &&
-          desired_rect->width * desired_rect->height >
+          has_desired_rect &&
+          desired_rect.width * desired_rect.height >
           work_area.width * work_area.height * MAX_UNMAXIMIZED_WINDOW_AREA)
         {
-          if (desired_rect->width > desired_rect->height)
+          if (desired_rect.width > desired_rect.height)
             {
               float aspect;
 
-              aspect = (float) desired_rect->height / (float) desired_rect->width;
-              desired_rect->width =
+              aspect = (float) desired_rect.height / (float) desired_rect.width;
+              desired_rect.width =
                 (int) MAX (work_area.width * sqrt (MAX_UNMAXIMIZED_WINDOW_AREA),
                            window->size_hints.min_width);
-              desired_rect->height =
-                (int) MAX (desired_rect->width * aspect,
+              desired_rect.height =
+                (int) MAX (desired_rect.width * aspect,
                            window->size_hints.min_height);
             }
           else
             {
               float aspect;
 
-              aspect = (float) desired_rect->width / (float) desired_rect->height;
-              desired_rect->height =
+              aspect = (float) desired_rect.width / (float) desired_rect.height;
+              desired_rect.height =
                 (int) MAX (work_area.height * sqrt (MAX_UNMAXIMIZED_WINDOW_AREA),
                            window->size_hints.min_height);
-              desired_rect->width =
-                (int) MAX (desired_rect->height * aspect,
+              desired_rect.width =
+                (int) MAX (desired_rect.height * aspect,
                            window->size_hints.min_width);
             }
         }
 
-      if (unmaximize_horizontally)
+      if (has_desired_rect)
         {
-          target_rect.x     = desired_rect->x;
-          target_rect.width = desired_rect->width;
-        }
-      if (unmaximize_vertically)
-        {
-          target_rect.y      = desired_rect->y;
-          target_rect.height = desired_rect->height;
+          if (unmaximize_horizontally)
+            {
+              target_rect.x = desired_rect.x;
+              target_rect.width = desired_rect.width;
+            }
+          if (unmaximize_vertically)
+            {
+              target_rect.y = desired_rect.y;
+              target_rect.height = desired_rect.height;
+            }
         }
 
       /* Window's size hints may have changed while maximized, making
@@ -3421,18 +3639,29 @@ meta_window_unmaximize (MetaWindow        *window,
        */
       has_target_size = (target_rect.width > 0 && target_rect.height > 0);
       if (has_target_size)
-        meta_window_maybe_apply_size_hints (window, &target_rect);
+        {
+          meta_window_maybe_apply_size_hints (window, &target_rect);
+          flags |= META_MOVE_RESIZE_MOVE_ACTION;
+        }
+
+      /* Unmaximizing a fullscreen window should keep the size fullscreen */
+      if (meta_window_is_fullscreen (window))
+        {
+          flags |= META_MOVE_RESIZE_CONSTRAIN;
+
+          /* When the fullscreen window gets restored, use the target_rect
+           * instead of the rect after maximization */
+          if (has_target_size)
+            window->saved_rect_fullscreen = target_rect;
+        }
 
       meta_compositor_size_change_window (window->display->compositor, window,
                                           META_SIZE_CHANGE_UNMAXIMIZE,
                                           &old_frame_rect, &old_buffer_rect);
 
-      meta_window_move_resize (window,
-                               (META_MOVE_RESIZE_MOVE_ACTION |
-                                META_MOVE_RESIZE_RESIZE_ACTION |
-                                META_MOVE_RESIZE_STATE_CHANGED |
-                                META_MOVE_RESIZE_UNMAXIMIZE),
-                               target_rect);
+      meta_window_move_resize_internal (window, flags, place_flags,
+                                        target_rect,
+                                        NULL);
 
       meta_window_recalc_features (window);
       set_net_wm_state (window);
@@ -3444,6 +3673,44 @@ meta_window_unmaximize (MetaWindow        *window,
   g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_MAXIMIZED_HORIZONTALLY]);
   g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_MAXIMIZED_VERTICALLY]);
   g_object_thaw_notify (G_OBJECT (window));
+}
+
+void
+meta_window_set_unmaximize_flags (MetaWindow        *window,
+                                  MetaMaximizeFlags  flags)
+{
+  g_autoptr (MetaWindowConfig) config = NULL;
+
+  g_return_if_fail (META_IS_WINDOW (window));
+
+  config = meta_window_config_new_from (window->config);
+  meta_window_config_unset_maximize_flags (config, flags);
+
+  meta_window_process_config (window, config);
+}
+
+void
+meta_window_unmaximize (MetaWindow *window)
+{
+  g_return_if_fail (META_IS_WINDOW (window));
+  g_return_if_fail (!window->override_redirect);
+
+  meta_window_set_unmaximize_flags (window, META_MAXIMIZE_BOTH);
+}
+
+static void
+apply_maximize_config (MetaWindow       *window,
+                       MetaWindowConfig *config)
+{
+  MetaMaximizeFlags old_flags =
+    meta_window_config_get_maximize_flags (window->config);
+  MetaMaximizeFlags new_flags =
+    meta_window_config_get_maximize_flags (config);
+
+  if ((old_flags & ~new_flags) != META_MAXIMIZE_NONE)
+    unmaximize_window (window, config);
+  if ((new_flags & ~old_flags) != META_MAXIMIZE_NONE)
+    maximize_window (window, config);
 }
 
 void
@@ -3479,8 +3746,8 @@ meta_window_set_above (MetaWindow *window,
   g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_ABOVE]);
 }
 
-void
-meta_window_make_fullscreen_internal (MetaWindow  *window)
+static void
+set_fullscreen_state (MetaWindow  *window)
 {
   if (!meta_window_is_fullscreen (window))
     {
@@ -3506,15 +3773,18 @@ meta_window_make_fullscreen_internal (MetaWindow  *window)
     }
 }
 
-void
-meta_window_make_fullscreen (MetaWindow  *window)
+static void
+fullscreen_window (MetaWindow       *window,
+                   MetaWindowConfig *config)
 {
+  g_return_if_fail (meta_window_config_get_is_fullscreen (config));
   g_return_if_fail (META_IS_WINDOW (window));
   g_return_if_fail (!window->override_redirect);
 
   if (!meta_window_is_fullscreen (window))
     {
       MtkRectangle old_frame_rect, old_buffer_rect;
+      MetaMoveResizeFlags flags;
 
       meta_window_get_frame_rect (window, &old_frame_rect);
       meta_window_get_buffer_rect (window, &old_buffer_rect);
@@ -3523,19 +3793,22 @@ meta_window_make_fullscreen (MetaWindow  *window)
                                           window, META_SIZE_CHANGE_FULLSCREEN,
                                           &old_frame_rect, &old_buffer_rect);
 
-      meta_window_make_fullscreen_internal (window);
-      meta_window_move_resize (window,
-                               (META_MOVE_RESIZE_MOVE_ACTION |
-                                META_MOVE_RESIZE_RESIZE_ACTION |
-                                META_MOVE_RESIZE_STATE_CHANGED |
-                                META_MOVE_RESIZE_CONSTRAIN),
-                               window->unconstrained_rect);
+      set_fullscreen_state (window);
+
+      flags = (META_MOVE_RESIZE_MOVE_ACTION |
+               META_MOVE_RESIZE_RESIZE_ACTION |
+               META_MOVE_RESIZE_STATE_CHANGED |
+               META_MOVE_RESIZE_CONSTRAIN |
+               META_MOVE_RESIZE_RECT_INVALID);
+      meta_window_move_resize (window, flags, window->unconstrained_rect);
     }
 }
 
-void
-meta_window_unmake_fullscreen (MetaWindow  *window)
+static void
+unfullscreen_window (MetaWindow       *window,
+                     MetaWindowConfig *config)
 {
+  g_return_if_fail (!meta_window_config_get_is_fullscreen (config));
   g_return_if_fail (META_IS_WINDOW (window));
   g_return_if_fail (!window->override_redirect);
 
@@ -3543,12 +3816,31 @@ meta_window_unmake_fullscreen (MetaWindow  *window)
     {
       MtkRectangle old_frame_rect, old_buffer_rect, target_rect;
       gboolean has_target_size;
+      MetaPlaceFlag place_flags = META_PLACE_FLAG_NONE;
+      MetaMoveResizeFlags flags = (META_MOVE_RESIZE_RESIZE_ACTION |
+                                   META_MOVE_RESIZE_STATE_CHANGED |
+                                   META_MOVE_RESIZE_UNFULLSCREEN);
 
       meta_topic (META_DEBUG_WINDOW_OPS,
                   "Unfullscreening %s", window->desc);
 
       meta_window_config_set_is_fullscreen (window->config, FALSE);
-      target_rect = window->saved_rect_fullscreen;
+
+
+      if (!window->placed &&
+          !mtk_rectangle_is_empty (&window->unconstrained_rect))
+        {
+          place_flags |= META_PLACE_FLAG_CALCULATE;
+          flags |= META_MOVE_RESIZE_CONSTRAIN;
+          if (!window->unconstrained_rect_valid)
+            flags |= META_MOVE_RESIZE_RECT_INVALID;
+
+          target_rect = window->unconstrained_rect;
+        }
+      else
+        {
+          target_rect = window->saved_rect_fullscreen;
+        }
 
       meta_window_frame_size_changed (window);
       meta_window_get_frame_rect (window, &old_frame_rect);
@@ -3560,7 +3852,10 @@ meta_window_unmake_fullscreen (MetaWindow  *window)
        */
       has_target_size = (target_rect.width > 0 && target_rect.height > 0);
       if (has_target_size)
-        meta_window_maybe_apply_size_hints (window, &target_rect);
+        {
+          meta_window_maybe_apply_size_hints (window, &target_rect);
+          flags |= META_MOVE_RESIZE_MOVE_ACTION;
+        }
 
       /* Need to update window->has_resize_func before we move_resize()
        */
@@ -3571,17 +3866,24 @@ meta_window_unmake_fullscreen (MetaWindow  *window)
                                           window, META_SIZE_CHANGE_UNFULLSCREEN,
                                           &old_frame_rect, &old_buffer_rect);
 
-      meta_window_move_resize (window,
-                               (META_MOVE_RESIZE_MOVE_ACTION |
-                                META_MOVE_RESIZE_RESIZE_ACTION |
-                                META_MOVE_RESIZE_STATE_CHANGED |
-                                META_MOVE_RESIZE_UNFULLSCREEN),
-                               target_rect);
+      meta_window_move_resize_internal (window, flags, place_flags,
+                                        target_rect,
+                                        NULL);
 
       meta_display_queue_check_fullscreen (window->display);
 
       g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_FULLSCREEN]);
     }
+}
+
+static void
+apply_fullscreen_config (MetaWindow       *window,
+                         MetaWindowConfig *config)
+{
+  if (meta_window_config_get_is_fullscreen (config))
+    fullscreen_window (window, config);
+  else
+    unfullscreen_window (window, config);
 }
 
 static void
@@ -3725,6 +4027,8 @@ meta_window_activate_full (MetaWindow     *window,
     meta_window_focus (window, timestamp);
   else
     meta_workspace_activate_with_focus (window->workspace, window, timestamp);
+
+  meta_display_maybe_update_sticky_mouse_focus (window->display);
 
   meta_window_check_alive (window, timestamp);
 }
@@ -3892,11 +4196,13 @@ meta_window_find_monitor_from_id (MetaWindow *window)
 void
 meta_window_update_for_monitors_changed (MetaWindow *window)
 {
+#ifndef G_DISABLE_ASSERT
   MetaContext *context = meta_display_get_context (window->display);
   MetaBackend *backend = meta_context_get_backend (context);
   MetaMonitorManager *monitor_manager =
     meta_backend_get_monitor_manager (backend);
-  const MetaLogicalMonitor *old, *new;
+#endif
+  MetaLogicalMonitor *old, *new;
 
   if (meta_window_has_fullscreen_monitors (window))
     meta_window_clear_fullscreen_monitors (window);
@@ -3905,19 +4211,27 @@ meta_window_update_for_monitors_changed (MetaWindow *window)
     {
       meta_window_update_monitor (window,
                                   META_WINDOW_UPDATE_MONITOR_FLAGS_FORCE);
+      g_set_object (&window->target_monitor, window->monitor);
       goto out;
     }
 
   old = window->monitor;
   new = meta_window_find_monitor_from_id (window);
 
-  if (window->tile_mode != META_TILE_NONE)
+  if (meta_window_config_get_tile_mode (window->config) != META_TILE_NONE)
     {
+      int new_monitor_number;
+
       if (new)
-        window->tile_monitor_number = new->number;
+        new_monitor_number = new->number;
       else
-        window->tile_monitor_number = -1;
+        new_monitor_number = -1;
+
+      meta_window_config_set_tile_monitor_number (window->config,
+                                                  new_monitor_number);
     }
+
+  g_set_object (&window->target_monitor, new);
 
   if (new && old)
     {
@@ -3950,10 +4264,11 @@ meta_window_update_monitor (MetaWindow                   *window,
                             MetaWindowUpdateMonitorFlags  flags)
 {
   MetaWorkspaceManager *workspace_manager = window->display->workspace_manager;
-  const MetaLogicalMonitor *old, *old_highest_scale;
+  g_autoptr (MetaLogicalMonitor) old = NULL;
+  MetaLogicalMonitor *new_highest_scale_monitor;
   int frame_width, frame_height;
 
-  old = window->monitor;
+  g_set_object (&old, window->monitor);
   META_WINDOW_GET_CLASS (window)->update_main_monitor (window, flags);
   if (old != window->monitor)
     {
@@ -3983,22 +4298,22 @@ meta_window_update_monitor (MetaWindow                   *window,
       meta_display_queue_check_fullscreen (window->display);
     }
 
-  old_highest_scale = window->highest_scale_monitor;
   meta_window_config_get_size (window->config, &frame_width, &frame_height);
 
-  window->highest_scale_monitor = frame_width > 0 && frame_height > 0
+  new_highest_scale_monitor = frame_width > 0 && frame_height > 0
     ? meta_window_find_highest_scale_monitor_from_frame_rect (window)
     : window->monitor;
 
-  if (old_highest_scale != window->highest_scale_monitor)
+  if (g_set_object (&window->highest_scale_monitor, new_highest_scale_monitor))
     g_signal_emit (window, window_signals[HIGHEST_SCALE_MONITOR_CHANGED], 0);
 }
 
-static void
+void
 meta_window_move_resize_internal (MetaWindow          *window,
                                   MetaMoveResizeFlags  flags,
                                   MetaPlaceFlag        place_flags,
-                                  MtkRectangle         frame_rect)
+                                  MtkRectangle         frame_rect,
+                                  MtkRectangle        *result_rect)
 {
   /* The rectangle here that's passed in *always* in "frame rect"
    * coordinates. That means the position of the frame's visible bounds,
@@ -4019,6 +4334,10 @@ meta_window_move_resize_internal (MetaWindow          *window,
    * to the client.
    */
 
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+  MetaBackend *backend = backend_from_window (window);
+  MetaMonitorManager *monitor_manager =
+    meta_backend_get_monitor_manager (backend);
   MetaWorkspaceManager *workspace_manager = window->display->workspace_manager;
   gboolean did_placement;
   MtkRectangle unconstrained_rect;
@@ -4029,10 +4348,13 @@ meta_window_move_resize_internal (MetaWindow          *window,
   int rel_y = 0;
   MetaMoveResizeResultFlags result = 0;
   gboolean moved_or_resized = FALSE;
+  MetaLogicalMonitor *old_monitor;
   MetaWindowUpdateMonitorFlags update_monitor_flags;
   MetaGravity gravity;
 
   g_return_if_fail (!window->override_redirect);
+
+  g_warn_if_fail (priv->is_ready);
 
   /* The action has to be a move, a resize or the wayland client
    * acking our choice of size.
@@ -4041,12 +4363,13 @@ meta_window_move_resize_internal (MetaWindow          *window,
                      META_MOVE_RESIZE_RESIZE_ACTION |
                      META_MOVE_RESIZE_WAYLAND_FINISH_MOVE_RESIZE));
 
-  did_placement = !window->placed && window->calc_placement;
+  did_placement = !window->placed && (place_flags & META_PLACE_FLAG_CALCULATE);
 
   gravity = meta_window_get_gravity (window);
 
-  /* We don't need it in the idle queue anymore. */
-  meta_window_unqueue (window, META_QUEUE_MOVE_RESIZE);
+  if (!(flags & META_MOVE_RESIZE_WAYLAND_FINISH_MOVE_RESIZE))
+    meta_window_unqueue (window, META_QUEUE_MOVE_RESIZE);
+
   rect = meta_window_config_get_rect (window->config);
 
   if ((flags & META_MOVE_RESIZE_RESIZE_ACTION) && (flags & META_MOVE_RESIZE_MOVE_ACTION))
@@ -4111,13 +4434,37 @@ meta_window_move_resize_internal (MetaWindow          *window,
     }
 
   /* If we did placement, then we need to save the position that the window
-   * was placed at to make sure that meta_window_update_layout() places the
+   * was placed at to make sure that meta_window_idle_move_resize() places the
    * window correctly.
+   *
+   * If we constrained an unplaced window, we also need to move any non-empty
+   * unconstrained rect, so that the eventual placement happens on the same
+   * monitor as where it was constrained.
    */
   if (did_placement)
     {
       unconstrained_rect.x = constrained_rect.x;
       unconstrained_rect.y = constrained_rect.y;
+    }
+  else if (!window->placed &&
+           !mtk_rectangle_is_empty (&unconstrained_rect) &&
+           !meta_window_config_is_floating (window->config))
+    {
+      MetaLogicalMonitor *from;
+      MetaLogicalMonitor *to;
+
+      from =
+        meta_monitor_manager_get_logical_monitor_from_rect (monitor_manager,
+                                                            &unconstrained_rect);
+      to =
+        meta_monitor_manager_get_logical_monitor_from_rect (monitor_manager,
+                                                            &constrained_rect);
+      if (to && from != to)
+        {
+          move_rect_between_rects (&unconstrained_rect,
+                                   from ? &from->rect : NULL,
+                                   &to->rect);
+        }
     }
 
   /* Do the protocol-specific move/resize logic */
@@ -4131,22 +4478,51 @@ meta_window_move_resize_internal (MetaWindow          *window,
 
   if (result & META_MOVE_RESIZE_RESULT_MOVED)
     {
+      if (meta_is_topic_enabled (META_DEBUG_WINDOW_STATE))
+        {
+          MtkRectangle new_rect;
+
+          new_rect = meta_window_config_get_rect (window->config);
+          meta_topic (META_DEBUG_WINDOW_STATE,
+                      "Moved window %s moved: "
+                      "frame position=%d, %d, "
+                      "buffer position=%d, %d",
+                      window->desc,
+                      new_rect.x, new_rect.y,
+                      window->buffer_rect.x,
+                      window->buffer_rect.y);
+        }
+
       moved_or_resized = TRUE;
       g_signal_emit (window, window_signals[POSITION_CHANGED], 0);
     }
 
   if (result & META_MOVE_RESIZE_RESULT_RESIZED)
     {
+      if (meta_is_topic_enabled (META_DEBUG_WINDOW_STATE))
+        {
+          MtkRectangle new_rect;
+
+          new_rect = meta_window_config_get_rect (window->config);
+          meta_topic (META_DEBUG_WINDOW_STATE,
+                      "Moved window %s resized: "
+                      "frame size=%dx%d, "
+                      "buffer size=%dx%d",
+                      window->desc,
+                      new_rect.width, new_rect.height,
+                      window->buffer_rect.width,
+                      window->buffer_rect.height);
+        }
+
       moved_or_resized = TRUE;
       g_signal_emit (window, window_signals[SIZE_CHANGED], 0);
     }
 
-  /* Only update the stored size when requested but not when a
-   * (potentially outdated) request completes */
-  if (!(flags & META_MOVE_RESIZE_WAYLAND_FINISH_MOVE_RESIZE) ||
-      flags & META_MOVE_RESIZE_WAYLAND_CLIENT_RESIZE)
+  if (result & META_MOVE_RESIZE_RESULT_UPDATE_UNCONSTRAINED ||
+      did_placement)
     {
       window->unconstrained_rect = unconstrained_rect;
+      window->unconstrained_rect_valid = TRUE;
     }
 
   if ((moved_or_resized ||
@@ -4165,12 +4541,13 @@ meta_window_move_resize_internal (MetaWindow          *window,
   if (flags & META_MOVE_RESIZE_FORCE_UPDATE_MONITOR)
     update_monitor_flags |= META_WINDOW_UPDATE_MONITOR_FLAGS_FORCE;
 
+  old_monitor = window->monitor;
   if (window->monitor)
     {
-      const MetaLogicalMonitorId *old_id;
+      g_autoptr (MetaLogicalMonitorId) old_id = NULL;
       const MetaLogicalMonitorId *new_id;
 
-      old_id = meta_logical_monitor_get_id (window->monitor);
+      old_id = meta_logical_monitor_dup_id (window->monitor);
       meta_window_update_monitor (window, update_monitor_flags);
       new_id = meta_logical_monitor_get_id (window->monitor);
 
@@ -4188,18 +4565,16 @@ meta_window_move_resize_internal (MetaWindow          *window,
       meta_window_update_monitor (window, update_monitor_flags);
     }
 
+  if (old_monitor != window->monitor)
+    meta_window_set_target_monitor (window, window->monitor);
+
   meta_window_foreach_transient (window, maybe_move_attached_window, NULL);
 
   meta_stack_update_window_tile_matches (window->display->stack,
                                          workspace_manager->active_workspace);
 
-  /* This is a workaround for #1627. We still don't have any tests that can
-   * reproduce this issue reliably and this is not a proper fix! */
-  if (flags & META_MOVE_RESIZE_WAYLAND_FINISH_MOVE_RESIZE &&
-      (result & META_MOVE_RESIZE_RESULT_MOVED ||
-       result & META_MOVE_RESIZE_RESULT_RESIZED) &&
-      (window->maximized_horizontally || window->maximized_vertically))
-    meta_window_queue (window, META_QUEUE_MOVE_RESIZE);
+  if (result_rect)
+    *result_rect = constrained_rect;
 }
 
 void
@@ -4210,7 +4585,8 @@ meta_window_move_resize (MetaWindow          *window,
   meta_window_move_resize_internal (window,
                                     flags,
                                     META_PLACE_FLAG_NONE,
-                                    rect);
+                                    rect,
+                                    NULL);
 }
 
 /**
@@ -4244,12 +4620,11 @@ meta_window_move_frame (MetaWindow *window,
 }
 
 static void
-meta_window_move_between_rects (MetaWindow          *window,
-                                MetaMoveResizeFlags  move_resize_flags,
-                                const MtkRectangle  *old_area,
-                                const MtkRectangle  *new_area)
+move_rect_between_rects (MtkRectangle       *rect,
+                         const MtkRectangle *old_area,
+                         const MtkRectangle *new_area)
 {
-  double rel_x, rel_y;
+  float rel_x, rel_y;
   int new_x, new_y;
 
   if (!old_area)
@@ -4257,43 +4632,52 @@ meta_window_move_between_rects (MetaWindow          *window,
       new_x = new_area->x;
       new_y = new_area->y;
     }
-  else if (mtk_rectangle_contains_rect (old_area, &window->unconstrained_rect) &&
-           old_area->width > window->unconstrained_rect.width &&
-           old_area->height > window->unconstrained_rect.height &&
-           new_area->width >= window->unconstrained_rect.width &&
-           new_area->height >= window->unconstrained_rect.height)
+  else if (mtk_rectangle_contains_rect (old_area, rect) &&
+           old_area->width > rect->width &&
+           old_area->height > rect->height &&
+           new_area->width >= rect->width &&
+           new_area->height >= rect->height)
     {
-      rel_x = (double)(window->unconstrained_rect.x - old_area->x) /
-              (old_area->width - window->unconstrained_rect.width);
-      rel_y = (double)(window->unconstrained_rect.y - old_area->y) /
-              (old_area->height - window->unconstrained_rect.height);
+      rel_x = ((float) (rect->x - old_area->x) /
+               (float) (old_area->width - rect->width));
+      rel_y = ((float) (rect->y - old_area->y) /
+               (float) (old_area->height - rect->height));
 
       g_warn_if_fail (rel_x >= 0.0 && rel_x <= 1.0 &&
                       rel_y >= 0.0 && rel_y <= 1.0);
 
       new_x = (int) (new_area->x +
-                     rel_x * (new_area->width - window->unconstrained_rect.width));
+                     rel_x * (new_area->width - rect->width));
       new_y = (int) (new_area->y +
-                     rel_y * (new_area->height - window->unconstrained_rect.height));
+                     rel_y * (new_area->height - rect->height));
     }
   else
     {
-      rel_x = (float)(window->unconstrained_rect.x - old_area->x +
-                      (window->unconstrained_rect.width / 2)) / old_area->width;
-      rel_y = (float)(window->unconstrained_rect.y - old_area->y +
-                      (window->unconstrained_rect.height / 2)) / old_area->height;
+      rel_x = (float) (rect->x - old_area->x +
+                       (rect->width / 2)) / old_area->width;
+      rel_y = (float) (rect->y - old_area->y +
+                       (rect->height / 2)) / old_area->height;
 
-      rel_x = CLAMP (rel_x, FLT_EPSILON, 1.0 - FLT_EPSILON);
-      rel_y = CLAMP (rel_y, FLT_EPSILON, 1.0 - FLT_EPSILON);
+      rel_x = CLAMP (rel_x, FLT_EPSILON, 1.0f - FLT_EPSILON);
+      rel_y = CLAMP (rel_y, FLT_EPSILON, 1.0f - FLT_EPSILON);
 
-      new_x = (int) (new_area->x - (window->unconstrained_rect.width / 2) +
+      new_x = (int) (new_area->x - (rect->width / 2) +
                      (rel_x * new_area->width));
-      new_y = (int) (new_area->y - (window->unconstrained_rect.height / 2) +
+      new_y = (int) (new_area->y - (rect->height / 2) +
                      (rel_y * new_area->height));
     }
 
-  window->unconstrained_rect.x = new_x;
-  window->unconstrained_rect.y = new_y;
+  rect->x = new_x;
+  rect->y = new_y;
+}
+
+static void
+meta_window_move_between_rects (MetaWindow          *window,
+                                MetaMoveResizeFlags  move_resize_flags,
+                                const MtkRectangle  *old_area,
+                                const MtkRectangle  *new_area)
+{
+  move_rect_between_rects (&window->unconstrained_rect, old_area, new_area);
 
   meta_window_move_resize (window,
                            (move_resize_flags |
@@ -4336,22 +4720,17 @@ meta_window_move_resize_frame (MetaWindow  *window,
   meta_window_move_resize (window, flags, rect);
 }
 
-/**
- * meta_window_move_to_monitor:
- * @window: a #MetaWindow
- * @monitor: desired monitor index
- *
- * Moves the window to the monitor with index @monitor, keeping
- * the relative position of the window's top left corner.
- */
 void
-meta_window_move_to_monitor (MetaWindow  *window,
-                             int          monitor)
+meta_window_move_to_monitor_internal (MetaWindow          *window,
+                                      MetaMoveResizeFlags  flags,
+                                      int                  monitor)
 {
   MtkRectangle old_area, new_area;
 
-  if (window->tile_mode != META_TILE_NONE)
-    window->tile_monitor_number = monitor;
+  meta_window_set_target_monitor_from_number (window, monitor);
+
+  if (meta_window_config_get_tile_mode (window->config) != META_TILE_NONE)
+    meta_window_config_set_tile_monitor_number (window->config, monitor);
 
   meta_window_get_work_area_for_monitor (window,
                                          window->monitor->number,
@@ -4360,11 +4739,9 @@ meta_window_move_to_monitor (MetaWindow  *window,
                                          monitor,
                                          &new_area);
 
-  if (window->unconstrained_rect.width == 0 ||
-      window->unconstrained_rect.height == 0 ||
-      !mtk_rectangle_overlap (&window->unconstrained_rect, &old_area))
+  if (meta_window_is_hidden (window))
     {
-      meta_window_move_between_rects (window, 0, NULL, &new_area);
+      meta_window_move_between_rects (window, flags, NULL, &new_area);
     }
   else
     {
@@ -4380,7 +4757,7 @@ meta_window_move_to_monitor (MetaWindow  *window,
                                           META_SIZE_CHANGE_MONITOR_MOVE,
                                           &old_frame_rect, &old_buffer_rect);
 
-      meta_window_move_between_rects (window, 0, &old_area, &new_area);
+      meta_window_move_between_rects (window, flags, &old_area, &new_area);
     }
 
   g_clear_pointer (&window->preferred_logical_monitor,
@@ -4392,89 +4769,61 @@ meta_window_move_to_monitor (MetaWindow  *window,
     meta_display_queue_check_fullscreen (window->display);
 }
 
-static void
-adjust_size_for_tile_match (MetaWindow *window,
-                            int        *new_w,
-                            int        *new_h)
+/**
+ * meta_window_move_to_monitor:
+ * @window: a #MetaWindow
+ * @monitor: desired monitor index
+ *
+ * Moves the window to the monitor with index @monitor, keeping
+ * the relative position of the window's top left corner.
+ */
+void
+meta_window_move_to_monitor (MetaWindow  *window,
+                             int          monitor)
 {
-  MtkRectangle work_area, rect;
-  MetaWindow *tile_match = window->tile_match;
+  meta_window_move_to_monitor_internal (window, 0, monitor);
+}
 
-  if (!meta_window_is_tiled_side_by_side (window) || !tile_match)
+void
+meta_window_idle_move_resize (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+  MetaBackend *backend = backend_from_window (window);
+  MetaMonitorManager *monitor_manager =
+    meta_backend_get_monitor_manager (backend);
+  MetaMoveResizeFlags flags;
+
+  meta_window_unqueue (window, META_QUEUE_MOVE_RESIZE);
+
+  if (meta_monitor_manager_is_headless (monitor_manager))
     return;
 
-  meta_window_get_work_area_for_monitor (window, window->tile_monitor_number,
-                                         &work_area);
+  if (!meta_window_is_ready (window))
+    return;
 
-  /* Make sure the resize does not break minimum sizes */
-  rect = work_area;
-  rect.width = *new_w;
-
-  meta_window_frame_rect_to_client_rect (window, &rect, &rect);
-  *new_w += MAX (0, window->size_hints.min_width - rect.width);
-
-  /* Make sure we're not resizing the tile match below its min width */
-  rect = work_area;
-  rect.width = work_area.width - *new_w;
-
-  meta_window_frame_rect_to_client_rect (tile_match, &rect, &rect);
-  *new_w -= MAX (0, tile_match->size_hints.min_width - rect.width);
-}
-
-void
-meta_window_resize_frame (MetaWindow *window,
-                          gboolean    user_op,
-                          int         w,
-                          int         h)
-{
-  MetaMoveResizeFlags flags;
-  MtkRectangle rect = { 0, };
-
-  rect.width = w;
-  rect.height = h;
-
-  if (user_op)
+  if (priv->pending_config)
     {
-      MetaWindowDrag *window_drag;
-
-      window_drag =
-        meta_compositor_get_current_window_drag (window->display->compositor);
-
-      /* When resizing in-tandem with a tile match, we need to respect
-       * its minimum width
-       */
-      if (window_drag &&
-          meta_window_drag_get_window (window_drag) == window)
-        adjust_size_for_tile_match (window, &w, &h);
-      meta_window_update_tile_fraction (window, w, h);
+      meta_window_process_config (window, priv->pending_config);
+      g_clear_object (&priv->pending_config);
+      return;
     }
 
-  flags = ((user_op ? META_MOVE_RESIZE_USER_ACTION : 0) |
+  if (!meta_window_is_showable (window))
+    return;
+
+  if (priv->auto_maximize.is_queued)
+    {
+      meta_window_maximize (window);
+      return;
+    }
+
+  flags = (META_MOVE_RESIZE_MOVE_ACTION |
            META_MOVE_RESIZE_RESIZE_ACTION |
            META_MOVE_RESIZE_CONSTRAIN);
-  meta_window_move_resize_internal (window,
-                                    flags,
-                                    META_PLACE_FLAG_NONE,
-                                    rect);
-}
-
-void
-meta_window_update_layout (MetaWindow *window)
-{
-  meta_window_move_resize_frame (window, FALSE,
-                                 window->unconstrained_rect.x,
-                                 window->unconstrained_rect.y,
-                                 window->unconstrained_rect.width,
-                                 window->unconstrained_rect.height);
-}
-
-gboolean
-meta_window_geometry_contains_rect (MetaWindow   *window,
-                                    MtkRectangle *rect)
-{
-  MtkRectangle frame_rect = meta_window_config_get_rect (window->config);
-
-  return mtk_rectangle_contains_rect (&frame_rect, rect);
+  if (!window->unconstrained_rect_valid ||
+      !meta_window_config_is_floating (window->config))
+    flags |= META_MOVE_RESIZE_RECT_INVALID;
+  meta_window_move_resize (window, flags, window->unconstrained_rect);
 }
 
 /**
@@ -4511,7 +4860,7 @@ meta_window_client_rect_to_frame_rect (MetaWindow   *window,
                                        MtkRectangle *client_rect,
                                        MtkRectangle *frame_rect)
 {
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   MetaFrameBorders borders;
 #endif
 
@@ -4524,7 +4873,7 @@ meta_window_client_rect_to_frame_rect (MetaWindow   *window,
    * constraints.c:get_size_limits() and not something that we provide
    * in other locations or document.
    */
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11 &&
       meta_window_x11_get_frame_borders (window, &borders))
     {
@@ -4563,7 +4912,7 @@ meta_window_frame_rect_to_client_rect (MetaWindow   *window,
                                        MtkRectangle *frame_rect,
                                        MtkRectangle *client_rect)
 {
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   MetaFrameBorders borders;
 #endif
 
@@ -4572,7 +4921,7 @@ meta_window_frame_rect_to_client_rect (MetaWindow   *window,
 
   *client_rect = *frame_rect;
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11 &&
       meta_window_x11_get_frame_borders (window, &borders))
     {
@@ -4624,7 +4973,7 @@ meta_window_get_client_area_rect (MetaWindow   *window,
                                   MtkRectangle *rect)
 {
   MetaFrameBorders borders = { 0, };
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
     meta_window_x11_get_frame_borders (window, &borders);
 #endif
@@ -4647,7 +4996,7 @@ meta_window_get_client_area_rect (MetaWindow   *window,
 const char*
 meta_window_get_startup_id (MetaWindow *window)
 {
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->startup_id == NULL && window->client_type == META_WINDOW_CLIENT_TYPE_X11)
     {
       MetaGroup *group;
@@ -4703,13 +5052,11 @@ get_modal_transient (MetaWindow *window)
 static gboolean
 meta_window_transient_can_focus (MetaWindow *window)
 {
-#ifdef HAVE_WAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_WAYLAND)
     {
       MetaWaylandSurface *surface = meta_window_get_wayland_surface (window);
       return meta_wayland_surface_get_buffer (surface) != NULL;
     }
-#endif
 
   return TRUE;
 }
@@ -5181,6 +5528,13 @@ meta_window_raise (MetaWindow  *window)
 
   g_return_if_fail (!window->override_redirect);
 
+  /* Flush pending visible state now.
+   * It is important that this runs before meta_stack_raise() because
+   * showing a window may overwrite its stacking order based on the
+   * stacking rules for newly shown windows.
+   */
+  meta_window_flush_calc_showing (window);
+
   ancestor = meta_window_find_root_ancestor (window);
 
   meta_topic (META_DEBUG_WINDOW_OPS,
@@ -5447,32 +5801,6 @@ meta_window_set_focused_internal (MetaWindow *window,
       if (window->override_redirect)
         return;
 
-      /* Ungrab click to focus button since the sync grab can interfere
-       * with some things you might do inside the focused window, by
-       * causing the client to get funky enter/leave events.
-       *
-       * The reason we usually have a passive grab on the window is
-       * so that we can intercept clicks and raise the window in
-       * response. For click-to-focus we don't need that since the
-       * focused window is already raised. When raise_on_click is
-       * FALSE we also don't need that since we don't do anything
-       * when the window is clicked.
-       *
-       * There is dicussion in bugs 102209, 115072, and 461577
-       */
-#ifdef HAVE_X11
-      if (meta_prefs_get_focus_mode () == G_DESKTOP_FOCUS_MODE_CLICK ||
-          !meta_prefs_get_raise_on_click ())
-        {
-          meta_x11_keybindings_ungrab_focus_window_button (&window->display->key_binding_manager,
-                                                           window);
-          /* Since we ungrab with XIAnyModifier above, all button
-             grabs go way so we need to re-grab the window buttons. */
-          meta_x11_keybindings_grab_window_buttons (&window->display->key_binding_manager,
-                                                    window);
-        }
-#endif
-
       g_signal_emit (window, window_signals[FOCUS], 0);
 
       if (!window->attached_focus_window)
@@ -5490,13 +5818,6 @@ meta_window_set_focused_internal (MetaWindow *window,
 
       if (!window->attached_focus_window)
         meta_window_update_appears_focused (window);
-
-      /* Re-grab for click to focus and raise-on-click, if necessary */
-#ifdef HAVE_X11
-      if (meta_prefs_get_focus_mode () == G_DESKTOP_FOCUS_MODE_CLICK ||
-          !meta_prefs_get_raise_on_click ())
-        meta_x11_keybindings_grab_focus_window_button (&window->display->key_binding_manager, window);
-#endif
     }
 }
 
@@ -5595,6 +5916,7 @@ static void
 meta_window_type_changed (MetaWindow *window)
 {
   gboolean old_decorated = window->decorated;
+  gboolean had_focus = meta_window_has_focus (window);
   GObject  *object = G_OBJECT (window);
 
   window->attached = meta_window_should_attach_to_parent (window);
@@ -5603,7 +5925,7 @@ meta_window_type_changed (MetaWindow *window)
   if (!window->override_redirect)
     set_net_wm_state (window);
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
     {
       /* Update frame */
@@ -5617,9 +5939,14 @@ meta_window_type_changed (MetaWindow *window)
   /* update stacking constraints */
   meta_window_update_layer (window);
 
-#ifdef HAVE_X11
-  meta_window_grab_keys (window);
-#endif
+  if (had_focus)
+    {
+      MetaWorkspace *workspace = meta_window_get_workspace (window);
+      guint32 timestamp = meta_display_get_current_time_roundtrip (window->display);
+
+      window->restore_focus_on_map = FALSE;
+      meta_workspace_focus_default_window (workspace, window, timestamp);
+    }
 
   g_object_freeze_notify (object);
 
@@ -5631,10 +5958,19 @@ meta_window_type_changed (MetaWindow *window)
   g_object_thaw_notify (object);
 }
 
+/**
+ * meta_window_set_type:
+ * @window: A #MetaWindow
+ * @type: The #MetaWindowType
+ *
+ * Set the window type
+ */
 void
 meta_window_set_type (MetaWindow     *window,
                       MetaWindowType  type)
 {
+  g_return_if_fail (META_IS_WINDOW (window));
+
   if (window->type == type)
     return;
 
@@ -5645,7 +5981,7 @@ meta_window_set_type (MetaWindow     *window,
 void
 meta_window_frame_size_changed (MetaWindow *window)
 {
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   MetaFrame *frame;
 
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
@@ -6025,7 +6361,8 @@ meta_window_get_work_area_all_monitors (MetaWindow   *window,
 int
 meta_window_get_current_tile_monitor_number (MetaWindow *window)
 {
-  int tile_monitor_number = window->tile_monitor_number;
+  int tile_monitor_number =
+    meta_window_config_get_tile_monitor_number (window->config);
 
   if (tile_monitor_number < 0)
     {
@@ -6051,7 +6388,10 @@ meta_window_get_tile_area (MetaWindow   *window,
   tile_monitor_number = meta_window_get_current_tile_monitor_number (window);
 
   meta_window_get_work_area_for_monitor (window, tile_monitor_number, &work_area);
-  meta_window_get_tile_fraction (window, tile_mode, &fraction);
+  meta_window_get_tile_fraction_with_mode (window,
+                                           window->config,
+                                           tile_mode,
+                                           &fraction);
 
   *tile_area = work_area;
   tile_area->width = (int) round (tile_area->width * fraction);
@@ -6176,23 +6516,21 @@ meta_window_is_ancestor_of_transient (MetaWindow *window,
  * meta_window_begin_grab_op:
  * @window:
  * @op:
- * @device: (nullable):
- * @sequence: (nullable):
+ * @sprite: (nullable):
  * @timestamp:
  * @pos_hint: (nullable):
  **/
 gboolean
-meta_window_begin_grab_op (MetaWindow           *window,
-                           MetaGrabOp            op,
-                           ClutterInputDevice   *device,
-                           ClutterEventSequence *sequence,
-                           guint32               timestamp,
-                           graphene_point_t     *pos_hint)
+meta_window_begin_grab_op (MetaWindow       *window,
+                           MetaGrabOp        op,
+                           ClutterSprite    *sprite,
+                           guint32           timestamp,
+                           graphene_point_t *pos_hint)
 {
   return meta_compositor_drag_window (window->display->compositor,
                                       window, op,
                                       META_DRAG_WINDOW_FLAG_NONE,
-                                      device, sequence,
+                                      sprite,
                                       timestamp,
                                       pos_hint);
 }
@@ -6220,7 +6558,7 @@ meta_window_get_default_layer (MetaWindow *window)
 void
 meta_window_update_layer (MetaWindow *window)
 {
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   MetaGroup *group = NULL;
 
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11)
@@ -6668,18 +7006,6 @@ meta_window_get_sandboxed_app_id (MetaWindow *window)
 }
 
 /**
- * meta_window_get_gtk_theme_variant:
- * @window: a #MetaWindow
- *
- * Returns: (transfer none) (nullable): the theme variant or %NULL
- **/
-const char *
-meta_window_get_gtk_theme_variant (MetaWindow *window)
-{
-  return window->gtk_theme_variant;
-}
-
-/**
  * meta_window_get_gtk_application_id:
  * @window: a #MetaWindow
  *
@@ -6892,7 +7218,6 @@ meta_window_get_pid (MetaWindow *window)
 GFile *
 meta_window_get_unit_cgroup (MetaWindow *window)
 {
-#ifdef HAVE_LOGIND
   g_autofree char *contents = NULL;
   g_autofree char *complete_path = NULL;
   g_autofree char *unit_name = NULL;
@@ -6931,9 +7256,6 @@ meta_window_get_unit_cgroup (MetaWindow *window)
   window->cgroup_path = g_file_new_for_path (complete_path);
 
   return window->cgroup_path;
-#else
-  return NULL;
-#endif
 }
 
 gboolean
@@ -7162,20 +7484,26 @@ meta_window_has_modals (MetaWindow *window)
 MetaWindow *
 meta_window_get_tile_match (MetaWindow *window)
 {
-  return window->tile_match;
+  return meta_window_config_get_tile_match (window->config);
 }
 
 void
 meta_window_compute_tile_match (MetaWindow *window)
 {
-  window->tile_match = meta_window_find_tile_match (window, window->tile_mode);
+  MetaTileMode tile_mode = meta_window_config_get_tile_mode (window->config);
+  MetaWindow *tile_match;
+
+  tile_match = meta_window_find_tile_match (window, tile_mode);
+  meta_window_config_set_tile_match (window->config, tile_match);
 }
 
 static MetaWindow *
 meta_window_find_tile_match (MetaWindow   *window,
                              MetaTileMode  current_mode)
 {
-  MetaWindow *match;
+  int tile_monitor_number;
+  MetaWindow *other_window;
+  MetaWindow *match = NULL;
   MetaStack *stack;
   MetaTileMode match_tile_mode = META_TILE_NONE;
 
@@ -7191,15 +7519,34 @@ meta_window_find_tile_match (MetaWindow   *window,
 
   stack = window->display->stack;
 
-  for (match = meta_stack_get_top (stack);
-       match;
-       match = meta_stack_get_below (stack, match, FALSE))
+  tile_monitor_number =
+    meta_window_config_get_tile_monitor_number (window->config);
+
+  for (other_window = meta_stack_get_top (stack);
+       other_window;
+       other_window = meta_stack_get_below (stack, other_window, FALSE))
     {
-      if (!match->minimized &&
-          match->tile_mode == match_tile_mode &&
-          match->tile_monitor_number == window->tile_monitor_number &&
-          meta_window_get_workspace (match) == meta_window_get_workspace (window))
-        break;
+      MetaTileMode other_tile_mode;
+      int other_tile_monitor_number;
+
+      if (other_window->minimized)
+        continue;
+
+      other_tile_mode = meta_window_config_get_tile_mode (other_window->config);
+      if (other_tile_mode != match_tile_mode)
+        continue;
+
+      other_tile_monitor_number =
+        meta_window_config_get_tile_monitor_number (other_window->config);
+
+      if (other_tile_monitor_number != tile_monitor_number)
+        continue;
+
+      if (meta_window_get_workspace (other_window) == meta_window_get_workspace (window))
+        {
+          match = other_window;
+          break;
+        }
     }
 
   if (match)
@@ -7230,11 +7577,11 @@ meta_window_find_tile_match (MetaWindow   *window,
        * rather than a match for a potential tile mode, then discard
        * windows with too much gap or overlap
        */
-      if (window->tile_mode == current_mode &&
+      if (meta_window_config_get_tile_mode (window->config) == current_mode &&
           !(window_drag &&
             meta_grab_op_is_resizing (meta_window_drag_get_grab_op (window_drag)) &&
             meta_window_drag_get_window (window_drag) == window &&
-            window->tile_match != NULL))
+            meta_window_config_get_tile_match (window->config)))
         {
           int threshold = meta_prefs_get_drag_threshold ();
           if (ABS (topmost_rect.x - bottommost_rect.x - bottommost_rect.width) > threshold &&
@@ -7270,12 +7617,12 @@ void
 meta_window_set_title (MetaWindow *window,
                        const char *title)
 {
-  g_free (window->title);
-  window->title = g_strdup (title);
+  if (g_set_str (&window->title, title))
+    {
+      meta_window_update_desc (window);
 
-  meta_window_update_desc (window);
-
-  g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_TITLE]);
+      g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_TITLE]);
+    }
 }
 
 void
@@ -7283,13 +7630,8 @@ meta_window_set_wm_class (MetaWindow *window,
                           const char *wm_class,
                           const char *wm_instance)
 {
-  g_free (window->res_class);
-  g_free (window->res_name);
-
-  window->res_name = g_strdup (wm_instance);
-  window->res_class = g_strdup (wm_class);
-
-  g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_WM_CLASS]);
+  if (g_set_str (&window->res_class, wm_class) || g_set_str (&window->res_name, wm_instance))
+    g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_WM_CLASS]);
 }
 
 void
@@ -7303,29 +7645,23 @@ meta_window_set_gtk_dbus_properties (MetaWindow *window,
 {
   g_object_freeze_notify (G_OBJECT (window));
 
-  g_free (window->gtk_application_id);
-  window->gtk_application_id = g_strdup (application_id);
-  g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_APPLICATION_ID]);
+  if (g_set_str (&window->gtk_application_id, application_id))
+    g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_APPLICATION_ID]);
 
-  g_free (window->gtk_unique_bus_name);
-  window->gtk_unique_bus_name = g_strdup (unique_bus_name);
-  g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_UNIQUE_BUS_NAME]);
+  if (g_set_str (&window->gtk_unique_bus_name, unique_bus_name))
+    g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_UNIQUE_BUS_NAME]);
 
-  g_free (window->gtk_app_menu_object_path);
-  window->gtk_app_menu_object_path = g_strdup (appmenu_path);
-  g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_APP_MENU_OBJECT_PATH]);
+  if (g_set_str (&window->gtk_app_menu_object_path, appmenu_path))
+    g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_APP_MENU_OBJECT_PATH]);
 
-  g_free (window->gtk_menubar_object_path);
-  window->gtk_menubar_object_path = g_strdup (menubar_path);
-  g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_MENUBAR_OBJECT_PATH]);
+  if (g_set_str (&window->gtk_menubar_object_path, menubar_path))
+    g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_MENUBAR_OBJECT_PATH]);
 
-  g_free (window->gtk_application_object_path);
-  window->gtk_application_object_path = g_strdup (application_object_path);
-  g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_APPLICATION_OBJECT_PATH]);
+  if (g_set_str (&window->gtk_application_object_path, application_object_path))
+    g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_APPLICATION_OBJECT_PATH]);
 
-  g_free (window->gtk_window_object_path);
-  window->gtk_window_object_path = g_strdup (window_object_path);
-  g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_WINDOW_OBJECT_PATH]);
+  if (g_set_str (&window->gtk_window_object_path, window_object_path))
+    g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_GTK_WINDOW_OBJECT_PATH]);
 
   g_object_thaw_notify (G_OBJECT (window));
 }
@@ -7383,7 +7719,13 @@ meta_window_set_transient_for (MetaWindow *window,
       return;
     }
 
+  if (window->transient_for)
+    meta_window_remove_transient_child (window->transient_for, window);
+
   g_set_object (&window->transient_for, parent);
+
+  if (window->transient_for)
+    meta_window_add_transient_child (window->transient_for, window);
 
   /* update stacking constraints */
   if (!window->override_redirect)
@@ -7411,17 +7753,17 @@ meta_window_set_opacity (MetaWindow *window,
 static gboolean
 window_has_pointer_wayland (MetaWindow *window)
 {
-  ClutterSeat *seat;
-  ClutterInputDevice *dev;
+  ClutterBackend *clutter_backend;
   ClutterStage *stage;
   ClutterActor *pointer_actor, *window_actor;
   ClutterContext *context;
+  ClutterSprite *sprite;
 
   stage = CLUTTER_STAGE (meta_backend_get_stage (backend_from_window (window)));
   context = clutter_actor_get_context (CLUTTER_ACTOR (stage));
-  seat = clutter_backend_get_default_seat (clutter_context_get_backend (context));
-  dev = clutter_seat_get_pointer (seat);
-  pointer_actor = clutter_stage_get_device_actor (stage, dev, NULL);
+  clutter_backend = clutter_context_get_backend (context);
+  sprite = clutter_backend_get_pointer_sprite (clutter_backend, stage);
+  pointer_actor = clutter_focus_get_current_actor (CLUTTER_FOCUS (sprite));
   window_actor = CLUTTER_ACTOR (meta_window_get_compositor_private (window));
 
   return pointer_actor && clutter_actor_contains (window_actor, pointer_actor);
@@ -7430,9 +7772,9 @@ window_has_pointer_wayland (MetaWindow *window)
 gboolean
 meta_window_has_pointer (MetaWindow *window)
 {
-  if (meta_is_wayland_compositor ())
+  if (meta_window_get_client_type (window) == META_WINDOW_CLIENT_TYPE_WAYLAND)
     return window_has_pointer_wayland (window);
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   else
     return meta_window_x11_has_pointer (window);
 #else
@@ -7445,6 +7787,11 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
                                     const ClutterEvent *event)
 {
   MetaDisplay *display = window->display;
+  MetaContext *context = meta_display_get_context (display);
+  MetaBackend *backend = meta_context_get_backend (context);
+  ClutterStage *stage = CLUTTER_STAGE (meta_backend_get_stage (backend));
+  ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
+  ClutterSprite *sprite;
   gboolean unmodified;
   gboolean is_window_grab;
   gboolean is_window_button_grab_allowed;
@@ -7466,14 +7813,7 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
     return CLUTTER_EVENT_PROPAGATE;
 
   if (event_type == CLUTTER_TOUCH_BEGIN)
-    {
-      ClutterEventSequence *sequence;
-
-      button = 1;
-      sequence = clutter_event_get_event_sequence (event);
-      if (!meta_display_is_pointer_emulating_sequence (window->display, sequence))
-        return CLUTTER_EVENT_PROPAGATE;
-    }
+    button = CLUTTER_BUTTON_PRIMARY;
   else
     button = clutter_event_get_button (event);
 
@@ -7527,6 +7867,8 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
 
   clutter_event_get_coords (event, &x, &y);
 
+  sprite = clutter_backend_get_sprite (clutter_backend, stage, event);
+
   if (unmodified)
     {
       if (meta_prefs_get_raise_on_click ())
@@ -7565,8 +7907,7 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
               op |= META_GRAB_OP_WINDOW_FLAG_UNCONSTRAINED;
               if (meta_window_begin_grab_op (window,
                                              op,
-                                             clutter_event_get_device (event),
-                                             clutter_event_get_event_sequence (event),
+                                             sprite,
                                              time_ms,
                                              NULL))
                 return CLUTTER_EVENT_STOP;
@@ -7591,8 +7932,7 @@ meta_window_handle_ungrabbed_event (MetaWindow         *window,
           if (meta_window_begin_grab_op (window,
                                          META_GRAB_OP_MOVING |
                                          META_GRAB_OP_WINDOW_FLAG_UNCONSTRAINED,
-                                         clutter_event_get_device (event),
-                                         clutter_event_get_event_sequence (event),
+                                         sprite,
                                          time_ms,
                                          NULL))
             return CLUTTER_EVENT_STOP;
@@ -7748,7 +8088,6 @@ meta_window_calculate_layer (MetaWindow *window)
   return META_WINDOW_GET_CLASS (window)->calculate_layer (window);
 }
 
-#ifdef HAVE_WAYLAND
 MetaWaylandSurface *
 meta_window_get_wayland_surface (MetaWindow *window)
 {
@@ -7757,7 +8096,6 @@ meta_window_get_wayland_surface (MetaWindow *window)
 
   return klass->get_wayland_surface (window);
 }
-#endif
 
 /**
  * meta_window_get_id:
@@ -7807,11 +8145,11 @@ meta_window_ensure_close_dialog_timeout (MetaWindow *window)
     return;
 
   window->close_dialog_timeout_id =
-    g_timeout_add_once (check_alive_timeout,
-                        (GSourceOnceFunc) meta_window_close_dialog_timeout,
-                        window);
-  g_source_set_name_by_id (window->close_dialog_timeout_id,
-                           "[mutter] meta_window_close_dialog_timeout");
+    mtk_timeout_add_once (check_alive_timeout,
+                          (GSourceOnceFunc) meta_window_close_dialog_timeout,
+                          window);
+  mtk_source_set_name_by_id (window->close_dialog_timeout_id,
+                             "[mutter] meta_window_close_dialog_timeout");
 }
 
 void
@@ -7826,7 +8164,7 @@ meta_window_set_alive (MetaWindow *window,
 
   if (is_alive)
     {
-      g_clear_handle_id (&window->close_dialog_timeout_id, g_source_remove);
+      g_clear_handle_id (&window->close_dialog_timeout_id, mtk_source_remove);
       meta_window_hide_close_dialog (window);
     }
 }
@@ -8228,10 +8566,11 @@ meta_window_stage_to_protocol_rect (MetaWindow         *window,
 
   klass->stage_to_protocol (window,
                             stage_rect->x, stage_rect->y,
-                            &protocol_rect->x, &protocol_rect->y);
-  klass->stage_to_protocol (window,
-                            stage_rect->width, stage_rect->height,
-                            &protocol_rect->width, &protocol_rect->height);
+                            &protocol_rect->x, &protocol_rect->y,
+                            MTK_ROUNDING_STRATEGY_SHRINK);
+  klass->stage_to_protocol_size (window,
+                                 stage_rect->width, stage_rect->height,
+                                 &protocol_rect->width, &protocol_rect->height);
 }
 
 /**
@@ -8255,7 +8594,32 @@ meta_window_stage_to_protocol_point (MetaWindow *window,
 
   klass->stage_to_protocol (window,
                             stage_x, stage_y,
-                            protocol_x, protocol_y);
+                            protocol_x, protocol_y,
+                            MTK_ROUNDING_STRATEGY_SHRINK);
+}
+
+/**
+ * meta_window_stage_to_protocol_size:
+ * @window: A #MetaWindow
+ * @stage_w: width in stage coordinate space
+ * @stage_h: height in stage coordinate space
+ * @protocol_w: (out): width in protocol coordinate space
+ * @protocol_h: (out): height in protocol coordinate space
+ *
+ * Transform the size from stage coordinates to protocol coordinates
+ */
+void
+meta_window_stage_to_protocol_size (MetaWindow *window,
+                                    int         stage_w,
+                                    int         stage_h,
+                                    int        *protocol_w,
+                                    int        *protocol_h)
+{
+  MetaWindowClass *klass = META_WINDOW_GET_CLASS (window);
+
+  klass->stage_to_protocol_size (window,
+                                 stage_w, stage_h,
+                                 protocol_w, protocol_h);
 }
 
 /**
@@ -8278,10 +8642,9 @@ meta_window_protocol_to_stage_rect (MetaWindow         *window,
                             protocol_rect->x, protocol_rect->y,
                             &stage_rect->x, &stage_rect->y,
                             MTK_ROUNDING_STRATEGY_SHRINK);
-  klass->protocol_to_stage (window,
-                            protocol_rect->width, protocol_rect->height,
-                            &stage_rect->width, &stage_rect->height,
-                            MTK_ROUNDING_STRATEGY_GROW);
+  klass->protocol_to_stage_size (window,
+                                 protocol_rect->width, protocol_rect->height,
+                                 &stage_rect->width, &stage_rect->height);
 }
 
 /**
@@ -8312,6 +8675,31 @@ meta_window_protocol_to_stage_point (MetaWindow          *window,
 }
 
 /**
+ * meta_window_protocol_to_stage_size:
+ * @window: A #MetaWindow
+ * @protocol_w: width in protocol coordinate space
+ * @protocol_h: height in protocol coordinate space
+ * @stage_w: (out): width in stage coordinate space
+ * @stage_h: (out): height in stage coordinate space
+ *
+ * Transform the size from protocol coordinates to coordinates expected
+ * by the stage and internal window management logic.
+ */
+void
+meta_window_protocol_to_stage_size (MetaWindow *window,
+                                    int         protocol_w,
+                                    int         protocol_h,
+                                    int        *stage_w,
+                                    int        *stage_h)
+{
+  MetaWindowClass *klass = META_WINDOW_GET_CLASS (window);
+
+  klass->protocol_to_stage_size (window,
+                                 protocol_w, protocol_h,
+                                 stage_w, stage_h);
+}
+
+/**
  * meta_window_get_client_content_rect:
  * @window: A #MetaWindow
  * @rect: (out): pointer to an allocated #MtkRectangle
@@ -8325,20 +8713,183 @@ meta_window_get_client_content_rect (MetaWindow   *window,
 {
   meta_window_get_frame_rect (window, rect);
 
-#ifdef HAVE_X11_CLIENT
+#ifdef HAVE_XWAYLAND
   if (window->client_type == META_WINDOW_CLIENT_TYPE_X11 &&
       meta_window_x11_is_ssd (window))
     meta_window_frame_rect_to_client_rect (window, rect, rect);
 #endif
 }
 
-MetaWindowConfig *
-meta_window_new_window_config (MetaWindow *window)
+void
+meta_window_apply_config (MetaWindow           *window,
+                          MetaWindowConfig     *config,
+                          MetaWindowApplyFlags  flags)
 {
-  if (window->showing_for_first_time)
-    return meta_window_config_initial_new ();
-  else
-    return meta_window_config_new ();
+  if (meta_window_config_get_is_fullscreen (config))
+    {
+      meta_window_make_fullscreen (window);
+    }
+  else if (meta_window_config_get_tile_mode (config) != META_TILE_NONE)
+    {
+      MetaTileMode tile_mode = meta_window_config_get_tile_mode (config);
+
+      meta_window_tile (window, tile_mode);
+    }
+  else if (meta_window_config_is_any_maximized (config))
+    {
+      MetaMaximizeFlags maximize_flags = 0;
+
+      if (meta_window_config_is_maximized_horizontally (config))
+        maximize_flags |= META_MAXIMIZE_HORIZONTAL;
+      if (meta_window_config_is_maximized_vertically (config))
+        maximize_flags |= META_MAXIMIZE_VERTICAL;
+
+      meta_window_set_maximize_flags (window, maximize_flags);
+    }
+  else if (meta_window_config_has_position (config))
+    {
+      MtkRectangle rect = meta_window_config_get_rect (config);
+
+      if (meta_window_config_is_floating (config))
+        window->placed = TRUE;
+
+      meta_window_move_resize (window,
+                               (META_MOVE_RESIZE_MOVE_ACTION |
+                                META_MOVE_RESIZE_RESIZE_ACTION |
+                                META_MOVE_RESIZE_CONSTRAIN),
+                               rect);
+    }
+  else if (flags & META_WINDOW_APPLY_FLAG_ALWAYS_MOVE_RESIZE)
+    {
+      MtkRectangle rect = meta_window_config_get_rect (config);
+
+      meta_window_move_resize (window,
+                               (META_MOVE_RESIZE_RESIZE_ACTION |
+                                META_MOVE_RESIZE_CONSTRAIN),
+                               rect);
+    }
+}
+
+void
+meta_window_make_fullscreen (MetaWindow *window)
+{
+  g_autoptr (MetaWindowConfig) config = NULL;
+
+  config = meta_window_config_new_from (window->config);
+  meta_window_config_set_is_fullscreen (config, TRUE);
+
+  meta_window_process_config (window, config);
+}
+
+void
+meta_window_unmake_fullscreen (MetaWindow *window)
+{
+  g_autoptr (MetaWindowConfig) config = NULL;
+
+  config = meta_window_config_new_from (window->config);
+  meta_window_config_set_is_fullscreen (config, FALSE);
+
+  meta_window_process_config (window, config);
+}
+
+static gboolean
+tile_config_changed (MetaWindow       *window,
+                     MetaWindowConfig *config)
+{
+  double tile_hfraction;
+
+  if (meta_window_config_get_tile_mode (config) !=
+      meta_window_config_get_tile_mode (window->config))
+    return TRUE;
+
+  if (meta_window_config_get_tile_hfraction (config) !=
+      meta_window_config_get_tile_hfraction (window->config))
+    return TRUE;
+
+  meta_window_get_tile_fraction (window, config, &tile_hfraction);
+  if (tile_hfraction != meta_window_config_get_tile_hfraction (window->config))
+    return TRUE;
+
+  return FALSE;
+}
+
+static void
+meta_window_queue_config (MetaWindow       *window,
+                          MetaWindowConfig *config)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  g_set_object (&priv->pending_config, config);
+}
+
+MetaWindowConfig *
+meta_window_take_pending_config (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  return g_steal_pointer (&priv->pending_config);
+}
+
+void
+meta_window_process_config (MetaWindow       *window,
+                            MetaWindowConfig *config)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+  MetaBackend *backend = backend_from_window (window);
+  MetaMonitorManager *monitor_manager =
+    meta_backend_get_monitor_manager (backend);
+  gboolean did_apply = FALSE;
+
+  if (meta_monitor_manager_is_headless (monitor_manager) ||
+      !priv->is_ready)
+    {
+      meta_window_queue_config (window, config);
+      return;
+    }
+
+  if (tile_config_changed (window, config))
+    {
+      apply_tile_config (window, config);
+      did_apply = TRUE;
+    }
+  else if (meta_window_config_get_maximize_flags (config) !=
+           meta_window_config_get_maximize_flags (window->config))
+    {
+      apply_maximize_config (window, config);
+      did_apply = TRUE;
+    }
+
+  if (meta_window_config_get_is_fullscreen (config) !=
+      meta_window_config_get_is_fullscreen (window->config))
+    {
+      apply_fullscreen_config (window, config);
+      did_apply = TRUE;
+    }
+
+  if (!did_apply &&
+      meta_window_config_is_floating (config) &&
+      !window->override_redirect)
+    {
+      MtkRectangle rect = meta_window_config_get_rect (config);
+
+      if (meta_window_config_has_position (config))
+        {
+          window->placed = TRUE;
+
+          meta_window_move_resize (window,
+                                   (META_MOVE_RESIZE_MOVE_ACTION |
+                                    META_MOVE_RESIZE_RESIZE_ACTION |
+                                    META_MOVE_RESIZE_CONSTRAIN),
+                                   rect);
+        }
+      else
+        {
+          meta_window_move_resize (window,
+                                   (META_MOVE_RESIZE_RESIZE_ACTION |
+                                    META_MOVE_RESIZE_CONSTRAIN),
+                                   rect);
+        }
+    }
 }
 
 MetaGravity
@@ -8352,4 +8903,338 @@ meta_window_get_gravity (MetaWindow *window)
     gravity = META_GRAVITY_NORTH_WEST;
 
   return gravity;
+}
+
+void
+meta_window_set_tag (MetaWindow *window,
+                     const char *tag)
+{
+  if (g_set_str (&window->tag, tag))
+    g_object_notify_by_pspec (G_OBJECT (window), obj_props[PROP_TAG]);
+}
+
+/**
+ * meta_window_get_tag:
+ * @window: A #MetaWindow
+ *
+ * Get a tag associated to the window.
+ * Under wayland the tag can be set using the toplevel tag protocol,
+ * and under x11 it falls back to using `NET_WM_WINDOW_TAG` atom.
+ *
+ * Returns: (nullable): An associated toplevel tag
+ */
+const char *
+meta_window_get_tag (MetaWindow *window)
+{
+  g_return_val_if_fail (META_IS_WINDOW (window), NULL);
+
+  return window->tag;
+}
+
+/**
+ * meta_window_hide_from_window_list
+ * @window: A #MetaWindow
+ *
+ * Hides this window from any window list, like taskbars, pagers...
+ */
+void
+meta_window_hide_from_window_list (MetaWindow *window)
+{
+  g_return_if_fail (META_IS_WINDOW (window));
+
+  if (window->skip_from_window_list)
+    return;
+
+  window->skip_from_window_list = TRUE;
+  meta_window_recalc_features (window);
+}
+
+/**
+ * meta_window_show_in_window_list
+ * @window: A #MetaWindow
+ *
+ * Shows again this window in window lists, like taskbars, pagers...
+ */
+void
+meta_window_show_in_window_list (MetaWindow *window)
+{
+  g_return_if_fail (META_IS_WINDOW (window));
+
+  if (!window->skip_from_window_list)
+    return;
+
+  window->skip_from_window_list = FALSE;
+  meta_window_recalc_features (window);
+}
+
+/**
+ * meta_window_inhibit_mapped
+ * @window: A #MetaWindow
+ *
+ * Inhibits the mapped state of the window.
+ */
+void
+meta_window_inhibit_mapped (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  if (++priv->mapped_inhibit_count == 1)
+    meta_window_queue (window, META_QUEUE_CALC_SHOWING);
+}
+
+/**
+ * meta_window_uninhibit_mapped
+ * @window: A #MetaWindow
+ *
+ * Uninhibits the mapped state of the window.
+ */
+void
+meta_window_uninhibit_mapped (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  g_return_if_fail (priv->mapped_inhibit_count > 0);
+
+  if (--priv->mapped_inhibit_count == 0)
+    meta_window_queue (window, META_QUEUE_CALC_SHOWING);
+}
+
+/**
+ * meta_window_is_mapped_inhibited
+ * @window: A #MetaWindow
+ *
+ * Returns whether the mapped state of the window is inhibited.
+ */
+gboolean
+meta_window_is_mapped_inhibited (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  return priv->mapped_inhibit_count > 0;
+}
+
+/**
+ * meta_window_add_external_constraint:
+ * @window: a #MetaWindow
+ * @constraint: a #MetaExternalConstraint
+ *
+ * Adds an external constraint to the window.
+ *
+ * The constraint object is referenced by the window, so the caller should
+ * release its own reference when no longer needed.
+ */
+void
+meta_window_add_external_constraint (MetaWindow             *window,
+                                     MetaExternalConstraint *constraint)
+{
+  MetaWindowPrivate *priv;
+
+  g_return_if_fail (META_IS_WINDOW (window));
+  g_return_if_fail (META_IS_EXTERNAL_CONSTRAINT (constraint));
+
+  priv = meta_window_get_instance_private (window);
+  if (g_hash_table_contains (priv->external_constraints, constraint))
+    {
+      g_warning ("Not adding external window constraint, already present");
+      return;
+    }
+
+  g_hash_table_add (priv->external_constraints, g_object_ref (constraint));
+}
+
+/**
+ * meta_window_remove_external_constraint:
+ * @window: a #MetaWindow
+ * @constraint: a #MetaExternalConstraint
+ *
+ * Removes a previously added external constraint from the window.
+ */
+void
+meta_window_remove_external_constraint (MetaWindow             *window,
+                                        MetaExternalConstraint *constraint)
+{
+  MetaWindowPrivate *priv;
+
+  g_return_if_fail (META_IS_WINDOW (window));
+  g_return_if_fail (META_IS_EXTERNAL_CONSTRAINT (constraint));
+
+  priv = meta_window_get_instance_private (window);
+  g_hash_table_remove (priv->external_constraints, constraint);
+}
+
+gboolean
+meta_window_apply_external_constraints (MetaWindow                  *window,
+                                        MetaGravity                  resize_gravity,
+                                        MtkRectangle                *constrained_rect,
+                                        MetaExternalConstraintFlags  constraint_flags)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+  GHashTableIter iter;
+  gpointer constraint_ptr;
+  gboolean constraint_satisfied = TRUE;
+
+  g_return_val_if_fail (META_IS_WINDOW (window), TRUE);
+
+  g_hash_table_iter_init (&iter, priv->external_constraints);
+  while (g_hash_table_iter_next (&iter, &constraint_ptr, NULL))
+    {
+      MetaExternalConstraint *constraint = META_EXTERNAL_CONSTRAINT (constraint_ptr);
+      MetaExternalConstraintInfo constraint_info = {
+        .new_rect = constrained_rect,
+        .flags = constraint_flags,
+        .resize_gravity = resize_gravity,
+      };
+
+      constraint_satisfied |= meta_external_constraint_constrain (constraint,
+                                                                  window,
+                                                                  &constraint_info);
+    }
+
+  return constraint_satisfied;
+}
+
+void
+meta_window_set_a11y_properties (MetaWindow *window,
+                                 const char *a11y_dbus_name,
+                                 const char *toplevel_object_path)
+{
+  if (g_set_str (&window->a11y_dbus_name, a11y_dbus_name))
+    {
+      g_object_notify_by_pspec (G_OBJECT (window),
+                                obj_props[PROP_A11Y_DBUS_NAME]);
+    }
+
+  if (g_set_str (&window->a11y_object_path, toplevel_object_path))
+    {
+      g_object_notify_by_pspec (G_OBJECT (window),
+                                obj_props[PROP_A11Y_OBJECT_PATH]);
+    }
+}
+
+gboolean
+meta_window_get_a11y_properties (MetaWindow  *window,
+                                 const char **a11y_dbus_name,
+                                 const char **toplevel_object_path)
+{
+  if (a11y_dbus_name)
+    *a11y_dbus_name = window->a11y_dbus_name;
+  if (toplevel_object_path)
+    *toplevel_object_path = window->a11y_object_path;
+
+  return window->a11y_dbus_name && window->a11y_object_path;
+}
+
+/**
+ * meta_window_get_min_size:
+ * @window: a #MetaWindow
+ * @width: (out) (optional): location to store the minimum width
+ * @height: (out) (optional): location to store the minimum height
+ *
+ * Gets the minimum size allowed for this window, if set by the client
+ * application, or to 0 if not.
+ *
+ * Returns %TRUE if the minimum size is known.
+ */
+gboolean
+meta_window_get_min_size (MetaWindow *window,
+                          int        *width,
+                          int        *height)
+{
+  g_return_val_if_fail (META_IS_WINDOW (window), FALSE);
+
+  if (window->size_hints.flags & META_SIZE_HINTS_PROGRAM_MIN_SIZE)
+    {
+      if (width)
+        *width = window->size_hints.min_width;
+      if (height)
+        *height = window->size_hints.min_height;
+
+      return TRUE;
+    }
+  else
+    {
+      if (width)
+        *width = 0;
+      if (height)
+        *height = 0;
+
+      return FALSE;
+    }
+}
+
+/**
+ * meta_window_get_max_size:
+ * @window: a #MetaWindow
+ * @width: (out) (optional): location to store the maximum width
+ * @height: (out) (optional): location to store the maximum height
+ *
+ * Gets the maximum size allowed for this window, if set by the client
+ * application, or to 0 if not.
+ *
+ * Returns %TRUE if the maximum size is known.
+ */
+gboolean
+meta_window_get_max_size (MetaWindow *window,
+                          int        *width,
+                          int        *height)
+{
+  g_return_val_if_fail (META_IS_WINDOW (window), FALSE);
+
+  if (window->size_hints.flags & META_SIZE_HINTS_PROGRAM_MAX_SIZE)
+    {
+      if (width)
+        *width = window->size_hints.max_width;
+      if (height)
+        *height = window->size_hints.max_height;
+
+      return TRUE;
+    }
+  else
+    {
+      if (width)
+        *width = 0;
+      if (height)
+        *height = 0;
+
+      return FALSE;
+    }
+}
+
+void
+meta_window_set_target_monitor (MetaWindow         *window,
+                                MetaLogicalMonitor *logical_monitor)
+{
+  g_return_if_fail (logical_monitor);
+  g_set_object (&window->target_monitor, logical_monitor);
+}
+
+void
+meta_window_set_target_monitor_from_number (MetaWindow *window,
+                                            int         number)
+{
+  MetaBackend *backend = backend_from_window (window);
+  MetaMonitorManager *monitor_manager =
+    meta_backend_get_monitor_manager (backend);
+  MetaLogicalMonitor *logical_monitor;
+
+  logical_monitor =
+    meta_monitor_manager_get_logical_monitor_from_number (monitor_manager,
+                                                          number);
+  meta_window_set_target_monitor (window, logical_monitor);
+}
+
+void
+meta_window_notify_ready (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  priv->is_ready = TRUE;
+}
+
+gboolean
+meta_window_is_ready (MetaWindow *window)
+{
+  MetaWindowPrivate *priv = meta_window_get_instance_private (window);
+
+  return priv->is_ready;
 }

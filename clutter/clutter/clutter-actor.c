@@ -578,6 +578,8 @@ struct _ClutterActorPrivate
   /* clip, in actor coordinates */
   graphene_rect_t clip;
 
+  ClutterCursorType cursor_type;
+
   /* the cached transformation matrix; see apply_transform() */
   graphene_matrix_t transform;
 
@@ -865,6 +867,7 @@ enum
   PROP_CONTENT_REPEAT,
 
   PROP_COLOR_STATE,
+  PROP_CURSOR_TYPE,
 
   /* Accessible */
   PROP_ACCESSIBLE_ROLE,
@@ -901,8 +904,10 @@ enum
   TRANSITIONS_COMPLETED,
   TOUCH_EVENT,
   TRANSITION_STOPPED,
+  TRANSITION_REMOVED,
   STAGE_VIEWS_CHANGED,
   RESOURCE_SCALE_CHANGED,
+  REAL_RESOURCE_SCALE_CHANGED,
   CHILD_ADDED,
   CHILD_REMOVED,
   CLONED,
@@ -919,6 +924,7 @@ typedef struct _TransitionClosure
   ClutterTransition *transition;
   gchar *name;
   gulong completed_id;
+  gboolean is_finished;
 } TransitionClosure;
 
 static void clutter_animatable_iface_init (ClutterAnimatableInterface *iface);
@@ -1203,9 +1209,11 @@ static void
 clutter_actor_update_map_state (ClutterActor  *self,
                                 MapStateChange change)
 {
+#ifndef G_DISABLE_ASSERT
   gboolean was_mapped;
 
   was_mapped = clutter_actor_is_mapped (self);
+#endif
 
   if (CLUTTER_ACTOR_IS_TOPLEVEL (self))
     {
@@ -1716,7 +1724,9 @@ clutter_actor_queue_redraw_on_parent (ClutterActor *self)
   if (self->priv->needs_allocation)
     return;
 
-  pv = clutter_actor_get_transformed_paint_volume (self, self->priv->parent);
+  if (clutter_actor_is_mapped (self->priv->parent))
+    pv = clutter_actor_get_transformed_paint_volume (self, self->priv->parent);
+
   _clutter_actor_queue_redraw_full (self->priv->parent, pv, NULL);
 }
 
@@ -3159,9 +3169,6 @@ _clutter_actor_paint_cull_result (ClutterActor      *self,
         case CLUTTER_CULL_RESULT_OUT:
           color = COGL_COLOR_INIT (0, 0, 255, 255);
           break;
-        default:
-          color = COGL_COLOR_INIT (0, 255, 255, 255);
-          break;
         }
     }
   else
@@ -3173,24 +3180,57 @@ _clutter_actor_paint_cull_result (ClutterActor      *self,
                                            node);
 }
 
-static int clone_paint_level = 0;
-
 void
-_clutter_actor_push_clone_paint (void)
+clutter_actor_get_effective_eye_transformation_matrix (ClutterActor        *self,
+                                                       ClutterPaintContext *paint_context,
+                                                       graphene_matrix_t   *transform)
 {
-  clone_paint_level++;
-}
+  const GList *clone_stack;
+  graphene_matrix_t self_to_current;
+  graphene_matrix_t current_to_eye;
+  ClutterActor *current_actor;
 
-void
-_clutter_actor_pop_clone_paint (void)
-{
-  clone_paint_level--;
-}
+  g_return_if_fail (CLUTTER_IS_ACTOR (self));
+  g_return_if_fail (paint_context != NULL);
+  g_return_if_fail (transform != NULL);
 
-static gboolean
-in_clone_paint (void)
-{
-  return clone_paint_level > 0;
+  clone_stack = clutter_paint_context_get_clone_stack (paint_context);
+  if (!clone_stack || !clutter_actor_is_in_clone_paint (self))
+    {
+      clutter_actor_get_relative_transformation_matrix (self, NULL, transform);
+      return;
+    }
+
+  graphene_matrix_init_identity (&self_to_current);
+  current_actor = self;
+
+  for (const GList *l = clone_stack; l; l = l->next)
+    {
+      ClutterClone *clone = CLUTTER_CLONE (l->data);
+      ClutterActor *source = clutter_clone_get_source (clone);
+      graphene_matrix_t current_to_source;
+      graphene_matrix_t source_to_clone;
+      graphene_matrix_t current_to_clone;
+      graphene_matrix_t self_to_clone;
+
+      clutter_actor_get_relative_transformation_matrix (current_actor,
+                                                        source,
+                                                        &current_to_source);
+      clutter_clone_get_source_transform (clone, &source_to_clone);
+      graphene_matrix_multiply (&current_to_source,
+                                &source_to_clone,
+                                &current_to_clone);
+      graphene_matrix_multiply (&self_to_current,
+                                &current_to_clone,
+                                &self_to_clone);
+      self_to_current = self_to_clone;
+      current_actor = CLUTTER_ACTOR (clone);
+    }
+
+  clutter_actor_get_relative_transformation_matrix (current_actor,
+                                                    NULL,
+                                                    &current_to_eye);
+  graphene_matrix_multiply (&self_to_current, &current_to_eye, transform);
 }
 
 /* Returns TRUE if the actor can be ignored */
@@ -3590,7 +3630,6 @@ clutter_actor_paint (ClutterActor        *self,
           root_node = g_steal_pointer (&transform_node);
         }
 
-#ifdef CLUTTER_ENABLE_DEBUG
       /* Catch when out-of-band transforms have been made by actors not as part
        * of an apply_transform vfunc... */
       if (G_UNLIKELY (clutter_debug_flags & CLUTTER_DEBUG_OOB_TRANSFORMS))
@@ -3624,7 +3663,6 @@ clutter_actor_paint (ClutterActor        *self,
                          buf->str);
             }
         }
-#endif /* CLUTTER_ENABLE_DEBUG */
     }
 
   /* We check whether we need to add the flatten effect before
@@ -3635,7 +3673,8 @@ clutter_actor_paint (ClutterActor        *self,
   add_or_remove_flatten_effect (self);
 
   culling_inhibited = priv->inhibit_culling_counter > 0;
-  if (!culling_inhibited && !in_clone_paint ())
+  if (!culling_inhibited &&
+      !clutter_paint_context_is_in_clone_paint (paint_context))
     {
       gboolean success;
       gboolean should_cull_out = (clutter_paint_debug_flags &
@@ -4884,6 +4923,10 @@ clutter_actor_set_property (GObject      *object,
       clutter_actor_set_color_state_internal (actor, g_value_get_object (value));
       break;
 
+    case PROP_CURSOR_TYPE:
+      clutter_actor_set_cursor_type (actor, g_value_get_enum (value));
+      break;
+
     case PROP_ACCESSIBLE_ROLE:
       clutter_actor_set_accessible_role (actor, g_value_get_enum (value));
       break;
@@ -5349,6 +5392,10 @@ clutter_actor_get_property (GObject    *object,
       g_value_set_object (value, priv->color_state);
       break;
 
+    case PROP_CURSOR_TYPE:
+      g_value_set_enum (value, priv->cursor_type);
+      break;
+
     case PROP_ACCESSIBLE_ROLE:
       g_value_set_enum (value, clutter_actor_get_accessible_role (actor));
       break;
@@ -5650,6 +5697,47 @@ clutter_actor_real_destroy (ClutterActor *actor)
   clutter_actor_destroy_all_children (actor);
 }
 
+static ClutterCursor *
+clutter_actor_real_get_cursor_for_sprite (ClutterActor  *self,
+                                          ClutterSprite *sprite)
+{
+  ClutterActorPrivate *priv = clutter_actor_get_instance_private (self);
+  ClutterContext *context = clutter_actor_get_context (self);
+  ClutterBackend *backend = clutter_context_get_backend (context);
+
+  if (clutter_sprite_get_role (sprite) == CLUTTER_SPRITE_ROLE_TOUCHPOINT)
+    return NULL;
+
+  if (priv->cursor_type == CLUTTER_CURSOR_INHERIT)
+    {
+      if (priv->parent)
+        return clutter_actor_get_cursor_for_sprite (priv->parent, sprite);
+      else
+        return clutter_backend_get_cursor (backend, CLUTTER_CURSOR_DEFAULT);
+    }
+
+  return clutter_backend_get_cursor (backend, priv->cursor_type);
+}
+
+static gboolean
+has_binding_pools (ClutterActor *actor)
+{
+  GType type;
+
+  type = G_OBJECT_TYPE (actor);
+  g_assert (g_type_is_a (type, CLUTTER_TYPE_ACTOR));
+
+  while (type != CLUTTER_TYPE_ACTOR)
+    {
+      if (clutter_binding_pool_find (g_type_name (type)))
+        return TRUE;
+
+      type = g_type_parent (type);
+    }
+
+  return FALSE;
+}
+
 static GObject *
 clutter_actor_constructor (GType gtype,
                            guint n_props,
@@ -5686,6 +5774,19 @@ clutter_actor_constructor (GType gtype,
 
   if (!self->priv->color_state)
     clutter_actor_unset_color_state (self);
+
+  if (has_binding_pools (self))
+    {
+      ClutterKeyController *key_controller;
+
+      key_controller =
+        CLUTTER_KEY_CONTROLLER (clutter_key_controller_new (NULL));
+      clutter_key_controller_set_trigger_keybindings (key_controller, TRUE);
+
+      clutter_actor_add_action_with_name (self,
+                                          "Clutter shortcuts key controller",
+                                          CLUTTER_ACTION (key_controller));
+    }
 
   return retval;
 }
@@ -5736,6 +5837,7 @@ clutter_actor_class_init (ClutterActorClass *klass)
   klass->calculate_resource_scale = clutter_actor_real_calculate_resource_scale;
   klass->paint = clutter_actor_real_paint;
   klass->destroy = clutter_actor_real_destroy;
+  klass->get_cursor_for_sprite = clutter_actor_real_get_cursor_for_sprite;
 
   klass->layout_manager_type = G_TYPE_INVALID;
 
@@ -6905,6 +7007,14 @@ clutter_actor_class_init (ClutterActorClass *klass)
                          G_PARAM_STATIC_STRINGS |
                          G_PARAM_EXPLICIT_NOTIFY);
 
+  obj_props[PROP_CURSOR_TYPE] =
+    g_param_spec_enum ("cursor-type", NULL, NULL,
+                       CLUTTER_TYPE_CURSOR_TYPE,
+                       CLUTTER_CURSOR_INHERIT,
+                       G_PARAM_READWRITE |
+                       G_PARAM_STATIC_STRINGS |
+                       G_PARAM_EXPLICIT_NOTIFY);
+
   /**
    * ClutterActor:accessible-role:
    *
@@ -6914,7 +7024,8 @@ clutter_actor_class_init (ClutterActorClass *klass)
     g_param_spec_enum ("accessible-role", NULL, NULL,
                        ATK_TYPE_ROLE,
                        ATK_ROLE_INVALID,
-                       G_PARAM_READWRITE | G_PARAM_CONSTRUCT | G_PARAM_EXPLICIT_NOTIFY);
+                       G_PARAM_READWRITE | G_PARAM_CONSTRUCT |
+                       G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_NAME);
 
   /**
    * ClutterActor:accessible-name:
@@ -6924,7 +7035,8 @@ clutter_actor_class_init (ClutterActorClass *klass)
   obj_props[PROP_ACCESSIBLE_NAME] =
     g_param_spec_string ("accessible-name", NULL, NULL,
                          NULL,
-                         G_PARAM_READWRITE | G_PARAM_CONSTRUCT | G_PARAM_EXPLICIT_NOTIFY);
+                         G_PARAM_READWRITE | G_PARAM_CONSTRUCT |
+                         G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_NAME);
 
   g_object_class_install_properties (object_class, PROP_LAST, obj_props);
 
@@ -7394,6 +7506,29 @@ clutter_actor_class_init (ClutterActorClass *klass)
                               _clutter_marshal_VOID__STRING_BOOLEANv);
 
   /**
+   * ClutterActor::transition-removed:
+   * @actor: a #ClutterActor
+   * @transition: a #ClutterTransition
+   * @is_finished:  indicates whether the transition completed
+   *   its animation naturally (%TRUE) or was interrupted/removed before
+   *   completion (%FALSE). This allows handlers to distinguish between
+   *   a successful animation and one that was cancelled.
+   *
+   * This signal is particularly useful for handling transitions that
+   * have a delay and are removed before starting, where the
+   * [signal@Timeline::stopped] signal would not be emitted.
+   */
+  actor_signals[TRANSITION_REMOVED] =
+    g_signal_new (I_("transition-removed"),
+                  G_TYPE_FROM_CLASS (object_class),
+                  G_SIGNAL_RUN_LAST | G_SIGNAL_NO_RECURSE | G_SIGNAL_NO_HOOKS,
+                  0,
+                  NULL, NULL, NULL,
+                  G_TYPE_NONE, 2,
+                  CLUTTER_TYPE_TRANSITION,
+                  G_TYPE_BOOLEAN);
+
+  /**
    * ClutterActor::touch-event:
    * @actor: a #ClutterActor
    * @event: a #ClutterEvent
@@ -7452,6 +7587,26 @@ clutter_actor_class_init (ClutterActorClass *klass)
                   G_TYPE_FROM_CLASS (object_class),
                   G_SIGNAL_RUN_LAST,
                   G_STRUCT_OFFSET (ClutterActorClass, resource_scale_changed),
+                  NULL, NULL, NULL,
+                  G_TYPE_NONE, 0);
+
+  /**
+   * ClutterActor::real-resource-scale-changed:
+   * @actor: a #ClutterActor
+   *
+   * The signal is emitted when the unceiled resource scale of the actor
+   * changes.
+   *
+   * Unlike [signal@Clutter.Actor::resource-scale-changed], this is emitted for
+   * every change of the scale, not only for those that change its ceiling. It
+   * is meant for internal users that care about the unceiled value, such as
+   * effects caching rendered contents.
+   */
+  actor_signals[REAL_RESOURCE_SCALE_CHANGED] =
+    g_signal_new (I_("real-resource-scale-changed"),
+                  G_TYPE_FROM_CLASS (object_class),
+                  G_SIGNAL_RUN_LAST,
+                  0,
                   NULL, NULL, NULL,
                   G_TYPE_NONE, 0);
 
@@ -7640,6 +7795,14 @@ _clutter_actor_queue_redraw_full (ClutterActor             *self,
       return;
     }
 
+  /* If our actor is unmapped with mapped clones, it might not be in a
+   * part of the hierarchy that ends up calling finish_layout on it. In
+   * this case next_redraw_clips could grow unbounded with every clipped
+   * redraw until it is mapped again.
+   */
+  if (!clutter_actor_is_mapped (self))
+    g_warn_if_fail (!volume);
+
   /* given the check above we could end up queueing a redraw on an
    * unmapped actor with mapped clones, so we cannot assume that
    * get_stage() will return a Stage
@@ -7817,7 +7980,7 @@ clutter_actor_queue_redraw_with_clip (ClutterActor       *self,
 
   g_return_if_fail (CLUTTER_IS_ACTOR (self));
 
-  if (clip == NULL)
+  if (clip == NULL || !clutter_actor_is_mapped (self))
     {
       clutter_actor_queue_redraw (self);
       return;
@@ -8693,7 +8856,6 @@ clutter_actor_adjust_allocation (ClutterActor    *self,
         clutter_content_get_preferred_size (self->priv->content, &nat_width, &nat_height);
     }
 
-#ifdef CLUTTER_ENABLE_DEBUG
   /* warn about underallocations */
   if (_clutter_diagnostic_enabled () &&
       (floorf (min_width - alloc_width) > 0 ||
@@ -8718,7 +8880,6 @@ clutter_actor_adjust_allocation (ClutterActor    *self,
                      min_width, min_height);
         }
     }
-#endif
 
   clutter_actor_adjust_width (self,
                               &min_width,
@@ -9544,7 +9705,12 @@ clutter_actor_get_fixed_position (ClutterActor *self,
  * @self: A #ClutterActor
  * @rect: (out): return location for the transformed bounding rect
  *
- * Gets the transformed bounding rect of an actor, in pixels relative to the stage.
+ * Gets the transformed bounding rect of an actor, in pixels relative to the
+ * stage. Using this outside of paint() may result in outdated results.
+ *
+ * The result can only be assumed valid inside a paint() method, or an
+ * allocate() function of an actor that explicitly gets allocated after @self;
+ * anywhere else, it may be out-of-date.
  */
 void
 clutter_actor_get_transformed_extents (ClutterActor    *self,
@@ -11530,7 +11696,9 @@ clutter_actor_destroy_all_children (ClutterActor *self)
 
   while (self->priv->first_child != NULL)
     {
+#ifndef G_DISABLE_ASSERT
       gint prev_n_children = self->priv->n_children;
+#endif
 
       clutter_actor_destroy (self->priv->first_child);
 
@@ -11673,19 +11841,33 @@ clutter_actor_set_child_above_sibling (ClutterActor *self,
       (sibling != NULL && CLUTTER_ACTOR_IN_DESTRUCTION (sibling)))
     return;
 
-  /* we don't want to change the state of child, or emit signals, or
+  /* The child is already the last */
+  if (sibling == NULL && self->priv->last_child == child)
+    return;
+
+  /* The child is already above the sibling */
+  if (sibling != NULL && child->priv->prev_sibling == sibling)
+    return;
+
+  /* we don't want to change the state of child, or emit all signals, or
    * regenerate ChildMeta instances here, but we still want to follow
    * the correct sequence of steps encoded in remove_child() and
    * add_child(), so that correctness is ensured, and we only go
    * through one known code path.
+   * The only signals we care about are the first/last-child notifications,
+   * but we only emit them after the children are reordered so that we won't
+   * emit something while the child is temporarily unparented.
    */
   g_object_ref (child);
-  clutter_actor_remove_child_internal (self, child, 0);
+  g_object_freeze_notify (G_OBJECT (child));
+  clutter_actor_remove_child_internal (self, child,
+                                       REMOVE_CHILD_NOTIFY_FIRST_LAST);
   clutter_actor_add_child_internal (self, child,
                                     ADD_CHILD_NOTIFY_FIRST_LAST,
                                     insert_child_above,
                                     sibling);
-  g_object_unref(child);
+  g_object_thaw_notify (G_OBJECT (child));
+  g_object_unref (child);
 
   clutter_actor_queue_relayout (self);
 }
@@ -11723,14 +11905,25 @@ clutter_actor_set_child_below_sibling (ClutterActor *self,
       (sibling != NULL && CLUTTER_ACTOR_IN_DESTRUCTION (sibling)))
     return;
 
+  /* The child is already the first */
+  if (sibling == NULL && self->priv->first_child == child)
+    return;
+
+  /* The child is already below the sibling */
+  if (sibling != NULL && child->priv->next_sibling == sibling)
+    return;
+
   /* see the comment in set_child_above_sibling() */
   g_object_ref (child);
-  clutter_actor_remove_child_internal (self, child, 0);
+  g_object_freeze_notify (G_OBJECT (child));
+  clutter_actor_remove_child_internal (self, child,
+                                       REMOVE_CHILD_NOTIFY_FIRST_LAST);
   clutter_actor_add_child_internal (self, child,
                                     ADD_CHILD_NOTIFY_FIRST_LAST,
                                     insert_child_below,
                                     sibling);
-  g_object_unref(child);
+  g_object_thaw_notify (G_OBJECT (child));
+  g_object_unref (child);
 
   clutter_actor_queue_relayout (self);
 }
@@ -11761,12 +11954,18 @@ clutter_actor_set_child_at_index (ClutterActor *self,
       CLUTTER_ACTOR_IN_DESTRUCTION (child))
     return;
 
+  if (clutter_actor_get_child_at_index (self, index_) == child)
+    return;
+
   g_object_ref (child);
-  clutter_actor_remove_child_internal (self, child, 0);
+  g_object_freeze_notify (G_OBJECT (child));
+  clutter_actor_remove_child_internal (self, child,
+                                       REMOVE_CHILD_NOTIFY_FIRST_LAST);
   clutter_actor_add_child_internal (self, child,
                                     ADD_CHILD_NOTIFY_FIRST_LAST,
                                     insert_child_at_index,
                                     GINT_TO_POINTER (index_));
+  g_object_thaw_notify (G_OBJECT (child));
   g_object_unref (child);
 
   clutter_actor_queue_relayout (self);
@@ -11834,6 +12033,10 @@ clutter_actor_event (ClutterActor       *actor,
       signal_num = KEY_RELEASE_EVENT;
       detail = quark_key;
       break;
+    case CLUTTER_KEY_STATE:
+      signal_num = -1;
+      detail = quark_key;
+      break;
     case CLUTTER_MOTION:
       signal_num = MOTION_EVENT;
       detail = quark_motion;
@@ -11868,6 +12071,7 @@ clutter_actor_event (ClutterActor       *actor,
     case CLUTTER_PAD_BUTTON_RELEASE:
     case CLUTTER_PAD_STRIP:
     case CLUTTER_PAD_RING:
+    case CLUTTER_PAD_DIAL:
       signal_num = -1;
       detail = quark_pad;
       break;
@@ -13752,7 +13956,8 @@ clutter_actor_add_action_full (ClutterActor      *self,
   g_return_if_fail (name != NULL);
   g_return_if_fail (CLUTTER_IS_ACTION (action));
   g_return_if_fail (phase == CLUTTER_PHASE_BUBBLE ||
-                    phase == CLUTTER_PHASE_CAPTURE);
+                    phase == CLUTTER_PHASE_CAPTURE ||
+                    phase == CLUTTER_PHASE_TARGET);
 
   clutter_actor_meta_set_name (CLUTTER_ACTOR_META (action), name);
   clutter_actor_add_action_internal (self, action, phase);
@@ -14909,13 +15114,15 @@ update_resource_scale (ClutterActor *self,
   if (old_resource_scale == -1.f)
     return;
 
+  g_signal_emit (self, actor_signals[REAL_RESOURCE_SCALE_CHANGED], 0);
+
   if (ceilf (old_resource_scale) != ceilf (priv->resource_scale))
     g_signal_emit (self, actor_signals[RESOURCE_SCALE_CHANGED], 0);
 }
 
 void
 clutter_actor_finish_layout (ClutterActor *self,
-                             gboolean      use_max_scale)
+                             int           phase)
 {
   ClutterActorPrivate *priv = self->priv;
   ClutterActor *child;
@@ -14954,7 +15161,7 @@ clutter_actor_finish_layout (ClutterActor *self,
   if (priv->needs_update_stage_views)
     {
       update_stage_views (self);
-      update_resource_scale (self, use_max_scale);
+      update_resource_scale (self, phase);
 
       priv->needs_update_stage_views = FALSE;
     }
@@ -14970,7 +15177,7 @@ clutter_actor_finish_layout (ClutterActor *self,
   priv->needs_finish_layout = FALSE;
 
   for (child = priv->first_child; child; child = child->priv->next_sibling)
-    clutter_actor_finish_layout (child, use_max_scale);
+    clutter_actor_finish_layout (child, phase);
 }
 
 /**
@@ -15072,7 +15279,7 @@ clutter_actor_pick_frame_clock (ClutterActor  *self,
 {
   ClutterActorPrivate *priv = self->priv;
   GList *stage_views_list;
-  float max_refresh_rate = 0.0;
+  int max_priority = -1;
   ClutterStageView *best_view = NULL;
   GList *l;
 
@@ -15089,13 +15296,13 @@ clutter_actor_pick_frame_clock (ClutterActor  *self,
   for (l = stage_views_list; l; l = l->next)
     {
       ClutterStageView *view = CLUTTER_STAGE_VIEW (l->data);
-      float refresh_rate;
+      int priority;
 
-      refresh_rate = clutter_stage_view_get_refresh_rate (view);
-      if (refresh_rate > max_refresh_rate)
+      priority = clutter_stage_view_get_priority (view);
+      if (priority > max_priority)
         {
           best_view = view;
-          max_refresh_rate = refresh_rate;
+          max_priority = priority;
         }
     }
 
@@ -15234,6 +15441,12 @@ clutter_actor_get_child_at_index (ClutterActor *self,
   g_return_val_if_fail (CLUTTER_IS_ACTOR (self), NULL);
   g_return_val_if_fail (index_ <= self->priv->n_children, NULL);
 
+  if (index_ == 0)
+    return self->priv->first_child;
+
+  if (index_ == self->priv->n_children - 1)
+    return self->priv->last_child;
+
   for (iter = self->priv->first_child, i = 0;
        iter != NULL && i < index_;
        iter = iter->priv->next_sibling, i += 1)
@@ -15282,31 +15495,6 @@ _clutter_actor_foreach_child (ClutterActor           *self,
 
   return cont;
 }
-
-#if 0
-/* For debugging purposes this gives us a simple way to print out
- * the scenegraph e.g in gdb using:
- * [|
- *   _clutter_actor_traverse (stage,
- *                            0,
- *                            clutter_debug_print_actor_cb,
- *                            NULL,
- *                            NULL);
- * |]
- */
-static ClutterActorTraverseVisitFlags
-clutter_debug_print_actor_cb (ClutterActor *actor,
-                              int depth,
-                              void *user_data)
-{
-  g_print ("%*s%s:%p\n",
-           depth * 2, "",
-           _clutter_actor_get_debug_name (actor),
-           actor);
-
-  return CLUTTER_ACTOR_TRAVERSE_VISIT_CONTINUE;
-}
-#endif
 
 static void
 _clutter_actor_traverse_breadth (ClutterActor           *actor,
@@ -16408,6 +16596,10 @@ transition_closure_free (gpointer data)
 
       timeline = CLUTTER_TIMELINE (clos->transition);
 
+      g_signal_emit (clos->actor, actor_signals[TRANSITION_REMOVED], 0,
+                     clos->transition,
+                     clos->is_finished);
+
       /* we disconnect the signal handler before stopping the timeline,
        * so that we don't end up inside on_transition_stopped() from
        * a call to g_hash_table_remove().
@@ -16460,6 +16652,7 @@ on_transition_stopped (ClutterTransition *transition,
        * ClutterTransition, which is RUN_LAST, and thus will
        * be called after this handler
        */
+      clos->is_finished = is_finished;
       g_hash_table_remove (info->transitions, clos->name);
     }
 
@@ -16679,7 +16872,6 @@ _clutter_actor_create_transition (ClutterActor *actor,
       clutter_timeline_set_duration (timeline, info->cur_state->easing_duration);
       clutter_timeline_set_progress_mode (timeline, info->cur_state->easing_mode);
 
-#ifdef CLUTTER_ENABLE_DEBUG
       if (CLUTTER_HAS_DEBUG (ANIMATION))
         {
           g_autofree char *initial_v = NULL;
@@ -16699,7 +16891,6 @@ _clutter_actor_create_transition (ClutterActor *actor,
                         info->cur_state->easing_delay,
                         initial_v, final_v);
         }
-#endif /* CLUTTER_ENABLE_DEBUG */
 
       /* this will start the transition as well */
       clutter_actor_add_transition_internal (actor, pspec->name, res);
@@ -17886,18 +18077,6 @@ clutter_actor_get_content_repeat (ClutterActor *self)
   return self->priv->content_repeat;
 }
 
-static ClutterColorState *
-get_default_color_state (ClutterActor *self)
-{
-  ClutterContext *context = clutter_actor_get_context (self);
-  ClutterColorManager *color_manager =
-    clutter_context_get_color_manager (context);
-  ClutterColorState *color_state =
-    clutter_color_manager_get_default_color_state (color_manager);
-
-  return color_state;
-}
-
 static void
 clutter_actor_set_color_state_internal (ClutterActor      *self,
                                         ClutterColorState *color_state)
@@ -17917,11 +18096,12 @@ clutter_actor_set_color_state_internal (ClutterActor      *self,
 void
 clutter_actor_unset_color_state (ClutterActor *self)
 {
+  ClutterContext *context = clutter_actor_get_context (self);
   ClutterColorState *default_color_state;
 
   g_return_if_fail (CLUTTER_IS_ACTOR (self));
 
-  default_color_state = get_default_color_state (self);
+  default_color_state = clutter_context_get_default_color_state (context);
   clutter_actor_set_color_state_internal (self, default_color_state);
 }
 
@@ -18162,6 +18342,79 @@ clutter_actor_has_mapped_clones (ClutterActor *self)
     }
 
   return FALSE;
+}
+
+void
+clutter_actor_foreach_mapped_clone (ClutterActor          *self,
+                                    ClutterActorCloneFunc  callback,
+                                    gpointer               user_data)
+{
+  ClutterActor *source;
+
+  g_return_if_fail (CLUTTER_IS_ACTOR (self));
+  g_return_if_fail (callback != NULL);
+
+  if (self->priv->in_cloned_branch == 0)
+    return;
+
+  for (source = self; source; source = source->priv->parent)
+    {
+      if (source->priv->clones)
+        {
+          GHashTableIter iter;
+          gpointer key;
+
+          g_hash_table_iter_init (&iter, source->priv->clones);
+          while (g_hash_table_iter_next (&iter, &key, NULL))
+            {
+              ClutterActor *clone = key;
+
+              if (clutter_actor_is_mapped (clone))
+                callback (source, clone, user_data);
+            }
+        }
+
+      if (!clutter_actor_is_visible (source))
+        return;
+    }
+}
+
+static void
+clutter_actor_invalidate_paint_cache_internal (ClutterActor *self)
+{
+  ClutterActorPrivate *priv = self->priv;
+
+  if (CLUTTER_ACTOR_IN_DESTRUCTION (self))
+    return;
+
+  priv->is_dirty = TRUE;
+  priv->effect_to_redraw = NULL;
+
+  if (priv->clones)
+    {
+      GHashTableIter iter;
+      gpointer key;
+
+      g_hash_table_iter_init (&iter, priv->clones);
+      while (g_hash_table_iter_next (&iter, &key, NULL))
+        {
+          ClutterActor *clone = key;
+
+          if (clutter_actor_is_mapped (clone))
+            clutter_actor_invalidate_paint_cache_internal (clone);
+        }
+    }
+
+  if (clutter_actor_is_visible (self) && priv->parent)
+    clutter_actor_invalidate_paint_cache_internal (priv->parent);
+}
+
+void
+clutter_actor_invalidate_paint_cache (ClutterActor *self)
+{
+  g_return_if_fail (CLUTTER_IS_ACTOR (self));
+
+  clutter_actor_invalidate_paint_cache_internal (self);
 }
 
 static void
@@ -18528,6 +18781,7 @@ clutter_actor_set_accessible (ClutterActor *self,
         {
           g_object_remove_weak_pointer (G_OBJECT (self),
                                         (gpointer *)&priv->accessible);
+          g_object_run_dispose (G_OBJECT (priv->accessible));
           g_clear_object (&priv->accessible);
         }
 
@@ -18706,6 +18960,23 @@ clutter_actor_notify_transform_invalid (ClutterActor *self)
     clutter_actor_queue_redraw (self);
 }
 
+
+/**
+ * clutter_actor_class_get_binding_pool:
+ * @actor_class: A #ClutterActor class
+ *
+ * Gets the [class@Clutter.BindingPool] for the actor type
+ *
+ * Returns: (transfer none): A binding pool for this class/type
+ **/
+ClutterBindingPool *
+clutter_actor_class_get_binding_pool (ClutterActorClass *actor_class)
+{
+  g_return_val_if_fail (CLUTTER_IS_ACTOR_CLASS (actor_class), NULL);
+
+  return clutter_binding_pool_get_for_class (actor_class);
+}
+
 /**
  * clutter_actor_class_set_layout_manager_type
  * @actor_class: A #ClutterActor class
@@ -18775,7 +19046,7 @@ clutter_actor_set_accessible_name (ClutterActor *self,
   g_set_str (&priv->accessible_name, name);
 
   if (accessible)
-    g_object_notify (G_OBJECT (accessible), "accessible-name");
+    g_object_notify_by_pspec (G_OBJECT (accessible), obj_props[PROP_ACCESSIBLE_NAME]);
 
   g_object_notify_by_pspec (G_OBJECT (self), obj_props[PROP_ACCESSIBLE_NAME]);
 }
@@ -18835,7 +19106,7 @@ clutter_actor_set_accessible_role (ClutterActor *self,
   self->accessible_role = role;
 
   if (accessible)
-    g_object_notify (G_OBJECT (accessible), "accessible-role");
+    g_object_notify_by_pspec (G_OBJECT (accessible), obj_props[PROP_ACCESSIBLE_ROLE]);
 
   g_object_notify_by_pspec (G_OBJECT (self), obj_props[PROP_ACCESSIBLE_ROLE]);
 }
@@ -18947,4 +19218,36 @@ clutter_actor_remove_accessible_state (ClutterActor *actor,
 
   if (atk_state_set_remove_state (priv->accessible_state, state) && accessible)
     atk_object_notify_state_change (accessible, state, FALSE);
+}
+
+void
+clutter_actor_set_cursor_type (ClutterActor      *actor,
+                               ClutterCursorType  cursor)
+{
+  ClutterActorPrivate *priv;
+
+  g_return_if_fail (CLUTTER_IS_ACTOR (actor));
+
+  priv = clutter_actor_get_instance_private (actor);
+  priv->cursor_type = cursor;
+  g_object_notify_by_pspec (G_OBJECT (actor), obj_props[PROP_CURSOR_TYPE]);
+}
+
+ClutterCursorType
+clutter_actor_get_cursor_type (ClutterActor *actor)
+{
+  ClutterActorPrivate *priv;
+
+  g_return_val_if_fail (CLUTTER_IS_ACTOR (actor), CLUTTER_CURSOR_INHERIT);
+
+  priv = clutter_actor_get_instance_private (actor);
+
+  return priv->cursor_type;
+}
+
+ClutterCursor *
+clutter_actor_get_cursor_for_sprite (ClutterActor  *actor,
+                                     ClutterSprite *sprite)
+{
+  return CLUTTER_ACTOR_GET_CLASS (actor)->get_cursor_for_sprite (actor, sprite);
 }

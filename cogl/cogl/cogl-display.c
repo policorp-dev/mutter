@@ -35,34 +35,87 @@
 
 #include "cogl/cogl-private.h"
 
-#include "cogl/cogl-display-private.h"
 #include "cogl/cogl-renderer-private.h"
-#include "cogl/winsys/cogl-winsys-private.h"
+#include "cogl/winsys/cogl-winsys.h"
 
-
-G_DEFINE_FINAL_TYPE (CoglDisplay, cogl_display, G_TYPE_OBJECT);
-
-static const CoglWinsysVtable *
-_cogl_display_get_winsys (CoglDisplay *display)
+typedef struct _CoglDisplayPrivate
 {
-  return display->renderer->winsys_vtable;
+  CoglContext *context;
+
+  gboolean setup;
+  CoglRenderer *renderer;
+
+} CoglDisplayPrivate;
+
+enum
+{
+  PROP_0,
+  PROP_RENDERER,
+  N_PROPS
+};
+
+static GParamSpec *obj_props[N_PROPS];
+
+G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE (CoglDisplay, cogl_display, G_TYPE_OBJECT);
+
+
+static void
+cogl_display_get_property (GObject    *object,
+                           guint       prop_id,
+                           GValue     *value,
+                           GParamSpec *pspec)
+{
+  CoglDisplay *display = COGL_DISPLAY (object);
+  CoglDisplayPrivate *priv =
+    cogl_display_get_instance_private (display);
+
+  switch (prop_id)
+    {
+    case PROP_RENDERER:
+      g_value_set_object (value, priv->renderer);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
+}
+
+static void
+cogl_display_set_property (GObject      *object,
+                           guint         prop_id,
+                           const GValue *value,
+                           GParamSpec   *pspec)
+{
+  CoglDisplay *display = COGL_DISPLAY (object);
+  CoglDisplayPrivate *priv =
+    cogl_display_get_instance_private (display);
+
+  switch (prop_id)
+    {
+    case PROP_RENDERER:
+      priv->renderer = g_value_get_object (value);
+      break;
+    default:
+      G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+      break;
+    }
 }
 
 static void
 cogl_display_dispose (GObject *object)
 {
   CoglDisplay *display = COGL_DISPLAY (object);
+  CoglDisplayPrivate *priv = cogl_display_get_instance_private (display);
 
-  const CoglWinsysVtable *winsys;
-
-  if (display->setup)
+  if (priv->setup)
     {
-      winsys = _cogl_display_get_winsys (display);
-      winsys->display_destroy (display);
-      display->setup = FALSE;
+      CoglDisplayClass *class = COGL_DISPLAY_GET_CLASS (display);
+
+      class->destroy (display);
+      priv->setup = FALSE;
     }
 
-  g_clear_object (&display->renderer);
+  priv->renderer = NULL;
 
   G_OBJECT_CLASS (cogl_display_parent_class)->dispose (object);
 }
@@ -70,6 +123,9 @@ cogl_display_dispose (GObject *object)
 static void
 cogl_display_init (CoglDisplay *display)
 {
+  CoglDisplayPrivate *priv = cogl_display_get_instance_private (display);
+
+  priv->setup = FALSE;
 }
 
 static void
@@ -77,43 +133,42 @@ cogl_display_class_init (CoglDisplayClass *class)
 {
   GObjectClass *object_class = G_OBJECT_CLASS (class);
 
+  object_class->get_property = cogl_display_get_property;
+  object_class->set_property = cogl_display_set_property;
   object_class->dispose = cogl_display_dispose;
-}
 
-CoglDisplay *
-cogl_display_new (CoglRenderer *renderer)
-{
-  g_return_val_if_fail (renderer != NULL, NULL);
+  obj_props[PROP_RENDERER] =
+    g_param_spec_object ("renderer", NULL, NULL,
+                         COGL_TYPE_RENDERER,
+                         G_PARAM_READWRITE |
+                         G_PARAM_CONSTRUCT_ONLY |
+                         G_PARAM_STATIC_STRINGS);
 
-  CoglDisplay *display = g_object_new (COGL_TYPE_DISPLAY, NULL);
-
-  display->renderer = g_object_ref (renderer);
-  renderer->display = display;
-  display->setup = FALSE;
-
-  return display;
+  g_object_class_install_properties (object_class, N_PROPS, obj_props);
 }
 
 CoglRenderer *
 cogl_display_get_renderer (CoglDisplay *display)
 {
-  return display->renderer;
+  CoglDisplayPrivate *priv = cogl_display_get_instance_private (display);
+
+  return priv->renderer;
 }
 
 gboolean
 cogl_display_setup (CoglDisplay *display,
                     GError **error)
 {
-  const CoglWinsysVtable *winsys;
+  CoglDisplayPrivate *priv = cogl_display_get_instance_private (display);
+  CoglDisplayClass *class = COGL_DISPLAY_GET_CLASS (display);
 
-  if (display->setup)
+  if (priv->setup)
     return TRUE;
 
-  winsys = _cogl_display_get_winsys (display);
-  if (!winsys->display_setup (display, error))
+  if (!class->setup (display, error))
     return FALSE;
 
-  display->setup = TRUE;
+  priv->setup = TRUE;
 
   return TRUE;
 }

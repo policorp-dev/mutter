@@ -22,7 +22,7 @@
 #include "wayland/meta-wayland-actor-surface.h"
 
 #include "backends/meta-backend-private.h"
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "compositor/meta-surface-actor-wayland.h"
 #include "compositor/meta-window-actor-wayland.h"
 #include "wayland/meta-wayland-buffer.h"
@@ -94,12 +94,14 @@ meta_wayland_actor_surface_dispose (GObject *object)
 static void
 meta_wayland_actor_surface_assigned (MetaWaylandSurfaceRole *surface_role)
 {
+  MetaWaylandActorSurface *actor_surface =
+    META_WAYLAND_ACTOR_SURFACE (surface_role);
   MetaWaylandActorSurfacePrivate *priv =
-    meta_wayland_actor_surface_get_instance_private (META_WAYLAND_ACTOR_SURFACE (surface_role));
+    meta_wayland_actor_surface_get_instance_private (actor_surface);
   MetaWaylandSurface *surface =
     meta_wayland_surface_role_get_surface (surface_role);
 
-  meta_wayland_actor_surface_reset_actor (META_WAYLAND_ACTOR_SURFACE (surface_role));
+  meta_wayland_actor_surface_reset_actor (actor_surface);
 
   if (wl_list_empty (&surface->unassigned.pending_frame_callback_list))
     return;
@@ -181,12 +183,10 @@ meta_wayland_actor_surface_real_sync_actor_state (MetaWaylandActorSurface *actor
   buffer = meta_wayland_surface_get_buffer (surface);
   if (buffer)
     {
-      CoglSnippet *snippet;
       gboolean is_y_inverted;
       ClutterColorState *color_state;
       MetaMultiTexture *texture;
 
-      snippet = meta_wayland_buffer_create_snippet (buffer);
       is_y_inverted = meta_wayland_buffer_is_y_inverted (buffer);
 
       color_state =
@@ -200,10 +200,11 @@ meta_wayland_actor_surface_real_sync_actor_state (MetaWaylandActorSurface *actor
       texture = meta_wayland_surface_get_texture (surface);
       meta_shaped_texture_set_texture (stex, texture);
       meta_shaped_texture_set_color_state (stex, color_state);
-      meta_shaped_texture_set_snippet (stex, snippet);
       meta_shaped_texture_set_is_y_inverted (stex, is_y_inverted);
       meta_shaped_texture_set_buffer_scale (stex, surface->applied_state.scale);
-      g_clear_object (&snippet);
+      meta_shaped_texture_set_color_repr (stex,
+                                          surface->applied_state.premult,
+                                          surface->applied_state.coeffs);
     }
   else
     {
@@ -250,6 +251,21 @@ meta_wayland_actor_surface_real_sync_actor_state (MetaWaylandActorSurface *actor
     else
       {
         meta_surface_actor_set_opaque_region (surface_actor, NULL);
+      }
+
+    if (surface->background_blur_region)
+      {
+        g_autoptr (MtkRegion) background_blur_region = NULL;
+
+        background_blur_region =
+          mtk_region_copy (surface->background_blur_region);
+        mtk_region_intersect_rectangle (background_blur_region, &surface_rect);
+        meta_surface_actor_set_background_blur_region (surface_actor,
+                                                       background_blur_region);
+      }
+    else
+      {
+        meta_surface_actor_set_background_blur_region (surface_actor, NULL);
       }
   }
 
@@ -428,6 +444,10 @@ meta_wayland_actor_surface_reset_actor (MetaWaylandActorSurface *actor_surface)
     meta_wayland_actor_surface_get_instance_private (actor_surface);
   MetaWaylandSurface *surface =
     meta_wayland_surface_role_get_surface (META_WAYLAND_SURFACE_ROLE (actor_surface));
+  MetaContext *context =
+    meta_wayland_compositor_get_context (surface->compositor);
+  MetaDisplay *display = meta_context_get_display (context);
+  MetaCompositor *compositor = meta_display_get_compositor (display);
   MetaWaylandSurface *subsurface_surface;
 
   META_WAYLAND_SURFACE_FOREACH_SUBSURFACE (&surface->applied_state,
@@ -442,7 +462,8 @@ meta_wayland_actor_surface_reset_actor (MetaWaylandActorSurface *actor_surface)
 
   clear_surface_actor (actor_surface);
 
-  priv->actor = g_object_ref_sink (meta_surface_actor_wayland_new (surface));
+  priv->actor = g_object_ref_sink (meta_surface_actor_wayland_new (compositor,
+                                                                   surface));
   priv->actor_destroyed_handler_id =
     g_signal_connect (priv->actor, "destroy",
                       G_CALLBACK (on_actor_destroyed),

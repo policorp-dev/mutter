@@ -22,16 +22,22 @@
 
 #include "config.h"
 
+#include <fcntl.h>
+#include <glib/gstdio.h>
+
 #include "meta-wayland-color-management.h"
 
 #include "backends/meta-color-device.h"
 #include "backends/meta-color-manager.h"
 #include "compositor/meta-surface-actor-wayland.h"
+#include "wayland/meta-wayland-client-private.h"
 #include "wayland/meta-wayland-private.h"
 #include "wayland/meta-wayland-versions.h"
 #include "wayland/meta-wayland-outputs.h"
 
 #include "color-management-v1-server-protocol.h"
+
+static GQuark image_desc_id_quark = 0;
 
 struct _MetaWaylandColorManager
 {
@@ -41,10 +47,16 @@ struct _MetaWaylandColorManager
 
   gulong color_state_changed_handler_id;
 
+  struct
+  {
+    GQueue *to_reuse;
+    uint32_t next_id;
+  } ids;
+
   /* struct wl_resource */
   GList *resources;
 
-  /* Key:   MetaMonitor
+  /* Key:   MetaWaylandOutput
    * Value: MetaWaylandColorManagementOutput
    */
   GHashTable *outputs;
@@ -91,7 +103,7 @@ typedef struct _MetaWaylandColorManagementSurface
 
 typedef enum _MetaWaylandImageDescriptionState
 {
-  META_WAYLAND_IMAGE_DESCRIPTION_STATE_PENDING,
+  META_WAYLAND_IMAGE_DESCRIPTION_STATE_INIT,
   META_WAYLAND_IMAGE_DESCRIPTION_STATE_READY,
   META_WAYLAND_IMAGE_DESCRIPTION_STATE_FAILED,
 } MetaWaylandImageDescriptionState;
@@ -104,6 +116,8 @@ typedef enum _MetaWaylandImageDescriptionFlags
 
 typedef struct _MetaWaylandImageDescription
 {
+  grefcount ref_count;
+
   MetaWaylandColorManager *color_manager;
   struct wl_resource *resource;
   MetaWaylandImageDescriptionState state;
@@ -124,6 +138,17 @@ typedef struct _MetaWaylandCreatorParams
   gboolean is_eotf_set;
   gboolean is_luminance_set;
 } MetaWaylandCreatorParams;
+
+typedef struct _MetaWaylandCreatorIcc
+{
+  MetaWaylandColorManager *color_manager;
+  struct wl_resource *resource;
+  struct wl_resource *image_desc_resource;
+
+  int fd;
+  uint32_t offset;
+  uint32_t length;
+} MetaWaylandCreatorIcc;
 
 static void meta_wayland_color_management_surface_free (MetaWaylandColorManagementSurface *cm_surface);
 
@@ -156,14 +181,6 @@ get_meta_color_manager (MetaWaylandColorManager *color_manager)
   return meta_backend_get_color_manager (backend);
 }
 
-static ClutterColorManager *
-get_clutter_color_manager (MetaWaylandColorManager *color_manager)
-{
-  ClutterContext *clutter_context = get_clutter_context (color_manager);
-
-  return clutter_context_get_color_manager (clutter_context);
-}
-
 static float
 scaled_uint32_to_float_chromaticity (uint32_t value)
 {
@@ -189,22 +206,26 @@ float_to_scaled_uint32 (float value)
 }
 
 static gboolean
-wayland_tf_to_clutter (enum wp_color_manager_v1_transfer_function  tf,
+wayland_tf_to_clutter (struct wl_resource                         *resource,
+                       enum wp_color_manager_v1_transfer_function  tf,
                        ClutterEOTF                                *eotf)
 {
   switch (tf)
     {
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22:
-      eotf->type = CLUTTER_EOTF_TYPE_GAMMA;
-      eotf->gamma_exp = 2.2f;
+      eotf->type = CLUTTER_EOTF_TYPE_NAMED;
+      eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_GAMMA22;
       return TRUE;
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA28:
       eotf->type = CLUTTER_EOTF_TYPE_GAMMA;
       eotf->gamma_exp = 2.8f;
       return TRUE;
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB:
+      /* Deprecated in v2 */
+      if (wl_resource_get_version (resource) >= 2)
+        return FALSE;
       eotf->type = CLUTTER_EOTF_TYPE_NAMED;
-      eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_SRGB;
+      eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_GAMMA22;
       return TRUE;
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ:
       eotf->type = CLUTTER_EOTF_TYPE_NAMED;
@@ -212,11 +233,17 @@ wayland_tf_to_clutter (enum wp_color_manager_v1_transfer_function  tf,
       return TRUE;
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886:
       eotf->type = CLUTTER_EOTF_TYPE_NAMED;
-      eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_BT709;
+      eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_BT1886;
       return TRUE;
     case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR:
       eotf->type = CLUTTER_EOTF_TYPE_NAMED;
       eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_LINEAR;
+      return TRUE;
+    case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4:
+      if (wl_resource_get_version (resource) < 2)
+        return FALSE;
+      eotf->type = CLUTTER_EOTF_TYPE_NAMED;
+      eotf->tf_name = CLUTTER_TRANSFER_FUNCTION_SRGB_PIECEWISE;
       return TRUE;
     default:
       return FALSE;
@@ -224,15 +251,24 @@ wayland_tf_to_clutter (enum wp_color_manager_v1_transfer_function  tf,
 }
 
 static enum wp_color_manager_v1_transfer_function
-clutter_tf_to_wayland (ClutterTransferFunction tf)
+clutter_tf_to_wayland (struct wl_resource      *resource,
+                       ClutterTransferFunction  tf)
 {
   switch (tf)
     {
-    case CLUTTER_TRANSFER_FUNCTION_SRGB:
-      return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB;
+    case CLUTTER_TRANSFER_FUNCTION_GAMMA22:
+      return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22;
+    case CLUTTER_TRANSFER_FUNCTION_SRGB_PIECEWISE:
+      /* We defined the wl sRGB TF as the piece-wise (which arguably is wrong),
+       * which is defined in the v2 by the less ambiguous compound power 2.4
+       */
+      if (wl_resource_get_version (resource) >= 2)
+        return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4;
+      else
+        return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB;
     case CLUTTER_TRANSFER_FUNCTION_PQ:
       return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ;
-    case CLUTTER_TRANSFER_FUNCTION_BT709:
+    case CLUTTER_TRANSFER_FUNCTION_BT1886:
       return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886;
     case CLUTTER_TRANSFER_FUNCTION_LINEAR:
       return WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR;
@@ -258,6 +294,14 @@ wayland_primaries_to_clutter (enum wp_color_manager_v1_primaries  primaries,
       colorimetry->type = CLUTTER_COLORIMETRY_TYPE_COLORSPACE;
       colorimetry->colorspace = CLUTTER_COLORSPACE_NTSC;
       return TRUE;
+    case WP_COLOR_MANAGER_V1_PRIMARIES_PAL:
+      colorimetry->type = CLUTTER_COLORIMETRY_TYPE_COLORSPACE;
+      colorimetry->colorspace = CLUTTER_COLORSPACE_PAL;
+      return TRUE;
+    case WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3:
+      colorimetry->type = CLUTTER_COLORIMETRY_TYPE_COLORSPACE;
+      colorimetry->colorspace = CLUTTER_COLORSPACE_P3;
+      return TRUE;
     default:
       return FALSE;
     }
@@ -274,6 +318,10 @@ clutter_colorspace_to_wayland (ClutterColorspace colorspace)
       return WP_COLOR_MANAGER_V1_PRIMARIES_BT2020;
     case CLUTTER_COLORSPACE_NTSC:
       return WP_COLOR_MANAGER_V1_PRIMARIES_NTSC;
+    case CLUTTER_COLORSPACE_PAL:
+      return WP_COLOR_MANAGER_V1_PRIMARIES_PAL;
+    case CLUTTER_COLORSPACE_P3:
+      return WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3;
     }
   g_assert_not_reached ();
 }
@@ -281,10 +329,9 @@ clutter_colorspace_to_wayland (ClutterColorspace colorspace)
 static ClutterColorState *
 get_default_color_state (MetaWaylandColorManager *color_manager)
 {
-  ClutterColorManager *clutter_color_manager =
-    get_clutter_color_manager (color_manager);
+  ClutterContext *clutter_context = get_clutter_context (color_manager);
 
-  return clutter_color_manager_get_default_color_state (clutter_color_manager);
+  return clutter_context_get_default_color_state (clutter_context);
 }
 
 static ClutterColorState *
@@ -312,52 +359,124 @@ meta_wayland_image_description_new (MetaWaylandColorManager *color_manager,
   MetaWaylandImageDescription *image_desc;
 
   image_desc = g_new0 (MetaWaylandImageDescription, 1);
+  image_desc->state = META_WAYLAND_IMAGE_DESCRIPTION_STATE_INIT;
   image_desc->color_manager = color_manager;
   image_desc->resource = resource;
 
-  return image_desc;
-}
-
-static MetaWaylandImageDescription *
-meta_wayland_image_description_new_failed (MetaWaylandColorManager            *color_manager,
-                                           struct wl_resource                 *resource,
-                                           enum wp_image_description_v1_cause  cause,
-                                           const char                         *message)
-{
-  MetaWaylandImageDescription *image_desc;
-
-  image_desc = meta_wayland_image_description_new (color_manager, resource);
-  image_desc->state = META_WAYLAND_IMAGE_DESCRIPTION_STATE_FAILED;
-  image_desc->has_info = FALSE;
-  wp_image_description_v1_send_failed (resource, cause, message);
+  g_ref_count_init (&image_desc->ref_count);
 
   return image_desc;
 }
 
 static MetaWaylandImageDescription *
-meta_wayland_image_description_new_color_state (MetaWaylandColorManager          *color_manager,
-                                                struct wl_resource               *resource,
-                                                ClutterColorState                *color_state,
-                                                MetaWaylandImageDescriptionFlags  flags)
+meta_wayland_image_description_ref (MetaWaylandImageDescription *image_desc)
 {
-  MetaWaylandImageDescription *image_desc;
-
-  image_desc = meta_wayland_image_description_new (color_manager, resource);
-  image_desc->state = META_WAYLAND_IMAGE_DESCRIPTION_STATE_READY;
-  image_desc->has_info = !!(flags & META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_ALLOW_INFO);
-  image_desc->color_state = g_object_ref (color_state);
-  wp_image_description_v1_send_ready (resource,
-                                      clutter_color_state_get_id (color_state));
-
+  g_ref_count_inc (&image_desc->ref_count);
   return image_desc;
 }
 
 static void
-meta_wayland_image_description_free (MetaWaylandImageDescription *image_desc)
+meta_wayland_image_description_unref (MetaWaylandImageDescription *image_desc)
 {
-  g_clear_object (&image_desc->color_state);
+  if (g_ref_count_dec (&image_desc->ref_count))
+    {
+      g_clear_object (&image_desc->color_state);
+      free (image_desc);
+    }
+}
 
-  free (image_desc);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (MetaWaylandImageDescription,
+                               meta_wayland_image_description_unref)
+
+static void
+meta_wayland_image_description_set_failed (MetaWaylandImageDescription        *image_desc,
+                                           enum wp_image_description_v1_cause  cause,
+                                           const char                         *message)
+{
+  g_return_if_fail (image_desc->state == META_WAYLAND_IMAGE_DESCRIPTION_STATE_INIT);
+
+  image_desc->state = META_WAYLAND_IMAGE_DESCRIPTION_STATE_FAILED;
+  image_desc->has_info = FALSE;
+
+  if (!image_desc->resource)
+    return;
+
+  wp_image_description_v1_send_failed (image_desc->resource, cause, message);
+}
+
+static gint
+compare_ids (gconstpointer id_a,
+             gconstpointer id_b,
+             gpointer      user_data)
+{
+  return GPOINTER_TO_INT (id_a) - GPOINTER_TO_INT (id_b);
+}
+
+static void
+on_color_state_destroyed (ClutterColorState       *color_state,
+                          MetaWaylandColorManager *color_manager)
+{
+  uint32_t id = GPOINTER_TO_UINT (g_object_get_qdata (G_OBJECT (color_state),
+                                                      image_desc_id_quark));
+
+  g_queue_insert_sorted (color_manager->ids.to_reuse,
+                         GUINT_TO_POINTER (id),
+                         compare_ids, NULL);
+}
+
+static uint32_t
+get_image_description_id (ClutterColorState       *color_state,
+                          MetaWaylandColorManager *color_manager)
+{
+  uint32_t id = GPOINTER_TO_UINT (g_object_get_qdata (G_OBJECT (color_state),
+                                                      image_desc_id_quark));
+  if (id != 0)
+    return id;
+
+  if (!g_queue_is_empty (color_manager->ids.to_reuse))
+    id = GPOINTER_TO_UINT (g_queue_pop_head (color_manager->ids.to_reuse));
+  else
+    id = ++color_manager->ids.next_id;
+
+  g_object_set_qdata (G_OBJECT (color_state),
+                      image_desc_id_quark,
+                      GUINT_TO_POINTER (id));
+
+  g_signal_connect_object (G_OBJECT (color_state),
+                           "destroyed",
+                           G_CALLBACK (on_color_state_destroyed),
+                           color_manager, G_CONNECT_DEFAULT);
+
+  return id;
+}
+
+static void
+meta_wayland_image_description_set_ready (MetaWaylandImageDescription      *image_desc,
+                                          ClutterColorState                *color_state,
+                                          MetaWaylandImageDescriptionFlags  flags)
+{
+  g_return_if_fail (image_desc->state == META_WAYLAND_IMAGE_DESCRIPTION_STATE_INIT);
+
+  image_desc->state = META_WAYLAND_IMAGE_DESCRIPTION_STATE_READY;
+  image_desc->has_info = !!(flags & META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_ALLOW_INFO);
+  image_desc->color_state = g_object_ref (color_state);
+
+  if (!image_desc->resource)
+    return;
+
+  if (wl_resource_get_version (image_desc->resource) >= 2)
+    {
+      uint64_t id = clutter_color_state_get_id (image_desc->color_state);
+      wp_image_description_v1_send_ready2 (image_desc->resource,
+                                           (uint32_t) (id >> 32),
+                                           (uint32_t) (id));
+    }
+  else
+    {
+      uint32_t id = get_image_description_id (image_desc->color_state,
+                                              image_desc->color_manager);
+      wp_image_description_v1_send_ready (image_desc->resource, id);
+    }
 }
 
 static void
@@ -365,7 +484,8 @@ image_description_destructor (struct wl_resource *resource)
 {
   MetaWaylandImageDescription *image_desc = wl_resource_get_user_data (resource);
 
-  meta_wayland_image_description_free (image_desc);
+  image_desc->resource = NULL;
+  meta_wayland_image_description_unref (image_desc);
 }
 
 static void
@@ -376,8 +496,65 @@ image_description_destroy (struct wl_client   *client,
 }
 
 static void
-send_information (struct wl_resource *info_resource,
-                  ClutterColorState  *color_state)
+send_information_from_icc_profile (struct wl_resource *info_resource,
+                                   ClutterColorState  *color_state)
+{
+  ClutterColorStateIcc *color_state_icc;
+  g_autoptr (GError) error = NULL;
+  const MtkAnonymousFile *file;
+  uint32_t icc_length;
+  int icc_fd;
+
+  color_state_icc = CLUTTER_COLOR_STATE_ICC (color_state);
+
+  file = clutter_color_state_icc_get_file (color_state_icc);
+
+  icc_fd = mtk_anonymous_file_open_fd (file, MTK_ANONYMOUS_FILE_MAPMODE_PRIVATE);
+  if (icc_fd == -1)
+    {
+      g_warning ("Failed sending ICC profile, couldn't open fd: %s",
+                 g_strerror (errno));
+      return;
+    }
+
+  icc_length = mtk_anonymous_file_size (file);
+
+  wp_image_description_info_v1_send_icc_file (info_resource,
+                                              icc_fd,
+                                              icc_length);
+
+  mtk_anonymous_file_close_fd (icc_fd);
+}
+
+static void
+send_primaries (struct wl_resource     *resource,
+                const ClutterPrimaries *primaries)
+{
+  wp_image_description_info_v1_send_primaries (
+    resource,
+    float_to_scaled_uint32_chromaticity (primaries->r_x),
+    float_to_scaled_uint32_chromaticity (primaries->r_y),
+    float_to_scaled_uint32_chromaticity (primaries->g_x),
+    float_to_scaled_uint32_chromaticity (primaries->g_y),
+    float_to_scaled_uint32_chromaticity (primaries->b_x),
+    float_to_scaled_uint32_chromaticity (primaries->b_y),
+    float_to_scaled_uint32_chromaticity (primaries->w_x),
+    float_to_scaled_uint32_chromaticity (primaries->w_y));
+  wp_image_description_info_v1_send_target_primaries (
+    resource,
+    float_to_scaled_uint32_chromaticity (primaries->r_x),
+    float_to_scaled_uint32_chromaticity (primaries->r_y),
+    float_to_scaled_uint32_chromaticity (primaries->g_x),
+    float_to_scaled_uint32_chromaticity (primaries->g_y),
+    float_to_scaled_uint32_chromaticity (primaries->b_x),
+    float_to_scaled_uint32_chromaticity (primaries->b_y),
+    float_to_scaled_uint32_chromaticity (primaries->w_x),
+    float_to_scaled_uint32_chromaticity (primaries->w_y));
+}
+
+static void
+send_information_from_params (struct wl_resource *info_resource,
+                              ClutterColorState  *color_state)
 {
   enum wp_color_manager_v1_primaries primaries_named;
   enum wp_color_manager_v1_transfer_function tf;
@@ -398,28 +575,10 @@ send_information (struct wl_resource *info_resource,
                                                          primaries_named);
 
       primaries = clutter_colorspace_to_primaries (colorimetry->colorspace);
-      wp_image_description_info_v1_send_primaries (
-        info_resource,
-        float_to_scaled_uint32_chromaticity (primaries->r_x),
-        float_to_scaled_uint32_chromaticity (primaries->r_y),
-        float_to_scaled_uint32_chromaticity (primaries->g_x),
-        float_to_scaled_uint32_chromaticity (primaries->g_y),
-        float_to_scaled_uint32_chromaticity (primaries->b_x),
-        float_to_scaled_uint32_chromaticity (primaries->b_y),
-        float_to_scaled_uint32_chromaticity (primaries->w_x),
-        float_to_scaled_uint32_chromaticity (primaries->w_y));
+      send_primaries (info_resource, primaries);
       break;
     case CLUTTER_COLORIMETRY_TYPE_PRIMARIES:
-      wp_image_description_info_v1_send_primaries (
-        info_resource,
-        float_to_scaled_uint32_chromaticity (colorimetry->primaries->r_x),
-        float_to_scaled_uint32_chromaticity (colorimetry->primaries->r_y),
-        float_to_scaled_uint32_chromaticity (colorimetry->primaries->g_x),
-        float_to_scaled_uint32_chromaticity (colorimetry->primaries->g_y),
-        float_to_scaled_uint32_chromaticity (colorimetry->primaries->b_x),
-        float_to_scaled_uint32_chromaticity (colorimetry->primaries->b_y),
-        float_to_scaled_uint32_chromaticity (colorimetry->primaries->w_x),
-        float_to_scaled_uint32_chromaticity (colorimetry->primaries->w_y));
+      send_primaries (info_resource, colorimetry->primaries);
       break;
     }
 
@@ -427,14 +586,11 @@ send_information (struct wl_resource *info_resource,
   switch (eotf->type)
     {
     case CLUTTER_EOTF_TYPE_NAMED:
-      tf = clutter_tf_to_wayland (eotf->tf_name);
+      tf = clutter_tf_to_wayland (info_resource, eotf->tf_name);
       wp_image_description_info_v1_send_tf_named (info_resource, tf);
       break;
     case CLUTTER_EOTF_TYPE_GAMMA:
-      if (G_APPROX_VALUE (eotf->gamma_exp, 2.2f, 0.0001f))
-        wp_image_description_info_v1_send_tf_named (info_resource,
-                                                    WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22);
-      else if (G_APPROX_VALUE (eotf->gamma_exp, 2.8f, 0.0001f))
+      if (G_APPROX_VALUE (eotf->gamma_exp, 2.8f, 0.0001f))
         wp_image_description_info_v1_send_tf_named (info_resource,
                                                     WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA28);
       else
@@ -448,6 +604,21 @@ send_information (struct wl_resource *info_resource,
                                                 float_to_scaled_uint32 (lum->min),
                                                 (uint32_t) lum->max,
                                                 (uint32_t) lum->ref);
+  wp_image_description_info_v1_send_target_luminance (info_resource,
+                                                      float_to_scaled_uint32 (lum->min),
+                                                      (uint32_t) lum->max);
+}
+
+static void
+send_information (struct wl_resource *info_resource,
+                  ClutterColorState  *color_state)
+{
+  if (CLUTTER_IS_COLOR_STATE_ICC (color_state))
+    send_information_from_icc_profile (info_resource, color_state);
+  else if (CLUTTER_IS_COLOR_STATE_PARAMS (color_state))
+    send_information_from_params (info_resource, color_state);
+  else
+    g_assert_not_reached ();
 }
 
 static void
@@ -541,8 +712,18 @@ update_preferred_color_state (MetaWaylandColorManagementSurface *cm_surface)
     {
       struct wl_resource *resource = l->data;
 
-      wp_color_management_surface_feedback_v1_send_preferred_changed (resource,
-                                                                      clutter_color_state_get_id (color_state));
+      if (wl_resource_get_version (resource) >= 2)
+        {
+          int64_t id = clutter_color_state_get_id (color_state);
+          wp_color_management_surface_feedback_v1_send_preferred_changed2 (resource,
+                                                                           (uint32_t) (id >> 32),
+                                                                           (uint32_t) (id));
+        }
+      else
+        {
+          uint32_t id = get_image_description_id (color_state, color_manager);
+          wp_color_management_surface_feedback_v1_send_preferred_changed (resource, id);
+        }
     }
 }
 
@@ -613,6 +794,8 @@ meta_wayland_color_management_surface_free (MetaWaylandColorManagementSurface *c
 
   g_hash_table_remove (cm_surface->color_manager->surfaces,
                        cm_surface->surface);
+
+  g_clear_object (&cm_surface->preferred_color_state);
 
   free (cm_surface);
 }
@@ -764,9 +947,7 @@ meta_wayland_color_management_output_new (MetaWaylandColorManager *color_manager
                       G_CALLBACK (on_output_destroyed),
                       cm_output);
 
-  g_hash_table_insert (color_manager->outputs,
-                       meta_wayland_output_get_monitor (output),
-                       cm_output);
+  g_hash_table_insert (color_manager->outputs, output, cm_output);
 
   return cm_output;
 }
@@ -788,8 +969,7 @@ meta_wayland_color_management_output_free (MetaWaylandColorManagementOutput *cm_
   g_clear_signal_handler (&cm_output->output_destroyed_handler_id,
                           cm_output->output);
 
-  g_hash_table_remove (cm_output->color_manager->outputs,
-                       meta_wayland_output_get_monitor (cm_output->output));
+  g_hash_table_remove (cm_output->color_manager->outputs, cm_output->output);
 
   free (cm_output);
 }
@@ -800,8 +980,7 @@ ensure_color_management_output (MetaWaylandColorManager *color_manager,
 {
   MetaWaylandColorManagementOutput *cm_output;
 
-  cm_output = g_hash_table_lookup (color_manager->outputs,
-                                   meta_wayland_output_get_monitor (output));
+  cm_output = g_hash_table_lookup (color_manager->outputs, output);
   if (cm_output)
     return cm_output;
 
@@ -834,11 +1013,14 @@ color_management_output_get_image_description (struct wl_client   *client,
 {
   MetaWaylandColorManagementOutput *cm_output =
     wl_resource_get_user_data (resource);
-  MetaWaylandCompositor *compositor = wl_client_get_user_data (client);
+  MetaWaylandClient *wayland_client = meta_get_wayland_client (client);
+  MetaContext *context = meta_wayland_client_get_context (wayland_client);
+  MetaWaylandCompositor *compositor =
+    meta_context_get_wayland_compositor (context);
   MetaWaylandColorManager *color_manager =
     g_object_get_data (G_OBJECT (compositor), "-meta-wayland-color-manager");
   struct wl_resource *image_desc_resource;
-  MetaWaylandImageDescription *image_desc;
+  g_autoptr (MetaWaylandImageDescription) image_desc = NULL;
 
   image_desc_resource =
     wl_resource_create (client,
@@ -846,31 +1028,30 @@ color_management_output_get_image_description (struct wl_client   *client,
                         wl_resource_get_version (resource),
                         id);
 
+  image_desc = meta_wayland_image_description_new (color_manager,
+                                                   image_desc_resource);
+
   if (cm_output)
     {
       MetaMonitor *monitor = meta_wayland_output_get_monitor (cm_output->output);
       ClutterColorState *color_state =
         get_output_color_state (color_manager, monitor);
 
-      image_desc =
-        meta_wayland_image_description_new_color_state (color_manager,
-                                                        image_desc_resource,
-                                                        color_state,
-                                                        META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_DEFAULT |
-                                                        META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_ALLOW_INFO);
+      meta_wayland_image_description_set_ready (image_desc,
+                                                color_state,
+                                                META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_DEFAULT |
+                                                META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_ALLOW_INFO);
     }
   else
     {
-      image_desc =
-        meta_wayland_image_description_new_failed (color_manager,
-                                                   image_desc_resource,
-                                                   WP_IMAGE_DESCRIPTION_V1_CAUSE_NO_OUTPUT,
-                                                   "Underlying output object has been destroyed");
+      meta_wayland_image_description_set_failed (image_desc,
+                                                 WP_IMAGE_DESCRIPTION_V1_CAUSE_NO_OUTPUT,
+                                                 "Underlying output object has been destroyed");
     }
 
   wl_resource_set_implementation (image_desc_resource,
                                   &meta_wayland_image_description_interface,
-                                  image_desc,
+                                  g_steal_pointer (&image_desc),
                                   image_description_destructor);
 }
 
@@ -879,6 +1060,169 @@ static const struct wp_color_management_output_v1_interface
 {
   color_management_output_destroy,
   color_management_output_get_image_description,
+};
+
+static MetaWaylandCreatorIcc *
+meta_wayland_creator_icc_new (MetaWaylandColorManager *color_manager,
+                              struct wl_resource      *resource)
+{
+  MetaWaylandCreatorIcc *creator_icc;
+
+  creator_icc = g_new0 (MetaWaylandCreatorIcc, 1);
+  creator_icc->color_manager = color_manager;
+  creator_icc->resource = resource;
+  creator_icc->fd = -1;
+
+  return creator_icc;
+}
+
+static void
+meta_wayland_creator_icc_free (MetaWaylandCreatorIcc *creator_icc)
+{
+  g_clear_fd (&creator_icc->fd, NULL);
+  g_free (creator_icc);
+}
+
+static void
+on_icc_create_bytes_read (GObject      *source_object,
+                          GAsyncResult *result,
+                          gpointer      user_data)
+{
+  g_autoptr (MetaWaylandImageDescription) image_desc = user_data;
+  ClutterContext *clutter_context =
+    get_clutter_context (image_desc->color_manager);
+  g_autoptr (ClutterColorState) color_state = NULL;
+  g_autoptr (GError) error = NULL;
+  g_autofree uint8_t *icc_bytes = NULL;
+  uint32_t icc_length;
+
+  if (meta_read_bytes_finish (result, &icc_bytes, &icc_length, &error))
+    {
+      color_state = clutter_color_state_icc_new (clutter_context,
+                                                 icc_bytes,
+                                                 icc_length,
+                                                 &error);
+    }
+
+  if (color_state)
+    {
+      meta_wayland_image_description_set_ready (image_desc,
+                                                color_state,
+                                                META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_DEFAULT);
+    }
+  else
+    {
+      meta_wayland_image_description_set_failed (image_desc,
+                                                 WP_IMAGE_DESCRIPTION_V1_CAUSE_OPERATING_SYSTEM,
+                                                 error->message);
+    }
+}
+
+static void
+creator_icc_create (struct wl_client   *client,
+                    struct wl_resource *resource,
+                    uint32_t            id)
+{
+  MetaWaylandCreatorIcc *creator_icc = wl_resource_get_user_data (resource);
+  MetaWaylandColorManager *color_manager = creator_icc->color_manager;
+  struct wl_resource *image_desc_resource;
+  g_autoptr (MetaWaylandImageDescription) image_desc = NULL;
+
+  if (creator_icc->fd == -1)
+    {
+      wl_resource_post_error (resource,
+                              WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_INCOMPLETE_SET,
+                              "The ICC file has not been set");
+      return;
+    }
+
+  image_desc_resource =
+    wl_resource_create (client,
+                        &wp_image_description_v1_interface,
+                        wl_resource_get_version (resource),
+                        id);
+
+  image_desc = meta_wayland_image_description_new (color_manager,
+                                                   image_desc_resource);
+
+  wl_resource_set_implementation (image_desc_resource,
+                                  &meta_wayland_image_description_interface,
+                                  meta_wayland_image_description_ref (image_desc),
+                                  image_description_destructor);
+
+  meta_read_bytes (creator_icc->fd,
+                   creator_icc->offset,
+                   creator_icc->length,
+                   on_icc_create_bytes_read,
+                   meta_wayland_image_description_ref (image_desc));
+
+  wl_resource_destroy (resource);
+}
+
+static void
+creator_icc_set_icc_file (struct wl_client   *client,
+                          struct wl_resource *resource,
+                          int32_t             fd,
+                          uint32_t            offset,
+                          uint32_t            length)
+{
+  MetaWaylandCreatorIcc *creator_icc = wl_resource_get_user_data (resource);
+  g_autofd int icc_profile_fd = fd;
+  struct stat stat;
+  int flags;
+
+  if (creator_icc->fd > 0)
+    {
+      wl_resource_post_error (resource,
+                              WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_ALREADY_SET,
+                              "The ICC file was already set");
+      return;
+    }
+
+  flags = fcntl (icc_profile_fd, F_GETFL);
+  if ((flags & O_ACCMODE) == O_WRONLY ||
+      lseek (icc_profile_fd, 0, SEEK_CUR) < 0)
+    {
+      wl_resource_post_error (resource,
+                              WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_BAD_FD,
+                              "The ICC file is not readable and seekable");
+      return;
+    }
+
+  if (length == 0 || length > (32 * 1024 * 1024))
+    {
+      wl_resource_post_error (resource,
+                              WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_BAD_SIZE,
+                              "The size is 0 or bigger than 32 MB");
+      return;
+    }
+
+  if (fstat (icc_profile_fd, &stat) == -1)
+    {
+      wl_resource_post_error (resource,
+                              WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_BAD_FD,
+                              "Couldn't fstat the ICC profile fd");
+      return;
+    }
+
+  if (stat.st_size < offset + length)
+    {
+      wl_resource_post_error (resource,
+                              WP_IMAGE_DESCRIPTION_CREATOR_ICC_V1_ERROR_OUT_OF_FILE,
+                              "ICC file shorter than expected");
+      return;
+    }
+
+  creator_icc->fd = g_steal_fd (&icc_profile_fd);
+  creator_icc->offset = offset;
+  creator_icc->length = length;
+}
+
+static const struct wp_image_description_creator_icc_v1_interface
+  meta_wayland_image_description_creator_icc_interface =
+{
+  creator_icc_create,
+  creator_icc_set_icc_file,
 };
 
 static MetaWaylandCreatorParams *
@@ -897,9 +1241,8 @@ meta_wayland_creator_params_new (MetaWaylandColorManager *color_manager,
 static void
 meta_wayland_creator_params_free (MetaWaylandCreatorParams *creator_params)
 {
-  if (creator_params->is_colorimetry_set &&
-      creator_params->colorimetry.type == CLUTTER_COLORIMETRY_TYPE_PRIMARIES)
-    g_clear_pointer (&creator_params->colorimetry.primaries, g_free);
+  if (creator_params->is_colorimetry_set)
+    clutter_colorimetry_clear (&creator_params->colorimetry);
 
   g_free (creator_params);
 }
@@ -923,7 +1266,7 @@ creator_params_create (struct wl_client   *client,
   ClutterContext *clutter_context = get_clutter_context (color_manager);
   struct wl_resource *image_desc_resource;
   g_autoptr (ClutterColorState) color_state = NULL;
-  MetaWaylandImageDescription *image_desc;
+  g_autoptr (MetaWaylandImageDescription) image_desc = NULL;
 
   if (!creator_params->is_colorimetry_set || !creator_params->is_eotf_set)
     {
@@ -945,15 +1288,15 @@ creator_params_create (struct wl_client   *client,
                                                     creator_params->eotf,
                                                     creator_params->lum);
 
-  image_desc =
-    meta_wayland_image_description_new_color_state (color_manager,
-                                                    image_desc_resource,
-                                                    color_state,
-                                                    META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_DEFAULT);
+  image_desc = meta_wayland_image_description_new (color_manager,
+                                                   image_desc_resource);
+  meta_wayland_image_description_set_ready (image_desc,
+                                            color_state,
+                                            META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_DEFAULT);
 
   wl_resource_set_implementation (image_desc_resource,
                                   &meta_wayland_image_description_interface,
-                                  image_desc,
+                                  g_steal_pointer (&image_desc),
                                   image_description_destructor);
 
   wl_resource_destroy (resource);
@@ -976,7 +1319,7 @@ creator_params_set_tf_named (struct wl_client   *client,
       return;
     }
 
-  if (!wayland_tf_to_clutter (tf, &eotf))
+  if (!wayland_tf_to_clutter (resource, tf, &eotf))
     {
       wl_resource_post_error (resource,
                               WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_TF,
@@ -1012,8 +1355,19 @@ creator_params_set_tf_power (struct wl_client   *client,
       return;
     }
 
-  creator_params->eotf.type = CLUTTER_EOTF_TYPE_GAMMA;
   creator_params->eotf.gamma_exp = scaled_uint32_to_float (eexp);
+
+  if (G_APPROX_VALUE (creator_params->eotf.gamma_exp, 2.2f, 0.0001f))
+    {
+      wayland_tf_to_clutter (resource,
+                             WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22,
+                             &creator_params->eotf);
+    }
+  else
+    {
+      creator_params->eotf.type = CLUTTER_EOTF_TYPE_GAMMA;
+    }
+
   creator_params->is_eotf_set = TRUE;
 }
 
@@ -1309,7 +1663,7 @@ color_management_surface_feedback_get_preferred (struct wl_client   *client,
   MetaWaylandColorManager *color_manager = cm_surface->color_manager;
   MetaWaylandSurface *surface = cm_surface->surface;
   struct wl_resource *image_desc_resource;
-  MetaWaylandImageDescription *image_desc;
+  g_autoptr (MetaWaylandImageDescription) image_desc = NULL;
 
   if (!surface)
     {
@@ -1325,16 +1679,16 @@ color_management_surface_feedback_get_preferred (struct wl_client   *client,
                         wl_resource_get_version (resource),
                         id);
 
-  image_desc =
-    meta_wayland_image_description_new_color_state (color_manager,
-                                                    image_desc_resource,
-                                                    cm_surface->preferred_color_state,
-                                                    META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_DEFAULT |
-                                                    META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_ALLOW_INFO);
+  image_desc = meta_wayland_image_description_new (color_manager,
+                                                   image_desc_resource);
+  meta_wayland_image_description_set_ready (image_desc,
+                                            cm_surface->preferred_color_state,
+                                            META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_DEFAULT |
+                                            META_WAYLAND_IMAGE_DESCRIPTION_FLAGS_ALLOW_INFO);
 
   wl_resource_set_implementation (image_desc_resource,
                                   &meta_wayland_image_description_interface,
-                                  image_desc,
+                                  g_steal_pointer (&image_desc),
                                   image_description_destructor);
 }
 
@@ -1400,13 +1754,34 @@ color_manager_get_surface_feedback (struct wl_client   *client,
 }
 
 static void
+creator_icc_destructor (struct wl_resource *resource)
+{
+  MetaWaylandCreatorIcc *creator_icc = wl_resource_get_user_data (resource);
+
+  meta_wayland_creator_icc_free (creator_icc);
+}
+
+static void
 color_manager_create_icc_creator (struct wl_client   *client,
                                   struct wl_resource *resource,
                                   uint32_t            id)
 {
-  wl_resource_post_error (resource,
-                          WP_COLOR_MANAGER_V1_ERROR_UNSUPPORTED_FEATURE,
-                          "ICC-based image description creator is unsupported");
+  MetaWaylandColorManager *color_manager = wl_resource_get_user_data (resource);
+  MetaWaylandCreatorIcc *creator_icc;
+  struct wl_resource *creator_resource;
+
+  creator_resource =
+    wl_resource_create (client,
+                        &wp_image_description_creator_icc_v1_interface,
+                        wl_resource_get_version (resource),
+                        id);
+
+  creator_icc = meta_wayland_creator_icc_new (color_manager, creator_resource);
+
+  wl_resource_set_implementation (creator_resource,
+                                  &meta_wayland_image_description_creator_icc_interface,
+                                  creator_icc,
+                                  creator_icc_destructor);
 }
 
 static void
@@ -1444,10 +1819,23 @@ color_manager_create_windows_scrgb (struct wl_client   *client,
 }
 
 static void
+color_manager_get_image_description (struct wl_client   *client,
+                                     struct wl_resource *resource,
+                                     uint32_t            image_description,
+                                     struct wl_resource *reference)
+{
+  /* We do not support any other protocol which creates objects of the
+   * wp_image_description_reference_v1 interface, so this won't be reached */
+  g_assert_not_reached ();
+}
+
+static void
 color_manager_send_supported_events (struct wl_resource *resource)
 {
   wp_color_manager_v1_send_supported_intent (resource,
                                              WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+  wp_color_manager_v1_send_supported_feature (resource,
+                                              WP_COLOR_MANAGER_V1_FEATURE_ICC_V2_V4);
   wp_color_manager_v1_send_supported_feature (resource,
                                               WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC);
   wp_color_manager_v1_send_supported_feature (resource,
@@ -1461,8 +1849,6 @@ color_manager_send_supported_events (struct wl_resource *resource)
   wp_color_manager_v1_send_supported_tf_named (resource,
                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA28);
   wp_color_manager_v1_send_supported_tf_named (resource,
-                                               WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB);
-  wp_color_manager_v1_send_supported_tf_named (resource,
                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
   wp_color_manager_v1_send_supported_tf_named (resource,
                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886);
@@ -1474,6 +1860,24 @@ color_manager_send_supported_events (struct wl_resource *resource)
                                                       WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
   wp_color_manager_v1_send_supported_primaries_named (resource,
                                                       WP_COLOR_MANAGER_V1_PRIMARIES_NTSC);
+  wp_color_manager_v1_send_supported_primaries_named (resource,
+                                                      WP_COLOR_MANAGER_V1_PRIMARIES_PAL);
+  wp_color_manager_v1_send_supported_primaries_named (resource,
+                                                      WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3);
+
+  if (wl_resource_get_version (resource) < 2)
+    {
+      /* Deprecated in the protocol v2, supported by us in v1 */
+      wp_color_manager_v1_send_supported_tf_named (resource,
+                                                   WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB);
+    }
+  else
+    {
+      /* This replaces what we used to call sRGB in v1 */
+      wp_color_manager_v1_send_supported_tf_named (resource,
+                                                   WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_COMPOUND_POWER_2_4);
+    }
+
   wp_color_manager_v1_send_done (resource);
 }
 
@@ -1487,6 +1891,7 @@ static const struct wp_color_manager_v1_interface
   color_manager_create_icc_creator,
   color_manager_create_parametric_creator,
   color_manager_create_windows_scrgb,
+  color_manager_get_image_description,
 };
 
 static void
@@ -1523,7 +1928,10 @@ update_output_color_state (MetaWaylandColorManager *color_manager,
   MetaWaylandColorManagementSurface *cm_surface;
   MetaWaylandOutput *wayland_output;
 
-  cm_output = g_hash_table_lookup (color_manager->outputs, monitor);
+  wayland_output = g_hash_table_lookup (color_manager->compositor->outputs,
+                                        meta_monitor_get_spec (monitor));
+
+  cm_output = g_hash_table_lookup (color_manager->outputs, wayland_output);
 
   if (cm_output)
     {
@@ -1536,9 +1944,6 @@ update_output_color_state (MetaWaylandColorManager *color_manager,
           wp_color_management_output_v1_send_image_description_changed (resource);
         }
     }
-
-  wayland_output = g_hash_table_lookup (color_manager->compositor->outputs,
-                                        meta_monitor_get_spec (monitor));
 
   g_hash_table_iter_init (&iter_surfaces, color_manager->surfaces);
   while (g_hash_table_iter_next (&iter_surfaces, NULL, (gpointer *)&cm_surface))
@@ -1571,6 +1976,10 @@ meta_wayland_color_manager_dispose (GObject *object)
 
   g_clear_pointer (&color_manager->outputs, g_hash_table_destroy);
   g_clear_pointer (&color_manager->surfaces, g_hash_table_destroy);
+
+  g_clear_pointer (&color_manager->ids.to_reuse, g_queue_free);
+
+  G_OBJECT_CLASS (meta_wayland_color_manager_parent_class)->dispose (object);
 }
 
 static void
@@ -1578,6 +1987,8 @@ meta_wayland_color_manager_init (MetaWaylandColorManager *color_manager)
 {
   color_manager->outputs = g_hash_table_new (NULL, NULL);
   color_manager->surfaces = g_hash_table_new (NULL, NULL);
+
+  color_manager->ids.to_reuse = g_queue_new ();
 }
 
 static void
@@ -1586,6 +1997,8 @@ meta_wayland_color_manager_class_init (MetaWaylandColorManagerClass *klass)
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
 
   object_class->dispose = meta_wayland_color_manager_dispose;
+
+  image_desc_id_quark = g_quark_from_static_string ("-image-desc-id");
 }
 
 static MetaWaylandColorManager *

@@ -21,7 +21,6 @@
 #include "tests/cogl-test-utils.h"
 
 #include "backends/meta-backend-private.h"
-#include "cogl/cogl-context-test-utils.h"
 
 static gboolean cogl_test_is_verbose;
 CoglContext *test_ctx;
@@ -204,7 +203,7 @@ test_utils_texture_new_with_size (CoglContext           *ctx,
                                   CoglTextureComponents  components)
 {
   CoglTexture *tex;
-  GError *skip_error = NULL;
+  g_autoptr (GError) skip_error = NULL;
 
   /* First try creating a fast-path non-sliced texture */
   tex = cogl_texture_2d_new_with_size (ctx, width, height);
@@ -212,11 +211,7 @@ test_utils_texture_new_with_size (CoglContext           *ctx,
   cogl_texture_set_components (tex, components);
 
   if (!cogl_texture_allocate (tex, &skip_error))
-    {
-      g_error_free (skip_error);
-      g_object_unref (tex);
-      tex = NULL;
-    }
+    g_clear_object (&tex);
 
   if (!tex)
     {
@@ -349,8 +344,8 @@ on_before_tests (MetaContext *context)
 {
   MetaBackend *backend = meta_context_get_backend (context);
   ClutterBackend *clutter_backend = meta_backend_get_clutter_backend (backend);
-  CoglOffscreen *offscreen;
-  CoglTexture *tex;
+  g_autoptr (CoglOffscreen) offscreen = NULL;
+  g_autoptr (CoglTexture) tex = NULL;
   GError *error = NULL;
 
   test_ctx = clutter_backend_get_cogl_context (clutter_backend);
@@ -359,7 +354,7 @@ on_before_tests (MetaContext *context)
   g_assert_nonnull (tex);
   offscreen = cogl_offscreen_new_with_texture (tex);
   g_assert_nonnull (offscreen);
-  test_fb = COGL_FRAMEBUFFER (offscreen);
+  test_fb = COGL_FRAMEBUFFER (g_steal_pointer (&offscreen));
 
   if (!cogl_framebuffer_allocate (test_fb, &error))
     g_error ("Failed to allocate framebuffer: %s", error->message);
@@ -374,7 +369,9 @@ on_before_tests (MetaContext *context)
 const char *
 test_utils_get_cogl_driver_vendor (CoglContext *context)
 {
-  return _cogl_context_get_driver_vendor (context);
+  CoglDriver *driver = cogl_context_get_driver (context);
+
+  return cogl_driver_get_vendor (driver);
 }
 
 static void

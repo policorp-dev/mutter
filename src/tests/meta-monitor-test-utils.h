@@ -24,7 +24,7 @@
 #include "tests/meta-monitor-manager-test.h"
 #include "tests/meta-test-utils.h"
 #include "backends/meta-crtc.h"
-#include "backends/meta-monitor.h"
+#include "backends/meta-monitor-private.h"
 #include "backends/meta-output.h"
 
 #define MAX_N_MODES 25
@@ -105,7 +105,8 @@ typedef struct _MonitorTestCaseOutput
   MetaTileInfo tile_info;
   gboolean dynamic_scale;
   float scale;
-  gboolean is_laptop_panel;
+  MetaConnectorType connector_type;
+  int connector_number;
   gboolean is_underscanning;
   unsigned int max_bpc;
   MetaOutputRGBRange rgb_range;
@@ -116,6 +117,7 @@ typedef struct _MonitorTestCaseOutput
   int suggested_y;
   int backlight_min;
   int backlight_max;
+  const char *sysfs_backlight;
   gboolean has_edid_info;
   MetaEdidInfo edid_info;
   uint64_t supported_color_spaces;
@@ -126,6 +128,7 @@ typedef struct _MonitorTestCaseCrtc
 {
   int current_mode;
   gboolean disable_gamma_lut;
+  gboolean enable_ctm;
 } MonitorTestCaseCrtc;
 
 typedef struct _MonitorTestCaseSetup
@@ -242,10 +245,8 @@ META_EXPORT
 const char * meta_orientation_to_string (MetaOrientation orientation);
 
 META_EXPORT
-void meta_wait_for_orientation (MetaOrientationManager *orientation_manager,
-                                MetaOrientation         orientation,
-                                unsigned int           *times_signalled_out);
-
-META_EXPORT
 void meta_wait_for_possible_orientation_change (MetaOrientationManager *orientation_manager,
                                                 unsigned int           *times_signalled_out);
+
+META_EXPORT
+void meta_fake_hotplug (MetaContext *context);

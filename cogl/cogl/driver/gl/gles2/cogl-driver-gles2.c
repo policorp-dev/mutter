@@ -33,10 +33,11 @@
 #include <string.h>
 
 #include "cogl/driver/gl/gles2/cogl-driver-gles2-private.h"
+#include "cogl/driver/gl/gles2/cogl-texture-driver-gles2-private.h"
 #include "cogl/cogl-context-private.h"
 #include "cogl/cogl-feature-private.h"
 #include "cogl/cogl-private.h"
-#include "cogl/driver/gl/cogl-util-gl-private.h"
+#include "cogl/driver/gl/cogl-texture-gl-private.h"
 
 #ifndef GL_UNSIGNED_INT_24_8
 #define GL_UNSIGNED_INT_24_8 0x84FA
@@ -96,13 +97,13 @@
 G_DEFINE_FINAL_TYPE (CoglDriverGLES2, cogl_driver_gles2, COGL_TYPE_DRIVER_GL)
 
 static CoglPixelFormat
-cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
-                                      CoglContext     *context,
+cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver_gl,
                                       CoglPixelFormat  format,
                                       GLenum          *out_glintformat,
                                       GLenum          *out_glformat,
                                       GLenum          *out_gltype)
 {
+  CoglDriver *driver = COGL_DRIVER (driver_gl);
   CoglPixelFormat required_format;
   GLenum glintformat;
   GLenum glformat = 0;
@@ -181,7 +182,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
       break;
 
     case COGL_PIXEL_FORMAT_RG_88:
-      if (cogl_context_has_feature (context, COGL_FEATURE_ID_TEXTURE_RG))
+      if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_TEXTURE_RG))
         {
           glintformat = GL_RG8;
           glformat = GL_RG;
@@ -190,8 +191,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
       else
         {
           required_format =
-            cogl_driver_gles2_pixel_format_to_gl (driver,
-                                                  context,
+            cogl_driver_gles2_pixel_format_to_gl (driver_gl,
                                                   COGL_PIXEL_FORMAT_RGB_888,
                                                   &glintformat,
                                                   &glformat,
@@ -200,8 +200,8 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
       break;
 
     case COGL_PIXEL_FORMAT_RGB_888:
-      if (_cogl_has_private_feature
-          (context, COGL_PRIVATE_FEATURE_TEXTURE_FORMAT_SIZED_RGBA))
+      if (cogl_driver_has_feature
+          (driver, COGL_FEATURE_ID_TEXTURE_FORMAT_SIZED_RGBA))
         glintformat = GL_RGB8;
       else
         glintformat = GL_RGB;
@@ -212,8 +212,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
 
     case COGL_PIXEL_FORMAT_BGR_888:
       required_format =
-        cogl_driver_gles2_pixel_format_to_gl (driver,
-                                              context,
+        cogl_driver_gles2_pixel_format_to_gl (driver_gl,
                                               COGL_PIXEL_FORMAT_RGB_888,
                                               &glintformat,
                                               &glformat,
@@ -221,7 +220,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
       break;
 
     case COGL_PIXEL_FORMAT_R_16:
-      if (cogl_context_has_feature (context, COGL_FEATURE_ID_TEXTURE_NORM16))
+      if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_TEXTURE_NORM16))
         {
           glintformat = GL_R16;
           glformat = GL_RED;
@@ -235,10 +234,10 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
       break;
 
     case COGL_PIXEL_FORMAT_RG_1616:
-      if (cogl_context_has_feature (context, COGL_FEATURE_ID_TEXTURE_NORM16))
+      if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_TEXTURE_NORM16))
         {
           /* NORM16 implies RG for GLES */
-          g_assert (cogl_context_has_feature (context, COGL_FEATURE_ID_TEXTURE_RG));
+          g_assert (cogl_driver_has_feature (driver, COGL_FEATURE_ID_TEXTURE_RG));
           glintformat = GL_RG16;
           glformat = GL_RG;
           gltype = GL_UNSIGNED_SHORT;
@@ -250,9 +249,18 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
         }
       break;
 
+    case COGL_PIXEL_FORMAT_RGBX_16161616:
+      required_format =
+        cogl_driver_gles2_pixel_format_to_gl (driver_gl,
+                                              COGL_PIXEL_FORMAT_RGBA_16161616_PRE,
+                                              &glintformat,
+                                              &glformat,
+                                              &gltype);
+      break;
+
     case COGL_PIXEL_FORMAT_RGBA_16161616:
     case COGL_PIXEL_FORMAT_RGBA_16161616_PRE:
-      if (cogl_context_has_feature (context, COGL_FEATURE_ID_TEXTURE_NORM16))
+      if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_TEXTURE_NORM16))
         {
           glintformat = GL_RGBA16;
           glformat = GL_RGBA;
@@ -267,8 +275,8 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
 
     case COGL_PIXEL_FORMAT_BGRA_8888:
     case COGL_PIXEL_FORMAT_BGRA_8888_PRE:
-      if (_cogl_has_private_feature
-          (context, COGL_PRIVATE_FEATURE_TEXTURE_FORMAT_BGRA8888))
+      if (cogl_driver_has_feature
+          (driver, COGL_FEATURE_ID_TEXTURE_FORMAT_BGRA8888))
         {
           /* Using the sized internal format GL_BGRA8 only become possible on
            * 23/06/2024 (https://registry.khronos.org/OpenGL/extensions/EXT/EXT_texture_format_BGRA8888.txt).
@@ -282,8 +290,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
       else
         {
           required_format =
-            cogl_driver_gles2_pixel_format_to_gl (driver,
-                                                  context,
+            cogl_driver_gles2_pixel_format_to_gl (driver_gl,
                                                   COGL_PIXEL_FORMAT_RGBA_8888,
                                                   &glintformat,
                                                   &glformat,
@@ -296,8 +303,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
     case COGL_PIXEL_FORMAT_XRGB_8888:
     case COGL_PIXEL_FORMAT_XBGR_8888:
       required_format =
-        cogl_driver_gles2_pixel_format_to_gl (driver,
-                                              context,
+        cogl_driver_gles2_pixel_format_to_gl (driver_gl,
                                               COGL_PIXEL_FORMAT_RGBA_8888_PRE,
                                               &glintformat,
                                               &glformat,
@@ -309,8 +315,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
     case COGL_PIXEL_FORMAT_ABGR_8888:
     case COGL_PIXEL_FORMAT_ABGR_8888_PRE:
       required_format =
-        cogl_driver_gles2_pixel_format_to_gl (driver,
-                                              context,
+        cogl_driver_gles2_pixel_format_to_gl (driver_gl,
                                               COGL_PIXEL_FORMAT_RGBA_8888 |
                                               (format & COGL_PREMULT_BIT),
                                               &glintformat,
@@ -320,8 +325,8 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
 
     case COGL_PIXEL_FORMAT_RGBA_8888:
     case COGL_PIXEL_FORMAT_RGBA_8888_PRE:
-      if (_cogl_has_private_feature
-          (context, COGL_PRIVATE_FEATURE_TEXTURE_FORMAT_SIZED_RGBA))
+      if (cogl_driver_has_feature
+          (driver, COGL_FEATURE_ID_TEXTURE_FORMAT_SIZED_RGBA))
         glintformat = GL_RGBA8;
       else
         glintformat = GL_RGBA;
@@ -355,7 +360,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
     case COGL_PIXEL_FORMAT_ABGR_2101010:
     case COGL_PIXEL_FORMAT_ABGR_2101010_PRE:
 #if G_BYTE_ORDER == G_LITTLE_ENDIAN
-      if (cogl_context_has_feature (context, COGL_FEATURE_ID_TEXTURE_RGBA1010102))
+      if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_TEXTURE_RGBA1010102))
         {
           glintformat = GL_RGB10_A2;
           glformat = GL_RGBA;
@@ -378,8 +383,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
     case COGL_PIXEL_FORMAT_ARGB_2101010:
     case COGL_PIXEL_FORMAT_ARGB_2101010_PRE:
       required_format =
-        cogl_driver_gles2_pixel_format_to_gl (driver,
-                                              context,
+        cogl_driver_gles2_pixel_format_to_gl (driver_gl,
                                               COGL_PIXEL_FORMAT_ABGR_2101010 |
                                               (format & COGL_PREMULT_BIT),
                                               &glintformat,
@@ -389,7 +393,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
 
     case COGL_PIXEL_FORMAT_RGBA_FP_16161616:
     case COGL_PIXEL_FORMAT_RGBA_FP_16161616_PRE:
-      if (cogl_context_has_feature (context, COGL_FEATURE_ID_TEXTURE_HALF_FLOAT))
+      if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_TEXTURE_HALF_FLOAT))
         {
           glintformat = GL_RGBA16F;
           glformat = GL_RGBA;
@@ -406,8 +410,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
     case COGL_PIXEL_FORMAT_XRGB_FP_16161616:
     case COGL_PIXEL_FORMAT_XBGR_FP_16161616:
       required_format =
-        cogl_driver_gles2_pixel_format_to_gl (driver,
-                                              context,
+        cogl_driver_gles2_pixel_format_to_gl (driver_gl,
                                               COGL_PIXEL_FORMAT_RGBA_FP_16161616_PRE,
                                               &glintformat,
                                               &glformat,
@@ -421,8 +424,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
     case COGL_PIXEL_FORMAT_ABGR_FP_16161616:
     case COGL_PIXEL_FORMAT_ABGR_FP_16161616_PRE:
       required_format =
-        cogl_driver_gles2_pixel_format_to_gl (driver,
-                                              context,
+        cogl_driver_gles2_pixel_format_to_gl (driver_gl,
                                               COGL_PIXEL_FORMAT_RGBA_FP_16161616 |
                                               (format & COGL_PREMULT_BIT),
                                               &glintformat,
@@ -432,7 +434,7 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
 
     case COGL_PIXEL_FORMAT_RGBA_FP_32323232:
     case COGL_PIXEL_FORMAT_RGBA_FP_32323232_PRE:
-      if (cogl_context_has_feature (context, COGL_FEATURE_ID_TEXTURE_HALF_FLOAT))
+      if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_TEXTURE_HALF_FLOAT))
         {
           glintformat = GL_RGBA32F;
           glformat = GL_RGBA;
@@ -476,9 +478,53 @@ cogl_driver_gles2_pixel_format_to_gl (CoglDriverGL    *driver,
   return required_format;
 }
 
+
+static void
+cogl_driver_gles2_prep_gl_for_pixels_download (CoglDriverGL *driver,
+                                               int           image_width,
+                                               int           pixels_rowstride,
+                                               int           pixels_bpp)
+{
+  _cogl_texture_gl_prep_alignment_for_pixels_download (COGL_DRIVER (driver),
+                                                       pixels_bpp,
+                                                       image_width,
+                                                       pixels_rowstride);
+}
+
+static gboolean
+cogl_driver_gles2_texture_size_supported (CoglDriverGL *driver,
+                                          GLenum        gl_target,
+                                          GLenum        gl_intformat,
+                                          GLenum        gl_format,
+                                          GLenum        gl_type,
+                                          int           width,
+                                          int           height)
+{
+  GLint max_size;
+
+  /* GLES doesn't support a proxy texture target so let's at least
+     check whether the size is greater than GL_MAX_TEXTURE_SIZE */
+  GE (driver, glGetIntegerv (GL_MAX_TEXTURE_SIZE, &max_size));
+
+  return width <= max_size && height <= max_size;
+}
+
+static void
+cogl_driver_gles2_query_max_texture_units (CoglDriverGL *driver,
+                                           GLint        *values,
+                                           int          *n_values)
+{
+  GE (driver, glGetIntegerv (GL_MAX_VERTEX_ATTRIBS, values + (*n_values)));
+  /* Two of the vertex attribs need to be used for the position
+     and color */
+  values[(*n_values)++] -= 2;
+
+  GE (driver, glGetIntegerv (GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS,
+                             values + (*n_values)++));
+}
+
 static CoglPixelFormat
 cogl_driver_gles2_get_read_pixels_format (CoglDriverGL    *driver,
-                                          CoglContext     *context,
                                           CoglPixelFormat  from,
                                           CoglPixelFormat  to,
                                           GLenum          *gl_format_out,
@@ -560,6 +606,7 @@ cogl_driver_gles2_get_read_pixels_format (CoglDriverGL    *driver,
     /* fixed point normalized 16bpc */
     case COGL_PIXEL_FORMAT_R_16:
     case COGL_PIXEL_FORMAT_RG_1616:
+    case COGL_PIXEL_FORMAT_RGBX_16161616:
     case COGL_PIXEL_FORMAT_RGBA_16161616:
     case COGL_PIXEL_FORMAT_RGBA_16161616_PRE:
       required_gl_format = GL_RGBA;
@@ -578,7 +625,6 @@ cogl_driver_gles2_get_read_pixels_format (CoglDriverGL    *driver,
   g_assert (required_format != 0);
 
   to_required_format = cogl_driver_gles2_pixel_format_to_gl (driver,
-                                                             context,
                                                              to,
                                                              NULL,
                                                              &to_gl_format,
@@ -596,31 +642,31 @@ cogl_driver_gles2_get_read_pixels_format (CoglDriverGL    *driver,
 }
 
 static gboolean
-_cogl_get_gl_version (CoglContext *ctx,
-                      int *major_out,
-                      int *minor_out)
+_cogl_get_gl_version (CoglDriverGL *driver,
+                      int          *major_out,
+                      int          *minor_out)
 {
   const char *version_string;
 
   /* Get the OpenGL version number */
-  if ((version_string = _cogl_context_get_gl_version (ctx)) == NULL)
+  if ((version_string = cogl_driver_gl_get_gl_version (driver)) == NULL)
     return FALSE;
 
   if (!g_str_has_prefix (version_string, "OpenGL ES "))
     return FALSE;
 
-  return _cogl_gl_util_parse_gl_version (version_string + 10,
-                                         major_out,
-                                         minor_out);
+  return cogl_parse_gl_version (version_string + 10,
+                                major_out,
+                                minor_out);
 }
 
 static gboolean
-check_gl_version (CoglContext  *ctx,
+check_gl_version (CoglDriverGL *driver,
                   GError      **error)
 {
   int major, minor;
 
-  if (!_cogl_get_gl_version (ctx, &major, &minor))
+  if (!_cogl_get_gl_version (driver, &major, &minor))
     {
       g_set_error (error,
                    COGL_DRIVER_ERROR,
@@ -642,29 +688,28 @@ check_gl_version (CoglContext  *ctx,
 }
 
 static gboolean
-_cogl_get_glsl_version (CoglContext *ctx,
-                        int         *major_out,
-                        int         *minor_out)
+_cogl_get_glsl_version (CoglDriverGL *driver,
+                        int          *major_out,
+                        int          *minor_out)
 {
-  const char *version_string;
-
-  version_string = (char *)ctx->glGetString (GL_SHADING_LANGUAGE_VERSION);
+  const char *version_string = cogl_driver_gl_get_gl_string (driver,
+                                                             GL_SHADING_LANGUAGE_VERSION);
 
   if (!g_str_has_prefix (version_string, "OpenGL ES GLSL ES "))
     return FALSE;
 
-  return _cogl_gl_util_parse_gl_version (version_string + 18,
-                                         major_out,
-                                         minor_out);
+  return cogl_parse_gl_version (version_string + 18,
+                                major_out,
+                                minor_out);
 }
 
 static gboolean
-check_glsl_version (CoglContext  *ctx,
+check_glsl_version (CoglDriverGL *driver,
                     GError      **error)
 {
-  int major, minor;
+  int driver_major, driver_minor, major, minor;
 
-  if (!_cogl_get_glsl_version (ctx, &major, &minor))
+  if (!_cogl_get_glsl_version (driver, &major, &minor))
     {
       g_set_error (error,
                    COGL_DRIVER_ERROR,
@@ -673,13 +718,15 @@ check_glsl_version (CoglContext  *ctx,
       return FALSE;
     }
 
-  if (!COGL_CHECK_GL_VERSION (major, minor, ctx->glsl_major, ctx->glsl_minor))
+  cogl_driver_gl_get_glsl_version (driver,
+                                   &driver_major, &driver_minor);
+  if (!COGL_CHECK_GL_VERSION (major, minor, driver_major, driver_minor))
     {
       g_set_error (error,
                    COGL_DRIVER_ERROR,
                    COGL_DRIVER_ERROR_INVALID_VERSION,
                    "GLSL ES %d%d0 or better is required",
-                   ctx->glsl_major, ctx->glsl_minor);
+                   driver_major, driver_minor);
       return FALSE;
     }
 
@@ -688,33 +735,29 @@ check_glsl_version (CoglContext  *ctx,
 
 static gboolean
 cogl_driver_gles2_update_features (CoglDriver   *driver,
-                                   CoglContext  *context,
+                                   CoglRenderer *renderer,
                                    GError      **error)
 {
-  unsigned long private_features
-    [COGL_FLAGS_N_LONGS_FOR_SIZE (COGL_N_PRIVATE_FEATURES)] = { 0 };
+  CoglDriverGLPrivate *priv_gl =
+    cogl_driver_gl_get_private (COGL_DRIVER_GL (driver));
   g_auto (GStrv) gl_extensions = 0;
   int gl_major, gl_minor;
-  int i;
 
   /* We have to special case getting the pointer to the glGetString
      function because we need to use it to determine what functions we
      can expect */
-  context->glGetString =
-    (void *) cogl_renderer_get_proc_address (context->display->renderer,
+  priv_gl->glGetString =
+    (void *) cogl_renderer_get_proc_address (renderer,
                                              "glGetString");
 
-  if (!check_gl_version (context, error))
+  if (!check_gl_version (COGL_DRIVER_GL (driver), error))
     return FALSE;
 
-  context->glsl_major = 1;
-  context->glsl_minor = 0;
-  context->glsl_es = TRUE;
-
-  if (!check_glsl_version (context, error))
+  if (!check_glsl_version (COGL_DRIVER_GL (driver), error))
     return FALSE;
 
-  gl_extensions = _cogl_context_get_gl_extensions (context);
+  gl_extensions = cogl_driver_gl_get_gl_extensions (COGL_DRIVER_GL (driver),
+                                                    renderer);
 
   if (G_UNLIKELY (COGL_DEBUG_ENABLED (COGL_DEBUG_WINSYS)))
     {
@@ -726,15 +769,16 @@ cogl_driver_gles2_update_features (CoglDriver   *driver,
                  "  GL_RENDERER: %s\n"
                  "  GL_VERSION: %s\n"
                  "  GL_EXTENSIONS: %s",
-                 context->glGetString (GL_VENDOR),
-                 context->glGetString (GL_RENDERER),
-                 _cogl_context_get_gl_version (context),
+                 cogl_driver_gl_get_gl_string (COGL_DRIVER_GL (driver), GL_VENDOR),
+                 cogl_driver_gl_get_gl_string (COGL_DRIVER_GL (driver), GL_RENDERER),
+                 cogl_driver_gl_get_gl_version (COGL_DRIVER_GL (driver)),
                  all_extensions);
     }
 
-  _cogl_get_gl_version (context, &gl_major, &gl_minor);
+  _cogl_get_gl_version (COGL_DRIVER_GL (driver), &gl_major, &gl_minor);
 
-  _cogl_feature_check_ext_functions (context,
+  _cogl_feature_check_ext_functions (driver,
+                                     renderer,
                                      gl_major,
                                      gl_minor,
                                      gl_extensions);
@@ -742,123 +786,205 @@ cogl_driver_gles2_update_features (CoglDriver   *driver,
   if (COGL_CHECK_GL_VERSION (gl_major, gl_minor, 3, 0))
     {
       /* unfortunately there is no GLES 2 ext which adds the equivalent */
-      COGL_FLAGS_SET (private_features,
-                      COGL_PRIVATE_FEATURE_TEXTURE_FORMAT_SIZED_RGBA, TRUE);
+      cogl_driver_set_feature (driver,
+                               COGL_FEATURE_ID_TEXTURE_FORMAT_SIZED_RGBA, TRUE);
     }
 
-  if (_cogl_check_extension ("GL_ANGLE_pack_reverse_row_order", gl_extensions))
-    COGL_FLAGS_SET (private_features,
-                    COGL_PRIVATE_FEATURE_MESA_PACK_INVERT, TRUE);
+  if (cogl_check_extension ("GL_ANGLE_pack_reverse_row_order", gl_extensions))
+    cogl_driver_set_feature (driver,
+                             COGL_FEATURE_ID_MESA_PACK_INVERT, TRUE);
 
   /* Note GLES 2 core doesn't support mipmaps for npot textures or
    * repeat modes other than CLAMP_TO_EDGE. */
 
-  COGL_FLAGS_SET (private_features, COGL_PRIVATE_FEATURE_ANY_GL, TRUE);
-  COGL_FLAGS_SET (private_features, COGL_PRIVATE_FEATURE_ALPHA_TEXTURES, TRUE);
+  cogl_driver_set_feature (driver, COGL_FEATURE_ID_ALPHA_TEXTURES, TRUE);
 
-  if (context->glGenSamplers)
-    COGL_FLAGS_SET (private_features, COGL_PRIVATE_FEATURE_SAMPLER_OBJECTS, TRUE);
+  if (GE_HAS (driver, glGenSamplers))
+    cogl_driver_set_feature (driver, COGL_FEATURE_ID_SAMPLER_OBJECTS, TRUE);
 
-  if (context->glBlitFramebuffer)
-    COGL_FLAGS_SET (context->features,
-                    COGL_FEATURE_ID_BLIT_FRAMEBUFFER, TRUE);
+  if (GE_HAS (driver, glBlitFramebuffer))
+    cogl_driver_set_feature (driver,
+                             COGL_FEATURE_ID_BLIT_FRAMEBUFFER, TRUE);
 
-  if (_cogl_check_extension ("GL_OES_element_index_uint", gl_extensions))
+  if (cogl_check_extension ("GL_OES_element_index_uint", gl_extensions))
     {
-      COGL_FLAGS_SET (context->features,
-                      COGL_FEATURE_ID_UNSIGNED_INT_INDICES, TRUE);
+      cogl_driver_set_feature (driver,
+                               COGL_FEATURE_ID_UNSIGNED_INT_INDICES, TRUE);
     }
 
-  if (context->glMapBuffer)
+  if (GE_HAS (driver, glMapBuffer))
     {
       /* The GL_OES_mapbuffer extension doesn't support mapping for
          read */
-      COGL_FLAGS_SET (context->features,
-                      COGL_FEATURE_ID_MAP_BUFFER_FOR_WRITE, TRUE);
+      cogl_driver_set_feature (driver,
+                               COGL_FEATURE_ID_MAP_BUFFER_FOR_WRITE, TRUE);
     }
 
-  if (context->glMapBufferRange)
+  if (GE_HAS (driver, glMapBufferRange))
     {
       /* MapBufferRange in ES3+ does support mapping for read */
-      COGL_FLAGS_SET(context->features,
-                     COGL_FEATURE_ID_MAP_BUFFER_FOR_WRITE, TRUE);
-      COGL_FLAGS_SET(context->features,
-                     COGL_FEATURE_ID_MAP_BUFFER_FOR_READ, TRUE);
+      cogl_driver_set_feature (driver,
+                               COGL_FEATURE_ID_MAP_BUFFER_FOR_WRITE,
+                               TRUE);
+      cogl_driver_set_feature (driver,
+                               COGL_FEATURE_ID_MAP_BUFFER_FOR_READ,
+                               TRUE);
     }
 
-  if (context->glEGLImageTargetTexture2D)
-    COGL_FLAGS_SET (private_features,
-                    COGL_PRIVATE_FEATURE_TEXTURE_2D_FROM_EGL_IMAGE, TRUE);
+  if (GE_HAS (driver, glEGLImageTargetTexture2D))
+    cogl_driver_set_feature (driver,
+                             COGL_FEATURE_ID_TEXTURE_2D_FROM_EGL_IMAGE,
+                             TRUE);
 
-  if (_cogl_check_extension ("GL_OES_packed_depth_stencil", gl_extensions))
-    COGL_FLAGS_SET (private_features,
-                    COGL_PRIVATE_FEATURE_OES_PACKED_DEPTH_STENCIL, TRUE);
+  if (cogl_check_extension ("GL_OES_packed_depth_stencil", gl_extensions))
+    cogl_driver_set_feature (driver,
+                             COGL_FEATURE_ID_OES_PACKED_DEPTH_STENCIL,
+                             TRUE);
 
-  if (_cogl_check_extension ("GL_EXT_texture_format_BGRA8888", gl_extensions))
-    COGL_FLAGS_SET (private_features,
-                    COGL_PRIVATE_FEATURE_TEXTURE_FORMAT_BGRA8888, TRUE);
+  if (cogl_check_extension ("GL_EXT_texture_format_BGRA8888", gl_extensions))
+    cogl_driver_set_feature (driver,
+                             COGL_FEATURE_ID_TEXTURE_FORMAT_BGRA8888, TRUE);
 
 #if G_BYTE_ORDER == G_LITTLE_ENDIAN
   if (COGL_CHECK_GL_VERSION (gl_major, gl_minor, 3, 0))
-    COGL_FLAGS_SET (context->features,
-                    COGL_FEATURE_ID_TEXTURE_RGBA1010102, TRUE);
+    cogl_driver_set_feature (driver,
+                             COGL_FEATURE_ID_TEXTURE_RGBA1010102, TRUE);
 #endif
 
   if (COGL_CHECK_GL_VERSION (gl_major, gl_minor, 3, 2) ||
       (COGL_CHECK_GL_VERSION (gl_major, gl_minor, 3, 0) &&
-       _cogl_check_extension ("GL_OES_texture_half_float", gl_extensions) &&
-       _cogl_check_extension ("GL_EXT_color_buffer_half_float", gl_extensions)))
-    COGL_FLAGS_SET (context->features,
-                    COGL_FEATURE_ID_TEXTURE_HALF_FLOAT, TRUE);
+       cogl_check_extension ("GL_OES_texture_half_float", gl_extensions) &&
+       cogl_check_extension ("GL_EXT_color_buffer_half_float", gl_extensions)))
+    cogl_driver_set_feature (driver,
+                             COGL_FEATURE_ID_TEXTURE_HALF_FLOAT, TRUE);
 
-  if (_cogl_check_extension ("GL_EXT_unpack_subimage", gl_extensions))
-    COGL_FLAGS_SET (private_features,
-                    COGL_PRIVATE_FEATURE_UNPACK_SUBIMAGE, TRUE);
-
-  /* A nameless vendor implemented the extension, but got the case wrong
-   * per the spec. */
-  if (_cogl_check_extension ("GL_OES_EGL_sync", gl_extensions) ||
-      _cogl_check_extension ("GL_OES_egl_sync", gl_extensions))
-    COGL_FLAGS_SET (private_features, COGL_PRIVATE_FEATURE_OES_EGL_SYNC, TRUE);
-
-#ifdef GL_ARB_sync
-  if (context->glFenceSync)
-    COGL_FLAGS_SET (context->features, COGL_FEATURE_ID_FENCE, TRUE);
-#endif
+  if (cogl_check_extension ("GL_EXT_unpack_subimage", gl_extensions))
+    cogl_driver_set_feature (driver,
+                             COGL_FEATURE_ID_UNPACK_SUBIMAGE, TRUE);
 
   if (COGL_CHECK_GL_VERSION (gl_major, gl_minor, 3, 0) ||
-      _cogl_check_extension ("GL_EXT_texture_rg", gl_extensions))
-    COGL_FLAGS_SET (context->features,
-                    COGL_FEATURE_ID_TEXTURE_RG,
-                    TRUE);
+      cogl_check_extension ("GL_EXT_texture_rg", gl_extensions))
+    cogl_driver_set_feature (driver,
+                             COGL_FEATURE_ID_TEXTURE_RG,
+                             TRUE);
 
-  if (_cogl_check_extension ("GL_EXT_texture_lod_bias", gl_extensions))
+  if (cogl_check_extension ("GL_EXT_texture_lod_bias", gl_extensions))
     {
-      COGL_FLAGS_SET (private_features,
-                      COGL_PRIVATE_FEATURE_TEXTURE_LOD_BIAS, TRUE);
+      cogl_driver_set_feature (driver,
+                               COGL_FEATURE_ID_TEXTURE_LOD_BIAS, TRUE);
     }
 
-  if (context->glGenQueries && context->glQueryCounter && context->glGetInteger64v)
-    COGL_FLAGS_SET (context->features, COGL_FEATURE_ID_TIMESTAMP_QUERY, TRUE);
-
-  if (!g_strcmp0 ((char *) context->glGetString (GL_RENDERER), "Mali-400 MP"))
+  if (!g_strcmp0 (cogl_driver_gl_get_gl_string (COGL_DRIVER_GL (driver), GL_RENDERER), "Mali-400 MP"))
     {
-      COGL_FLAGS_SET (private_features,
-                      COGL_PRIVATE_QUIRK_GENERATE_MIPMAP_NEEDS_FLUSH,
-                      TRUE);
+      cogl_driver_set_feature (driver,
+                               COGL_FEATURE_ID_QUIRK_GENERATE_MIPMAP_NEEDS_FLUSH,
+                               TRUE);
     }
 
   if (COGL_CHECK_GL_VERSION (gl_major, gl_minor, 3, 1) &&
-      _cogl_check_extension ("GL_EXT_texture_norm16", gl_extensions))
-    COGL_FLAGS_SET (context->features,
-                    COGL_FEATURE_ID_TEXTURE_NORM16,
-                    TRUE);
-
-  /* Cache features */
-  for (i = 0; i < G_N_ELEMENTS (private_features); i++)
-    context->private_features[i] |= private_features[i];
+      cogl_check_extension ("GL_EXT_texture_norm16", gl_extensions))
+    cogl_driver_set_feature (driver,
+                             COGL_FEATURE_ID_TEXTURE_NORM16,
+                             TRUE);
 
   return TRUE;
+}
+
+static gboolean
+cogl_driver_gles2_format_supports_upload (CoglDriver      *driver,
+                                          CoglPixelFormat  format)
+{
+  switch (format)
+    {
+    case COGL_PIXEL_FORMAT_A_8:
+    case COGL_PIXEL_FORMAT_R_8:
+    case COGL_PIXEL_FORMAT_RG_88:
+      return TRUE;
+    case COGL_PIXEL_FORMAT_BGRX_8888:
+    case COGL_PIXEL_FORMAT_BGRA_8888:
+    case COGL_PIXEL_FORMAT_BGRA_8888_PRE:
+    case COGL_PIXEL_FORMAT_RGB_888:
+    case COGL_PIXEL_FORMAT_BGR_888:
+      return TRUE;
+    case COGL_PIXEL_FORMAT_RGBA_1010102:
+    case COGL_PIXEL_FORMAT_RGBA_1010102_PRE:
+    case COGL_PIXEL_FORMAT_BGRA_1010102:
+    case COGL_PIXEL_FORMAT_BGRA_1010102_PRE:
+    case COGL_PIXEL_FORMAT_XBGR_2101010:
+    case COGL_PIXEL_FORMAT_ABGR_2101010:
+    case COGL_PIXEL_FORMAT_ABGR_2101010_PRE:
+    case COGL_PIXEL_FORMAT_XRGB_2101010:
+    case COGL_PIXEL_FORMAT_ARGB_2101010:
+    case COGL_PIXEL_FORMAT_ARGB_2101010_PRE:
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+      if (cogl_driver_has_feature (driver,  COGL_FEATURE_ID_TEXTURE_RGBA1010102))
+        return TRUE;
+      else
+        return FALSE;
+#else
+      return FALSE;
+#endif
+    case COGL_PIXEL_FORMAT_RGBX_8888:
+    case COGL_PIXEL_FORMAT_RGBA_8888:
+    case COGL_PIXEL_FORMAT_RGBA_8888_PRE:
+    case COGL_PIXEL_FORMAT_XRGB_8888:
+    case COGL_PIXEL_FORMAT_ARGB_8888:
+    case COGL_PIXEL_FORMAT_ARGB_8888_PRE:
+    case COGL_PIXEL_FORMAT_XBGR_8888:
+    case COGL_PIXEL_FORMAT_ABGR_8888:
+    case COGL_PIXEL_FORMAT_ABGR_8888_PRE:
+    case COGL_PIXEL_FORMAT_RGB_565:
+    case COGL_PIXEL_FORMAT_RGBA_4444:
+    case COGL_PIXEL_FORMAT_RGBA_4444_PRE:
+    case COGL_PIXEL_FORMAT_RGBA_5551:
+    case COGL_PIXEL_FORMAT_RGBA_5551_PRE:
+      return TRUE;
+    case COGL_PIXEL_FORMAT_BGRX_FP_16161616:
+    case COGL_PIXEL_FORMAT_BGRA_FP_16161616:
+    case COGL_PIXEL_FORMAT_XRGB_FP_16161616:
+    case COGL_PIXEL_FORMAT_ARGB_FP_16161616:
+    case COGL_PIXEL_FORMAT_XBGR_FP_16161616:
+    case COGL_PIXEL_FORMAT_ABGR_FP_16161616:
+    case COGL_PIXEL_FORMAT_BGRA_FP_16161616_PRE:
+    case COGL_PIXEL_FORMAT_ARGB_FP_16161616_PRE:
+    case COGL_PIXEL_FORMAT_ABGR_FP_16161616_PRE:
+      return FALSE;
+    case COGL_PIXEL_FORMAT_RGBX_FP_16161616:
+    case COGL_PIXEL_FORMAT_RGBA_FP_16161616:
+    case COGL_PIXEL_FORMAT_RGBA_FP_16161616_PRE:
+    case COGL_PIXEL_FORMAT_RGBA_FP_32323232:
+    case COGL_PIXEL_FORMAT_RGBA_FP_32323232_PRE:
+      if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_TEXTURE_HALF_FLOAT))
+        return TRUE;
+      else
+        return FALSE;
+    case COGL_PIXEL_FORMAT_R_16:
+    case COGL_PIXEL_FORMAT_RG_1616:
+    case COGL_PIXEL_FORMAT_RGBX_16161616:
+    case COGL_PIXEL_FORMAT_RGBA_16161616:
+    case COGL_PIXEL_FORMAT_RGBA_16161616_PRE:
+      if (cogl_driver_has_feature (driver, COGL_FEATURE_ID_TEXTURE_NORM16))
+        return TRUE;
+      else
+        return FALSE;
+    case COGL_PIXEL_FORMAT_DEPTH_16:
+    case COGL_PIXEL_FORMAT_DEPTH_24_STENCIL_8:
+    case COGL_PIXEL_FORMAT_ANY:
+    case COGL_PIXEL_FORMAT_YUV:
+      g_assert_not_reached ();
+      return FALSE;
+    }
+
+  g_assert_not_reached ();
+  return FALSE;
+}
+
+static CoglTextureDriver *
+cogl_driver_gles2_create_texture_driver (CoglDriver *driver)
+{
+  return g_object_new (COGL_TYPE_TEXTURE_DRIVER_GLES2,
+                       "driver", driver,
+                       NULL);
 }
 
 static void
@@ -868,12 +994,23 @@ cogl_driver_gles2_class_init (CoglDriverGLES2Class *klass)
   CoglDriverGLClass *driver_gl_klass = COGL_DRIVER_GL_CLASS (klass);
 
   driver_klass->update_features = cogl_driver_gles2_update_features;
+  driver_klass->format_supports_upload = cogl_driver_gles2_format_supports_upload;
+  driver_klass->create_texture_driver = cogl_driver_gles2_create_texture_driver;
 
   driver_gl_klass->get_read_pixels_format = cogl_driver_gles2_get_read_pixels_format;
   driver_gl_klass->pixel_format_to_gl = cogl_driver_gles2_pixel_format_to_gl;
+  driver_gl_klass->prep_gl_for_pixels_download = cogl_driver_gles2_prep_gl_for_pixels_download;
+  driver_gl_klass->texture_size_supported = cogl_driver_gles2_texture_size_supported;
+  driver_gl_klass->query_max_texture_units = cogl_driver_gles2_query_max_texture_units;
 }
 
 static void
 cogl_driver_gles2_init (CoglDriverGLES2 *driver)
 {
+  CoglDriverGLPrivate *priv =
+    cogl_driver_gl_get_private (COGL_DRIVER_GL (driver));
+
+  priv->glsl_major = 1;
+  priv->glsl_minor = 0;
+  priv->glsl_es = TRUE;
 }

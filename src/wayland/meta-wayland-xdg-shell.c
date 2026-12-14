@@ -23,9 +23,10 @@
 
 #include "wayland/meta-wayland-xdg-shell.h"
 
-#include "backends/meta-logical-monitor.h"
+#include "backends/meta-logical-monitor-private.h"
 #include "compositor/compositor-private.h"
 #include "core/boxes-private.h"
+#include "core/meta-window-config-private.h"
 #include "core/window-private.h"
 #include "meta/meta-window-config.h"
 #include "wayland/meta-wayland-outputs.h"
@@ -92,7 +93,9 @@ typedef struct _MetaWaylandXdgSurfacePrivate
   struct wl_resource *resource;
   MetaWaylandXdgShellClient *shell_client;
   MtkRectangle geometry;
+  MtkRectangle unconstrained_geometry;
 
+  guint has_initial_config : 1;
   guint configure_sent : 1;
   guint first_buffer_attached : 1;
   guint has_set_geometry : 1;
@@ -305,7 +308,7 @@ xdg_toplevel_show_window_menu (struct wl_client   *client,
     return;
 
   if (!meta_wayland_seat_get_grab_info (seat, surface, serial, FALSE,
-                                        NULL, NULL, NULL, NULL))
+                                        NULL, NULL, NULL))
     return;
 
   monitor_scale = meta_window_wayland_get_geometry_scale (window);
@@ -323,8 +326,7 @@ xdg_toplevel_move (struct wl_client   *client,
   MetaWaylandSeat *seat = wl_resource_get_user_data (seat_resource);
   MetaWaylandSurface *surface = surface_from_xdg_toplevel_resource (resource);
   MetaWindow *window;
-  ClutterInputDevice *device;
-  ClutterEventSequence *sequence;
+  ClutterSprite *sprite;
   float x, y;
 
   window = meta_wayland_surface_get_window (surface);
@@ -332,11 +334,11 @@ xdg_toplevel_move (struct wl_client   *client,
     return;
 
   if (!meta_wayland_seat_get_grab_info (seat, surface, serial, TRUE,
-                                        &device, &sequence, &x, &y))
+                                        &sprite, &x, &y))
     return;
 
   meta_wayland_surface_begin_grab_op (surface, seat, META_GRAB_OP_MOVING,
-                                      device, sequence, x, y);
+                                      sprite, x, y);
 }
 
 static MetaGrabOp
@@ -374,8 +376,7 @@ xdg_toplevel_resize (struct wl_client   *client,
   MetaWindow *window;
   gfloat x, y;
   MetaGrabOp grab_op;
-  ClutterInputDevice *device;
-  ClutterEventSequence *sequence;
+  ClutterSprite *sprite;
 
   window = meta_wayland_surface_get_window (surface);
   if (!window)
@@ -385,12 +386,11 @@ xdg_toplevel_resize (struct wl_client   *client,
     return;
 
   if (!meta_wayland_seat_get_grab_info (seat, surface, serial, TRUE,
-                                        &device, &sequence, &x, &y))
+                                        &sprite, &x, &y))
     return;
 
   grab_op = grab_op_for_xdg_toplevel_resize_edge (edges);
-  meta_wayland_surface_begin_grab_op (surface, seat, grab_op,
-                                      device, sequence, x, y);
+  meta_wayland_surface_begin_grab_op (surface, seat, grab_op, sprite, x, y);
 }
 
 static void
@@ -405,7 +405,7 @@ xdg_toplevel_set_max_size (struct wl_client   *client,
   if (width < 0 || height < 0)
     {
       wl_resource_post_error (resource,
-                              XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE,
+                              XDG_TOPLEVEL_ERROR_INVALID_SIZE,
                               "invalid negative max size requested %i x %i",
                               width, height);
       return;
@@ -438,7 +438,7 @@ xdg_toplevel_set_min_size (struct wl_client   *client,
   if (width < 0 || height < 0)
     {
       wl_resource_post_error (resource,
-                              XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE,
+                              XDG_TOPLEVEL_ERROR_INVALID_SIZE,
                               "invalid negative min size requested %i x %i",
                               width, height);
       return;
@@ -470,8 +470,7 @@ xdg_toplevel_set_maximized (struct wl_client   *client,
   if (!window)
     return;
 
-  meta_window_force_placement (window, META_PLACE_FLAG_FORCE_MOVE);
-  meta_window_maximize (window, META_MAXIMIZE_BOTH);
+  meta_window_maximize (window);
 }
 
 static void
@@ -485,7 +484,7 @@ xdg_toplevel_unset_maximized (struct wl_client   *client,
   if (!window)
     return;
 
-  meta_window_unmaximize (window, META_MAXIMIZE_BOTH);
+  meta_window_unmaximize (window);
 }
 
 static void
@@ -513,7 +512,7 @@ xdg_toplevel_set_fullscreen (struct wl_client   *client,
           monitor = meta_wayland_output_get_monitor (wayland_output);
           logical_monitor =
             meta_monitor_get_logical_monitor (monitor);
-          meta_window_move_to_monitor (window, logical_monitor->number);
+          meta_window_set_target_monitor (window, logical_monitor);
         }
     }
 
@@ -725,7 +724,8 @@ fill_states (MetaWaylandXdgToplevel         *xdg_toplevel,
   if (meta_window_is_fullscreen (window))
     add_state_value (states, XDG_TOPLEVEL_STATE_FULLSCREEN);
   if (window_drag &&
-      meta_grab_op_is_resizing (meta_window_drag_get_grab_op (window_drag)))
+      meta_grab_op_is_resizing (meta_window_drag_get_grab_op (window_drag)) &&
+      !meta_window_drag_is_ending (window_drag))
     add_state_value (states, XDG_TOPLEVEL_STATE_RESIZING);
   if (meta_window_appears_focused (window))
     add_state_value (states, XDG_TOPLEVEL_STATE_ACTIVATED);
@@ -746,6 +746,19 @@ fill_states (MetaWaylandXdgToplevel         *xdg_toplevel,
       if (window->edge_constraints.left != META_EDGE_CONSTRAINT_NONE)
         add_state_value (states, XDG_TOPLEVEL_STATE_TILED_LEFT);
     }
+
+  if (wl_resource_get_version (xdg_toplevel->resource) >=
+      XDG_TOPLEVEL_STATE_CONSTRAINED_LEFT_SINCE_VERSION)
+    {
+      if (window->edge_constraints.top == META_EDGE_CONSTRAINT_MONITOR)
+        add_state_value (states, XDG_TOPLEVEL_STATE_CONSTRAINED_TOP);
+      if (window->edge_constraints.right == META_EDGE_CONSTRAINT_MONITOR)
+        add_state_value (states, XDG_TOPLEVEL_STATE_CONSTRAINED_RIGHT);
+      if (window->edge_constraints.bottom == META_EDGE_CONSTRAINT_MONITOR)
+        add_state_value (states, XDG_TOPLEVEL_STATE_CONSTRAINED_BOTTOM);
+      if (window->edge_constraints.left == META_EDGE_CONSTRAINT_MONITOR)
+        add_state_value (states, XDG_TOPLEVEL_STATE_CONSTRAINED_LEFT);
+    }
 }
 
 static void
@@ -753,6 +766,75 @@ add_wm_capability_value (struct wl_array                   *states,
                          enum xdg_toplevel_wm_capabilities  wm_capability)
 {
   *((uint32_t *) wl_array_add (states, sizeof (uint32_t))) = wm_capability;
+}
+
+static void
+append_state_string (struct wl_array *states,
+                     GString         *string)
+{
+  uint32_t *p;
+  gboolean first = TRUE;
+
+  g_string_append (string, "state=");
+
+  if (states->size == 0)
+    {
+      g_string_append (string, "none");
+      return;
+    }
+
+  wl_array_for_each (p, states)
+    {
+      uint32_t state = *p;
+
+      if (!first)
+        g_string_append_c (string, '|');
+
+      switch (state)
+        {
+        case XDG_TOPLEVEL_STATE_MAXIMIZED:
+          g_string_append (string, "maximized");
+          break;
+        case XDG_TOPLEVEL_STATE_FULLSCREEN:
+          g_string_append (string, "fullscreen");
+          break;
+        case XDG_TOPLEVEL_STATE_RESIZING:
+          g_string_append (string, "resizing");
+          break;
+        case XDG_TOPLEVEL_STATE_ACTIVATED:
+          g_string_append (string, "activated");
+          break;
+        case XDG_TOPLEVEL_STATE_SUSPENDED:
+          g_string_append (string, "suspended");
+          break;
+        case XDG_TOPLEVEL_STATE_TILED_TOP:
+          g_string_append (string, "tiled-top");
+          break;
+        case XDG_TOPLEVEL_STATE_TILED_RIGHT:
+          g_string_append (string, "tiled-right");
+          break;
+        case XDG_TOPLEVEL_STATE_TILED_BOTTOM:
+          g_string_append (string, "tiled-bottom");
+          break;
+        case XDG_TOPLEVEL_STATE_TILED_LEFT:
+          g_string_append (string, "tiled-left");
+          break;
+        case XDG_TOPLEVEL_STATE_CONSTRAINED_TOP:
+          g_string_append (string, "constrained-top");
+          break;
+        case XDG_TOPLEVEL_STATE_CONSTRAINED_RIGHT:
+          g_string_append (string, "constrained-right");
+          break;
+        case XDG_TOPLEVEL_STATE_CONSTRAINED_BOTTOM:
+          g_string_append (string, "constrained-bottom");
+          break;
+        case XDG_TOPLEVEL_STATE_CONSTRAINED_LEFT:
+          g_string_append (string, "constrained-left");
+          break;
+        }
+
+      first = FALSE;
+    }
 }
 
 static void
@@ -766,6 +848,35 @@ meta_wayland_xdg_toplevel_send_configure (MetaWaylandXdgToplevel         *xdg_to
 
   wl_array_init (&states);
   fill_states (xdg_toplevel, configuration, &states);
+
+  if (meta_is_topic_enabled (META_DEBUG_WAYLAND))
+    {
+      MetaWaylandSurfaceRole *surface_role =
+        META_WAYLAND_SURFACE_ROLE (xdg_toplevel);
+      MetaWaylandSurface *surface =
+        meta_wayland_surface_role_get_surface (surface_role);
+      g_autoptr (GString) string = NULL;
+
+      string = g_string_new ("");
+
+      g_string_append_printf (string,
+                              "Configuring xdg_toplevel#%u (wl_surface#%u): "
+                              "serial=%u ",
+                              wl_resource_get_id (xdg_toplevel->resource),
+                              wl_resource_get_id (surface->resource),
+                              configuration->serial);
+
+      append_state_string (&states, string);
+      g_string_append_printf (string, ", size=%dx%d",
+                              configuration->width, configuration->height);
+      if (configuration->has_position)
+        {
+          g_string_append_printf (string, ", position=%d,%d",
+                                  configuration->x, configuration->y);
+        }
+
+      meta_topic (META_DEBUG_WAYLAND, "%s", string->str);
+    }
 
   if (wl_resource_get_version (xdg_toplevel->resource) >=
       XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION &&
@@ -868,56 +979,27 @@ meta_wayland_xdg_toplevel_apply_state (MetaWaylandSurfaceRole  *surface_role,
       return;
     }
 
+  g_warn_if_fail ((!xdg_surface_priv->has_initial_config &&
+                   !xdg_surface_priv->configure_sent) ||
+                  (xdg_surface_priv->has_initial_config &&
+                   xdg_surface_priv->configure_sent));
+
   surface_role_class =
     META_WAYLAND_SURFACE_ROLE_CLASS (meta_wayland_xdg_toplevel_parent_class);
   surface_role_class->apply_state (surface_role, pending);
 
   if (!xdg_surface_priv->configure_sent)
     {
-      MetaWaylandWindowConfiguration *configuration;
       g_autoptr (MetaWindowConfig) window_config = NULL;
-      int bounds_width, bounds_height, geometry_scale;
-      MtkRectangle rect;
 
-      geometry_scale = meta_window_wayland_get_geometry_scale (window);
-      rect = meta_window_config_get_rect (window->config);
+      window_config = meta_window_take_pending_config (window);
+      if (!window_config)
+        window_config = meta_window_config_new ();
+      meta_window_config_set_initial (window_config);
 
-      if (!meta_window_calculate_bounds (window, &bounds_width, &bounds_height))
-        {
-          bounds_width = 0;
-          bounds_height = 0;
-        }
-
-      if (xdg_toplevel->restored_from_session)
-        {
-          configuration =
-            meta_wayland_window_configuration_new (window,
-                                                   rect,
-                                                   bounds_width,
-                                                   bounds_height,
-                                                   geometry_scale,
-                                                   META_MOVE_RESIZE_STATE_CHANGED,
-                                                   META_GRAVITY_NONE);
-        }
-      else
-        {
-          configuration =
-            meta_wayland_window_configuration_new_empty (bounds_width,
-                                                         bounds_height,
-                                                         geometry_scale);
-        }
-
-      window_config =
-        meta_window_config_new_from_wayland_window_configuration (window,
-                                                                  configuration);
       meta_window_emit_configure (window, window_config);
-      meta_wayland_window_configuration_apply_window_config (window,
-                                                             configuration,
-                                                             window_config);
-
-      meta_wayland_xdg_toplevel_send_configure (xdg_toplevel, configuration);
-      meta_wayland_window_configuration_free (configuration);
-      return;
+      meta_window_notify_ready (window);
+      meta_window_process_config (window, window_config);
     }
 }
 
@@ -960,9 +1042,10 @@ meta_wayland_xdg_toplevel_post_apply_state (MetaWaylandSurfaceRole  *surface_rol
 
   geometry_changed = !mtk_rectangle_equal (&old_geometry, &window_geometry);
 
-  if (geometry_changed ||
-      pending->derived.surface_size_changed ||
-      pending->has_acked_configure_serial)
+  if (meta_wayland_surface_get_buffer (surface) &&
+      (geometry_changed ||
+       pending->derived.surface_size_changed ||
+       pending->has_acked_configure_serial))
     {
       meta_window_wayland_finish_move_resize (window, window_geometry, pending);
     }
@@ -995,10 +1078,10 @@ meta_wayland_xdg_toplevel_post_apply_state (MetaWaylandSurfaceRole  *surface_rol
         }
       else
         {
-          if (surface->resource)
+          if (xdg_toplevel->resource)
             {
-              wl_resource_post_error (surface->resource,
-                                      XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE,
+              wl_resource_post_error (xdg_toplevel->resource,
+                                      XDG_TOPLEVEL_ERROR_INVALID_SIZE,
                                       "Invalid min/max size");
             }
         }
@@ -1049,12 +1132,12 @@ meta_wayland_xdg_toplevel_reset (MetaWaylandXdgSurface *xdg_surface)
 
   surface = meta_wayland_surface_role_get_surface (surface_role);
 
+  xdg_surface_class->reset (xdg_surface);
+
   meta_wayland_shell_surface_destroy_window (shell_surface);
   meta_wayland_actor_surface_reset_actor (META_WAYLAND_ACTOR_SURFACE (surface_role));
   window = meta_window_wayland_new (display_from_surface (surface), surface);
   meta_wayland_shell_surface_set_window (shell_surface, window);
-
-  xdg_surface_class->reset (xdg_surface);
 }
 
 static void
@@ -1066,11 +1149,18 @@ meta_wayland_xdg_toplevel_configure (MetaWaylandShellSurface        *shell_surfa
   MetaWaylandXdgSurface *xdg_surface = META_WAYLAND_XDG_SURFACE (xdg_toplevel);
   MetaWaylandXdgSurfacePrivate *xdg_surface_priv =
     meta_wayland_xdg_surface_get_instance_private (xdg_surface);
+  MetaWaylandSurfaceRole *surface_role =
+    META_WAYLAND_SURFACE_ROLE (xdg_surface);
+  MetaWaylandSurface *surface =
+    meta_wayland_surface_role_get_surface (surface_role);
 
   if (!xdg_surface_priv->resource)
     return;
 
   if (!xdg_toplevel->resource)
+    return;
+
+  if (!surface->resource)
     return;
 
   meta_wayland_xdg_toplevel_send_configure (xdg_toplevel, configuration);
@@ -1278,6 +1368,7 @@ finish_popup_setup (MetaWaylandXdgPopup *xdg_popup)
   meta_wayland_actor_surface_reset_actor (META_WAYLAND_ACTOR_SURFACE (surface_role));
   window = meta_window_wayland_new (display_from_surface (surface), surface);
   meta_wayland_shell_surface_set_window (shell_surface, window);
+  meta_window_notify_ready (window);
 
   parent_window = meta_wayland_surface_get_window (parent_surface);
   placement_rule =
@@ -1388,6 +1479,7 @@ meta_wayland_xdg_popup_apply_state (MetaWaylandSurfaceRole  *surface_role,
   MetaWaylandSurfaceRoleClass *surface_role_class;
   MetaWaylandSurface *surface =
     meta_wayland_surface_role_get_surface (surface_role);
+  MetaWindow *window = meta_wayland_surface_get_window (surface);
 
   if (xdg_popup->setup.parent_surface)
     finish_popup_setup (xdg_popup);
@@ -1400,7 +1492,7 @@ meta_wayland_xdg_popup_apply_state (MetaWaylandSurfaceRole  *surface_role,
 
   if (pending->xdg_positioner)
     {
-      MetaWindow *window, *parent_window;
+      MetaWindow *parent_window;
       MetaPlacementRule placement_rule;
 
       parent_window = meta_wayland_surface_get_window (xdg_popup->parent_surface);
@@ -1413,7 +1505,6 @@ meta_wayland_xdg_popup_apply_state (MetaWaylandSurfaceRole  *surface_role,
 
       scale_placement_rule (&placement_rule, surface);
 
-      window = meta_wayland_surface_get_window (surface);
       meta_window_update_placement_rule (window, &placement_rule);
     }
 
@@ -1517,10 +1608,16 @@ meta_wayland_xdg_popup_configure (MetaWaylandShellSurface        *shell_surface,
   MetaWaylandXdgSurface *xdg_surface = META_WAYLAND_XDG_SURFACE (xdg_popup);
   MetaWindow *parent_window =
     meta_wayland_surface_get_window (xdg_popup->parent_surface);
+  MetaWaylandSurfaceRole *surface_role = META_WAYLAND_SURFACE_ROLE (xdg_popup);
+  MetaWaylandSurface *surface =
+    meta_wayland_surface_role_get_surface (surface_role);
   int geometry_scale;
   int x, y;
 
   if (!xdg_popup->resource)
+    return;
+
+  if (!surface->resource)
     return;
 
   /* If the parent surface was destroyed, its window will be destroyed
@@ -1533,6 +1630,19 @@ meta_wayland_xdg_popup_configure (MetaWaylandShellSurface        *shell_surface,
    */
   if (!parent_window)
     return;
+
+  if (meta_is_topic_enabled (META_DEBUG_WAYLAND))
+    {
+      meta_topic (META_DEBUG_WAYLAND,
+                  "Configuring xdg_popup#%u (wl_surface#%u): "
+                  "serial=%u, size=%dx%d, rel-position=%d,%d, repositioned=%s",
+                  wl_resource_get_id (xdg_popup->resource),
+                  wl_resource_get_id (surface->resource),
+                  configuration->serial,
+                  configuration->width, configuration->height,
+                  configuration->rel_x, configuration->rel_y,
+                  xdg_popup->pending_repositioned ? "yes" : "no");
+    }
 
   geometry_scale = meta_window_wayland_get_geometry_scale (parent_window);
   x = configuration->rel_x / geometry_scale;
@@ -1619,7 +1729,7 @@ meta_wayland_xdg_popup_dismiss (MetaWaylandPopupSurface *popup_surface)
   meta_wayland_xdg_popup_unmap (xdg_popup);
 }
 
-static void
+static gboolean
 meta_wayland_xdg_popup_finish (MetaWaylandPopupSurface *popup_surface)
 {
   MetaWaylandXdgPopup *xdg_popup = META_WAYLAND_XDG_POPUP (popup_surface);
@@ -1633,7 +1743,10 @@ meta_wayland_xdg_popup_finish (MetaWaylandPopupSurface *popup_surface)
     {
       meta_wayland_popup_grab_destroy (xdg_shell_client->popup_grab);
       xdg_shell_client->popup_grab = NULL;
+      return TRUE;
     }
+
+  return FALSE;
 }
 
 static MetaWaylandSurface *
@@ -1874,6 +1987,7 @@ meta_wayland_xdg_surface_real_reset (MetaWaylandXdgSurface *xdg_surface)
 
   priv->first_buffer_attached = FALSE;
   priv->configure_sent = FALSE;
+  priv->has_initial_config = FALSE;
   priv->geometry = (MtkRectangle) { 0 };
   priv->has_set_geometry = FALSE;
 }
@@ -1903,6 +2017,8 @@ meta_wayland_xdg_surface_apply_state (MetaWaylandSurfaceRole  *surface_role,
 
   if (surface->buffer)
     priv->first_buffer_attached = TRUE;
+
+  priv->has_initial_config = TRUE;
 }
 
 static void
@@ -1914,37 +2030,51 @@ meta_wayland_xdg_surface_post_apply_state (MetaWaylandSurfaceRole  *surface_role
     meta_wayland_xdg_surface_get_instance_private (xdg_surface);
   MetaWaylandShellSurface *shell_surface =
     META_WAYLAND_SHELL_SURFACE (surface_role);
+  MtkRectangle new_geometry = { 0 };
 
   if (pending->has_new_geometry)
     {
-      meta_wayland_shell_surface_determine_geometry (shell_surface,
-                                                     &pending->new_geometry,
-                                                     &priv->geometry);
-      if (priv->geometry.width == 0 || priv->geometry.height == 0)
-        {
-          g_warning ("Invalid window geometry for xdg_surface@%d. Ignoring "
-                     "for now, but this will result in client termination "
-                     "in the future.",
-                     wl_resource_get_id (priv->resource));
-          return;
-        }
-
+      priv->unconstrained_geometry = pending->new_geometry;
       priv->has_set_geometry = TRUE;
     }
-  else if (!priv->has_set_geometry)
-    {
-      MtkRectangle new_geometry = { 0 };
 
+  if (priv->has_set_geometry)
+    {
+      meta_wayland_shell_surface_determine_geometry (shell_surface,
+                                                     &priv->unconstrained_geometry,
+                                                     &new_geometry);
+
+      if (new_geometry.width == 0 || new_geometry.height == 0)
+        {
+          if (pending->has_new_geometry)
+            {
+              MetaWaylandSurface *surface =
+                meta_wayland_surface_role_get_surface (surface_role);
+              MetaWindow *window = meta_wayland_surface_get_window (surface);
+
+              g_warning ("Client provided invalid window geometry for "
+                         "xdg_surface#%d (%s - %s). Working around.",
+                         wl_resource_get_id (priv->resource),
+                         window ? window->res_class : "N\\A",
+                         window ? window->desc : "N\\A");
+            }
+          meta_wayland_shell_surface_calculate_geometry (shell_surface,
+                                                         &new_geometry);
+        }
+    }
+  else
+    {
       /* If the surface has never set any geometry, calculate
        * a default one unioning the surface and all subsurfaces together. */
 
       meta_wayland_shell_surface_calculate_geometry (shell_surface,
                                                      &new_geometry);
-      if (!mtk_rectangle_equal (&new_geometry, &priv->geometry))
-        {
-          pending->has_new_geometry = TRUE;
-          priv->geometry = new_geometry;
-        }
+    }
+
+  if (!mtk_rectangle_equal (&new_geometry, &priv->geometry))
+    {
+      pending->has_new_geometry = TRUE;
+      priv->geometry = new_geometry;
     }
 }
 
@@ -1975,8 +2105,6 @@ meta_wayland_xdg_surface_assigned (MetaWaylandSurfaceRole *surface_role)
   surface_role_class =
     META_WAYLAND_SURFACE_ROLE_CLASS (meta_wayland_xdg_surface_parent_class);
   surface_role_class->assigned (surface_role);
-
-  meta_wayland_xdg_surface_reset (xdg_surface);
 }
 
 static void
@@ -2175,6 +2303,8 @@ xdg_surface_constructor_get_toplevel (struct wl_client   *client,
 
   xdg_surface = META_WAYLAND_XDG_SURFACE (xdg_toplevel);
   meta_wayland_xdg_surface_constructor_finalize (constructor, xdg_surface);
+
+  meta_wayland_xdg_surface_reset (xdg_surface);
 }
 
 static void
@@ -2253,6 +2383,8 @@ xdg_surface_constructor_get_popup (struct wl_client   *client,
   xdg_positioner = wl_resource_get_user_data (positioner_resource);
   xdg_popup->setup.xdg_positioner = *xdg_positioner;
   xdg_popup->setup.parent_surface = parent_surface;
+
+  meta_wayland_xdg_surface_reset (xdg_surface);
 }
 
 static void

@@ -58,15 +58,15 @@ struct _CoglOnscreenClass
 
   void (* bind) (CoglOnscreen *onscreen);
 
-  void (* swap_buffers_with_damage) (CoglOnscreen    *onscreen,
-                                     const MtkRegion *region,
-                                     CoglFrameInfo   *info,
-                                     gpointer         user_data);
+  gboolean (* swap_buffers_with_damage) (CoglOnscreen    *onscreen,
+                                         const MtkRegion *region,
+                                         CoglFrameInfo   *info,
+                                         gpointer         user_data);
 
-  void (* swap_region) (CoglOnscreen    *onscreen,
-                        const MtkRegion *region,
-                        CoglFrameInfo   *info,
-                        gpointer         user_data);
+  gboolean (* swap_region) (CoglOnscreen    *onscreen,
+                            const MtkRegion *region,
+                            CoglFrameInfo   *info,
+                            gpointer         user_data);
 
   void (* queue_damage_region) (CoglOnscreen    *onscreen,
                                 const MtkRegion *region);
@@ -83,30 +83,6 @@ struct _CoglOnscreenClass
                                    gpointer     *device_out,
                                    gpointer     *window_out);
 };
-
-/**
- * cogl_onscreen_swap_buffers:
- * @onscreen: A #CoglOnscreen framebuffer
- *
- * Swaps the current back buffer being rendered too, to the front for display.
- *
- * This function also implicitly discards the contents of the color, depth and
- * stencil buffers as if cogl_framebuffer_discard_buffers() were used. The
- * significance of the discard is that you should not expect to be able to
- * start a new frame that incrementally builds on the contents of the previous
- * frame.
- *
- * It is highly recommended that applications use
- * cogl_onscreen_swap_buffers_with_damage() instead whenever possible
- * and also use the cogl_onscreen_get_buffer_age() api so they can
- * perform incremental updates to older buffers instead of having to
- * render a full buffer for every frame.
- */
-COGL_EXPORT void
-cogl_onscreen_swap_buffers (CoglOnscreen  *onscreen,
-                            CoglFrameInfo *frame_info,
-                            gpointer       user_data);
-
 
 /**
  * cogl_onscreen_get_buffer_age:
@@ -129,11 +105,6 @@ cogl_onscreen_swap_buffers (CoglOnscreen  *onscreen,
  *
  * The queried value remains valid until the next buffer swap.
  *
- * One caveat is that under X11 the buffer age does not reflect
- * changes to buffer contents caused by the window systems. X11
- * applications must track Expose events to determine what buffer
- * regions need to additionally be repaired each frame.
- *
  * The recommended way to take advantage of this buffer age api is to
  * build up a circular buffer of length 3 for tracking damage regions
  * over the last 3 frames and when starting a new frame look at the
@@ -146,7 +117,7 @@ cogl_onscreen_swap_buffers (CoglOnscreen  *onscreen,
  * of back buffers then this function will always return 0 which
  * implies that the contents are undefined.
  *
- * The %COGL_FEATURE_ID_BUFFER_AGE feature can optionally be
+ * The %COGL_WINSYS_FEATURE_BUFFER_AGE feature can optionally be
  * explicitly checked to determine if Cogl is currently tracking the
  * age of #CoglOnscreen back buffer contents. If this feature is
  * missing then this function will always return 0.
@@ -230,15 +201,6 @@ cogl_onscreen_direct_scanout (CoglOnscreen   *onscreen,
                               CoglFrameInfo  *info,
                               gpointer        user_data,
                               GError        **error);
-
-/**
- * cogl_onscreen_add_frame_info:
- * @onscreen: A #CoglOnscreen framebuffer
- * @info: (transfer full): A #CoglFrameInfo
- */
-COGL_EXPORT void
-cogl_onscreen_add_frame_info (CoglOnscreen  *onscreen,
-                              CoglFrameInfo *info);
 
 /**
  * cogl_onscreen_swap_region:

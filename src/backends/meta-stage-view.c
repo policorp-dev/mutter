@@ -25,6 +25,8 @@
 
 #include "backends/meta-stage-view-private.h"
 
+#include "mtk/mtk.h"
+
 typedef struct _MetaStageViewPrivate
 {
   /* Damage history, in stage view render target framebuffer coordinate space.
@@ -76,16 +78,10 @@ frame_cb (CoglOnscreen  *onscreen,
         .refresh_rate = cogl_frame_info_get_refresh_rate (frame_info),
         .presentation_time =
           cogl_frame_info_get_presentation_time_us (frame_info),
-        .target_presentation_time =
-          cogl_frame_info_get_target_presentation_time_us (frame_info),
         .flags = flags,
         .sequence = cogl_frame_info_get_sequence (frame_info),
-        .has_valid_gpu_rendering_duration =
-          cogl_frame_info_has_valid_gpu_rendering_duration (frame_info),
-        .gpu_rendering_duration_ns =
-          cogl_frame_info_get_rendering_duration_ns (frame_info),
-        .cpu_time_before_buffer_swap_us =
-          cogl_frame_info_get_time_before_buffer_swap_us (frame_info),
+        .kms_ready_time_us =
+          cogl_frame_info_get_kms_ready_time_us (frame_info),
       };
       clutter_stage_view_notify_presented (view, &clutter_frame_info);
     }
@@ -99,7 +95,7 @@ meta_stage_view_dispose (GObject *object)
     meta_stage_view_get_instance_private (view);
   ClutterStageView *stage_view = CLUTTER_STAGE_VIEW (view);
 
-  g_clear_handle_id (&priv->notify_presented_handle_id, g_source_remove);
+  g_clear_handle_id (&priv->notify_presented_handle_id, mtk_source_remove);
   g_clear_pointer (&priv->damage_history, clutter_damage_history_free);
 
   if (priv->frame_cb_closure)
@@ -228,9 +224,11 @@ meta_stage_view_perform_fake_swap (MetaStageView *view,
    * clock, to avoid racing with it.
    */
   priv->notify_presented_handle_id =
-    g_idle_add_full (G_PRIORITY_HIGH,
-                     notify_presented_idle,
-                     closure, g_free);
+    mtk_idle_add_full (G_PRIORITY_HIGH,
+                       notify_presented_idle,
+                       closure, g_free);
+  mtk_source_set_name_by_id (priv->notify_presented_handle_id,
+                             "[mutter] notify_presented_idle");
 }
 
 void

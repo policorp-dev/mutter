@@ -44,7 +44,7 @@
 #include "backends/meta-backend-private.h"
 #include "backends/meta-crtc.h"
 #include "backends/meta-monitor-config-manager.h"
-#include "backends/meta-monitor.h"
+#include "backends/meta-monitor-private.h"
 #include "backends/meta-output.h"
 #include "backends/native/meta-backend-native.h"
 #include "backends/native/meta-crtc-kms.h"
@@ -56,6 +56,7 @@
 #include "backends/native/meta-virtual-monitor-native.h"
 #include "clutter/clutter.h"
 #include "meta/main.h"
+#include "mtk/mtk.h"
 
 #include "meta-dbus-display-config.h"
 
@@ -77,6 +78,7 @@ typedef struct _MetaMonitorManagerNativePrivate
   gulong kms_resources_changed_handler_id;
 
   GHashTable *crtc_gamma_cache;
+  GHashTable *crtc_ctm_cache;
 
   gboolean needs_outputs;
 
@@ -133,7 +135,7 @@ meta_monitor_manager_native_ensure_initial_config (MetaMonitorManager *manager)
 
   config = meta_monitor_manager_ensure_configured (manager);
 
-  meta_monitor_manager_update_logical_state (manager, config);
+  meta_monitor_manager_update_logical_state (manager, config, NULL);
   meta_monitor_manager_update_for_lease_state (manager, config);
 }
 
@@ -333,6 +335,42 @@ meta_monitor_manager_native_update_cached_crtc_gamma (MetaMonitorManagerNative *
                         gamma);
 }
 
+MetaCtm *
+meta_monitor_manager_native_get_cached_crtc_ctm (MetaMonitorManagerNative *manager_native,
+                                                 MetaCrtcKms              *crtc_kms)
+{
+  MetaMonitorManagerNativePrivate *priv =
+    meta_monitor_manager_native_get_instance_private (manager_native);
+  uint64_t crtc_id;
+
+  crtc_id = meta_crtc_get_id (META_CRTC (crtc_kms));
+  return g_hash_table_lookup (priv->crtc_ctm_cache,
+                              GUINT_TO_POINTER (crtc_id));
+}
+
+void
+meta_monitor_manager_native_update_cached_crtc_ctm (MetaMonitorManagerNative *manager_native,
+                                                    MetaCrtcKms              *crtc_kms,
+                                                    MetaCtm                  *ctm)
+{
+  MetaMonitorManagerNativePrivate *priv =
+    meta_monitor_manager_native_get_instance_private (manager_native);
+  MetaCrtc *crtc = META_CRTC (crtc_kms);
+  uint64_t crtc_id = meta_crtc_get_id (crtc);
+
+  if (ctm)
+    {
+      g_hash_table_replace (priv->crtc_ctm_cache,
+                            GUINT_TO_POINTER (crtc_id),
+                            ctm);
+    }
+  else
+    {
+      g_hash_table_remove (priv->crtc_ctm_cache,
+                           GUINT_TO_POINTER (crtc_id));
+    }
+}
+
 static void
 handle_hotplug_event (MetaMonitorManager *manager)
 {
@@ -348,7 +386,7 @@ on_kms_resources_changed (MetaKms                *kms,
 
   g_assert (changes != META_KMS_RESOURCE_CHANGE_NONE);
 
-  if (changes == META_KMS_RESOURCE_CHANGE_GAMMA)
+  if (changes == META_KMS_RESOURCE_CHANGE_CRTC_COLOR_PIPELINE)
     {
       meta_dbus_display_config_emit_monitors_changed (manager->display_config);
       return;
@@ -467,17 +505,8 @@ meta_monitor_manager_native_calculate_supported_scales (MetaMonitorManager      
 static MetaMonitorManagerCapability
 meta_monitor_manager_native_get_capabilities (MetaMonitorManager *manager)
 {
-  MetaBackend *backend = meta_monitor_manager_get_backend (manager);
-  MetaSettings *settings = meta_backend_get_settings (backend);
-  MetaMonitorManagerCapability capabilities =
-    META_MONITOR_MANAGER_CAPABILITY_NONE;
-
-  if (meta_settings_is_experimental_feature_enabled (
-        settings,
-        META_EXPERIMENTAL_FEATURE_SCALE_MONITOR_FRAMEBUFFER))
-    capabilities |= META_MONITOR_MANAGER_CAPABILITY_LAYOUT_MODE;
-
-  return capabilities;
+  return (META_MONITOR_MANAGER_CAPABILITY_NONE |
+          META_MONITOR_MANAGER_CAPABILITY_LAYOUT_MODE);
 }
 
 static gboolean
@@ -491,15 +520,7 @@ meta_monitor_manager_native_get_max_screen_size (MetaMonitorManager *manager,
 static MetaLogicalMonitorLayoutMode
 meta_monitor_manager_native_get_default_layout_mode (MetaMonitorManager *manager)
 {
-  MetaBackend *backend = meta_monitor_manager_get_backend (manager);
-  MetaSettings *settings = meta_backend_get_settings (backend);
-
-  if (meta_settings_is_experimental_feature_enabled (
-        settings,
-        META_EXPERIMENTAL_FEATURE_SCALE_MONITOR_FRAMEBUFFER))
-    return META_LOGICAL_MONITOR_LAYOUT_MODE_LOGICAL;
-  else
-    return META_LOGICAL_MONITOR_LAYOUT_MODE_PHYSICAL;
+  return META_LOGICAL_MONITOR_LAYOUT_MODE_LOGICAL;
 }
 
 static MetaVirtualMonitorNative *
@@ -563,7 +584,9 @@ on_virtual_monitor_mode_changed (MetaVirtualMonitor *virtual_monitor,
   if (priv->rebuild_virtual_idle_id)
     return;
 
-  priv->rebuild_virtual_idle_id = g_idle_add_once (rebuild_virtual_idle_cb, manager);
+  priv->rebuild_virtual_idle_id = mtk_idle_add_once (rebuild_virtual_idle_cb, manager);
+  mtk_source_set_name_by_id (priv->rebuild_virtual_idle_id,
+                             "[mutter] rebuild_virtual_idle_cb");
 }
 
 static MetaVirtualMonitor *
@@ -616,10 +639,20 @@ meta_monitor_manager_native_dispose (GObject *object)
   MetaMonitorManagerNativePrivate *priv =
     meta_monitor_manager_native_get_instance_private (manager_native);
 
-  g_clear_handle_id (&priv->rebuild_virtual_idle_id, g_source_remove);
+  g_clear_handle_id (&priv->rebuild_virtual_idle_id, mtk_source_remove);
   g_clear_pointer (&priv->crtc_gamma_cache, g_hash_table_unref);
+  g_clear_pointer (&priv->crtc_ctm_cache, g_hash_table_unref);
 
   G_OBJECT_CLASS (meta_monitor_manager_native_parent_class)->dispose (object);
+}
+
+static void
+on_monitors_changed (MetaMonitorManagerNative *manager_native)
+{
+  MetaMonitorManagerNativePrivate *priv =
+    meta_monitor_manager_native_get_instance_private (manager_native);
+
+  g_clear_handle_id (&priv->rebuild_virtual_idle_id, mtk_source_remove);
 }
 
 static gboolean
@@ -661,6 +694,13 @@ meta_monitor_manager_native_initable_init (GInitable    *initable,
     g_hash_table_new_full (NULL, NULL,
                            NULL,
                            (GDestroyNotify) meta_gamma_lut_free);
+  priv->crtc_ctm_cache =
+    g_hash_table_new_full (NULL, NULL,
+                           NULL,
+                           (GDestroyNotify) meta_ctm_free);
+
+  g_signal_connect (manager, "monitors-changed",
+                    G_CALLBACK (on_monitors_changed), NULL);
 
   return TRUE;
 }
